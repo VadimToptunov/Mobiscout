@@ -22,7 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from http.client import HTTPMessage
+from http.client import HTTPException, HTTPMessage
 from typing import IO, Callable, Dict, List, Optional, Tuple
 
 from framework.security.dast.base import DASTFinding, DASTSeverity, DASTTestType
@@ -199,20 +199,22 @@ class ActiveAPIScanner:
         """Probe one endpoint and return the confirmed findings (empty when it looks clean).
 
         ``scope`` is the authorized base URL; every request must stay on its scheme/host/port
-        (defaults to the endpoint's own). State-changing methods are skipped unless the scanner
-        was built with ``allow_unsafe_methods``, and an unreachable endpoint is reported as an
-        INFO finding instead of aborting the scan."""
+        (defaults to the endpoint's own). Any method other than GET/HEAD/OPTIONS may change state,
+        so it is skipped unless the scanner was built with ``allow_unsafe_methods``. A request that
+        fails at the network level ends only the check it belongs to: it is reported as an INFO
+        finding, and the findings already confirmed and the remaining checks are kept."""
         headers = dict(headers or {})
         params = dict(params or {})
         findings: List[DASTFinding] = []
-        if method.upper() in _UNSAFE_METHODS and not self._allow_unsafe_methods:
+        if method.upper() not in _SAFE_METHODS and not self._allow_unsafe_methods:
             findings.append(
                 DASTFinding(
                     test_type=DASTTestType.API,
                     severity=DASTSeverity.INFO,
                     title="Not tested: state-changing method (pass --allow-unsafe-methods to include it)",
-                    description=f"{method.upper()} can modify or delete data on the target, so no probes were sent "
-                    "to this endpoint and it was NOT assessed.",
+                    description=f"{method.upper()} is not a read-only method (GET/HEAD/OPTIONS) and can create, "
+                    "modify or delete data on the target, so no probes were sent to this endpoint and it was NOT "
+                    "assessed.",
                     evidence=f"{method} {url}",
                     recommendation="Re-run with --allow-unsafe-methods against a disposable/test environment, or "
                     "treat this endpoint as 'not tested'.",
@@ -220,12 +222,19 @@ class ActiveAPIScanner:
             )
         else:
             self._scope = scope or url
-            try:
-                findings.extend(self._injection_checks(url, method, headers, params))
-                findings.extend(self._auth_bypass_check(url, method, headers, params))
-                findings.extend(self._rate_limit_check(url, method, headers, params))
-                findings.extend(self._cors_check(url, method, headers))
-            except OSError as error:  # URLError, TimeoutError and connection errors are all OSError
+            checks: Tuple[Callable[[], None], ...] = (
+                lambda: self._injection_checks(url, method, headers, params, findings),
+                lambda: findings.extend(self._auth_bypass_check(url, method, headers, params)),
+                lambda: findings.extend(self._rate_limit_check(url, method, headers, params)),
+                lambda: findings.extend(self._cors_check(url, method, headers)),
+            )
+            failure: Optional[Exception] = None
+            for check in checks:
+                try:
+                    check()
+                except _NETWORK_ERRORS as error:  # e.g. a WAF dropping the connection on one attack payload
+                    failure = failure or error
+            if failure is not None:
                 findings.append(
                     DASTFinding(
                         test_type=DASTTestType.API,
@@ -233,7 +242,7 @@ class ActiveAPIScanner:
                         title="Not tested: endpoint unreachable",
                         description="A request to this endpoint failed at the network level, so it was not fully "
                         "assessed; findings recorded before the failure are kept.",
-                        evidence=f"{method} {url}: {error}",
+                        evidence=f"{method} {url}: {failure}",
                         recommendation="Check the endpoint is up and reachable, then re-run the scan.",
                     )
                 )
@@ -253,28 +262,31 @@ class ActiveAPIScanner:
         return self._request(method, url, form_headers, body)
 
     def _injection_checks(
-        self, url: str, method: str, headers: Dict[str, str], params: Dict[str, str]
-    ) -> List[DASTFinding]:
+        self, url: str, method: str, headers: Dict[str, str], params: Dict[str, str], findings: List[DASTFinding]
+    ) -> None:
         """Substitute each injection probe into each parameter and look for the matching signature.
 
-        An endpoint with no parameters can't be fuzzed this way, so nothing is reported for it
-        (rather than a false 'secure')."""
-        findings: List[DASTFinding] = []
+        Each confirmed finding is appended to ``findings`` as soon as it is found, so a later probe
+        failing at the network level doesn't discard it. An endpoint with no parameters can't be
+        fuzzed this way, so nothing is reported for it (rather than a false 'secure')."""
         for name in params:
-            findings.extend(self._probe_param(url, method, headers, params, name))
-        return findings
+            self._probe_param(url, method, headers, params, name, findings)
 
     def _probe_param(
-        self, url: str, method: str, headers: Dict[str, str], params: Dict[str, str], name: str
-    ) -> List[DASTFinding]:
-        findings: List[DASTFinding] = []
+        self,
+        url: str,
+        method: str,
+        headers: Dict[str, str],
+        params: Dict[str, str],
+        name: str,
+        findings: List[DASTFinding],
+    ) -> None:
         for probe, detector, build in _PARAM_PROBES:
             mutated = {**params, name: build(params[name])}
             response = self._send_with_params(url, method, headers, mutated)
             finding = detector(self, name, probe, response)
             if finding is not None:
                 findings.append(finding)
-        return findings
 
     def _detect_sqli(self, name: str, probe: str, response: Response) -> Optional[DASTFinding]:
         hit = next((s for s in _SQL_ERROR_SIGNATURES if s in response.body.lower()), None)
@@ -425,10 +437,14 @@ def _is_success(status: int) -> bool:
 
 #: How many rapid requests the rate-limit check sends before concluding none were throttled.
 _RATE_BURST = 8
-#: Methods that change server state: not probed unless ``allow_unsafe_methods`` is set.
-_UNSAFE_METHODS = ("DELETE", "PUT", "PATCH")
+#: The only methods probed by default; anything else (POST, PUT, PATCH, DELETE, MERGE, ...) may change
+#: server state, so it is not probed unless ``allow_unsafe_methods`` is set.
+_SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
 #: Methods safe to repeat in the rate-limit burst (never a POST/DELETE, which could create or destroy data).
 _BURST_METHODS = ("GET", "HEAD", "OPTIONS")
+#: A request that failed without a usable response: OSError covers URLError, timeouts and connection
+#: errors; HTTPException covers a malformed or truncated response (BadStatusLine, IncompleteRead).
+_NETWORK_ERRORS = (OSError, HTTPException)
 
 # (probe value, detector method, how to build the mutated parameter value). Kept as a table so
 # scan_endpoint runs one request per probe with no branching.

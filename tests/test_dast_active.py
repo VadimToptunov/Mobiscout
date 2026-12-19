@@ -255,9 +255,12 @@ class _RedirectHandler(_BaseHandler):
 
 
 class _RecordingHandler(_BaseHandler):
-    """Records every request (by method) and answers 200 — including DELETE."""
+    """Records every request (by method) and answers 200 — including DELETE and MERGE."""
 
     def do_DELETE(self) -> None:  # noqa: N802
+        self.route()
+
+    def do_MERGE(self) -> None:  # noqa: N802
         self.route()
 
     def route(self) -> None:
@@ -352,3 +355,74 @@ def test_unreachable_endpoint_does_not_abort_the_scan():
     dead = [f for f in result.findings if f.endpoint == "/dead"]
     assert [f.title for f in dead] == ["Not tested: endpoint unreachable"]
     assert "cors_misconfiguration" in _types(f for f in result.findings if f.endpoint == "/data")
+
+
+class _WafHandler(_BaseHandler):
+    """/search leaks a SQL error for a quote but drops the connection on the traversal payload (as a
+    WAF resetting on attack strings does); otherwise answers 200 with a reflected CORS origin.
+    /trunc promises 100 bytes, sends 5 and closes (a truncated response)."""
+
+    def route(self) -> None:
+        self._count()
+        if urlsplit(self.path).path == "/trunc":
+            self.send_response(200)
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            self.wfile.write(b"short")
+            self.close_connection = True
+            return
+        value = self._params().get("q", "")
+        if "etc/passwd" in value:
+            self.close_connection = True
+            return
+        if "'" in value:
+            self._send(500, "You have an error in your SQL syntax near ''")
+            return
+        self._send(200, "ok", extra={"Access-Control-Allow-Origin": self.headers.get("Origin", "")})
+
+
+@pytest.fixture()
+def waf_url():
+    server, url = _serve(_WafHandler)
+    yield url
+    server.shutdown()
+
+
+def test_failed_probe_keeps_confirmed_findings_and_runs_the_other_checks(waf_url):
+    result = _active_analyzer().test_api(waf_url, None, [{"path": "/search", "method": "GET", "params": {"q": "x"}}])
+    types = _types(result.findings)
+    assert "sql_injection" in types  # confirmed before the traversal probe was dropped
+    assert {"missing_rate_limit", "cors_misconfiguration"} <= types  # the later checks still ran
+    assert [f.title for f in result.findings].count("Not tested: endpoint unreachable") == 1
+
+
+def test_truncated_response_does_not_abort_the_scan(waf_url):
+    result = _active_analyzer().test_api(
+        waf_url, None, [{"path": "/trunc", "method": "GET"}, {"path": "/search", "method": "GET"}]
+    )
+    assert "Not tested: endpoint unreachable" in [f.title for f in result.findings if f.endpoint == "/trunc"]
+    assert "cors_misconfiguration" in _types(f for f in result.findings if f.endpoint == "/search")
+
+
+def test_post_and_unknown_methods_are_not_probed_by_default(other_server):
+    result = _active_analyzer().test_api(
+        other_server,
+        {"Authorization": _VALID_TOKEN},
+        [
+            {"path": "/transfers", "method": "POST", "params": {"amount": "1"}},
+            {"path": "/m", "method": "MERGE", "params": {"q": "x"}},
+        ],
+    )
+    assert _RecordingHandler.hits == {}
+    assert [f.severity for f in result.findings] == [DASTSeverity.INFO, DASTSeverity.INFO]
+    assert all("state-changing" in f.title for f in result.findings)
+
+
+def test_analyze_api_keeps_probes_on_the_authorized_host(other_server):
+    # "http://127.0.0.1" + ":<port>/x" is a different origin (another port): it must never be requested.
+    escape = f":{urlsplit(other_server).port}/x"
+    findings = _active_analyzer().analyze_api(
+        "http://127.0.0.1", [{"path": escape, "method": "GET", "params": {"q": "1"}}], _VALID_TOKEN
+    )
+    assert _RecordingHandler.hits == {}
+    assert [f.title for f in findings] == ["Not tested: endpoint outside the authorized host"]

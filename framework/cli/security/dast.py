@@ -177,7 +177,8 @@ def ssl(host: str, port: int) -> None:
 @click.option(
     "--allow-unsafe-methods",
     is_flag=True,
-    help="With --active, also probe DELETE/PUT/PATCH endpoints (state-changing; skipped by default).",
+    help="With --active, also probe endpoints using any method other than GET/HEAD/OPTIONS (e.g. POST/PUT/PATCH/"
+    "DELETE, which can change data; skipped by default).",
 )
 def api(
     base_url: str,
@@ -196,7 +197,8 @@ def api(
     CORS misconfiguration — which sends attack traffic, so it only runs against a target you
     confirm you are authorized to test (``--authorize`` or the interactive prompt), rate-limited
     by ``--rate``. Requests never leave the base URL's host (redirects are not followed), and
-    DELETE/PUT/PATCH endpoints are skipped unless ``--allow-unsafe-methods`` is passed.
+    endpoints using any method other than GET/HEAD/OPTIONS are skipped unless
+    ``--allow-unsafe-methods`` is passed.
 
     Example:
         mobiscout security api https://api.example.com

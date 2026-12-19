@@ -24,6 +24,22 @@ from framework.security.dast.traffic import NetworkTrafficAnalyzer
 from framework.security.dast.session import SessionAnalyzer
 
 
+def _out_of_scope_finding(url: str, base_url: str, method: str, path: str) -> DASTFinding:
+    """The INFO finding for an endpoint whose URL left the authorized host. A path like
+    "@other.example/x" or ":8080/x" moves the concatenated URL to another host: it is never sent."""
+    return DASTFinding(
+        test_type=DASTTestType.API,
+        severity=DASTSeverity.INFO,
+        title="Not tested: endpoint outside the authorized host",
+        description=f"The endpoint path resolves to {url}, which is not on the authorized target "
+        f"{base_url}, so no request was sent to it.",
+        evidence=f"{method} {url}",
+        recommendation="Fix the endpoint path, or scan that host separately if you are authorized to.",
+        endpoint=path,
+        method=method,
+    )
+
+
 class DASTAnalyzer:
     """
     Comprehensive DAST Analyzer
@@ -58,7 +74,11 @@ class DASTAnalyzer:
             method = endpoint.get("method", "GET")
             params = endpoint.get("params", {})
 
-            findings.extend(self.api_tester.test_endpoint(url, method, headers, params))
+            if not same_origin(url, base_url):
+                findings.append(_out_of_scope_finding(url, base_url, method, endpoint.get("path", "")))
+                continue
+
+            findings.extend(self.api_tester.test_endpoint(url, method, headers, params, scope=base_url))
 
         return findings
 
@@ -184,20 +204,7 @@ class DASTAnalyzer:
             params = endpoint.get("params", {})
 
             if not same_origin(url, base_url):
-                # A path like "@other.example/x" moves the concatenated URL to another host: never send it.
-                findings.append(
-                    DASTFinding(
-                        test_type=DASTTestType.API,
-                        severity=DASTSeverity.INFO,
-                        title="Not tested: endpoint outside the authorized host",
-                        description=f"The endpoint path resolves to {url}, which is not on the authorized target "
-                        f"{base_url}, so no request was sent to it.",
-                        evidence=f"{method} {url}",
-                        recommendation="Fix the endpoint path, or scan that host separately if you are authorized to.",
-                        endpoint=endpoint.get("path", "/"),
-                        method=method,
-                    )
-                )
+                findings.append(_out_of_scope_finding(url, base_url, method, endpoint.get("path", "/")))
                 continue
 
             endpoint_findings = self.api_tester.test_endpoint(url, method, headers, params, scope=base_url)
