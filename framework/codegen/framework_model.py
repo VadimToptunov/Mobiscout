@@ -240,12 +240,13 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
             if sel is None:
                 continue
             # Two elements sharing a label (a header and the button under it) must BOTH stay
-            # drivable — dropping one silently deletes every step that targets it.
+            # drivable — dropping one silently deletes every step that targets it. Unique in
+            # the PascalCase the JVM/JS/C# methods use too: "tier_2" and "tier2" are both Tier2.
             base = _element_key(e)
             key, n = base, 2
-            while key in taken:
+            while pascal(key) in taken:
                 key, n = f"{base}_{n}", n + 1
-            taken.add(key)
+            taken.add(pascal(key))
             elements.append(ElementDef(key=key, selector=sel, role=_role(e), label=_label(e)))
         if not elements:
             continue

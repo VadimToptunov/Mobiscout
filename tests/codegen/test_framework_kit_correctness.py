@@ -358,3 +358,28 @@ def test_page_names_stay_unique_and_every_target_renders(titles):
     assert len(names) == len(set(names)), names
     for target, render in RENDERERS.items():
         assert render(fm), target
+
+
+def test_element_keys_stay_unique_in_every_naming_convention():
+    from framework.codegen.emitters._naming import camel, pascal
+
+    # Two "Tier" rows (the second deduplicated to tier_2) and a "Tier2" row: tier_2 and tier2
+    # are distinct in snake_case but both tapTier2 / TapTier2 in Java, Kotlin, JS and C#.
+    plans = CrawlScreen(
+        "plans",
+        [
+            _el(TV, "Plans", clk=False),
+            _el(BT, "Tier", y=100),
+            _el(BT, "Tier", y=200),
+            _el(BT, "Tier2", y=300),
+        ],
+    )
+    other = CrawlScreen("other", [_el(TV, "Other", clk=False), _el(BT, "Back", rid="back", y=100)])
+    fm = _fm(CrawlResult(screens={"plans": plans, "other": other}))
+    for page in fm.pages:
+        for convert in (pascal, camel):
+            names = [convert(e.key) for e in page.elements]
+            assert len(names) == len(set(names)), names
+    source = "\n".join(RENDERERS["java_testng"](fm).values())
+    defs = re.findall(r"public \w+ (tap\w+)\(\)", source)
+    assert len(defs) == len(set(defs)), defs
