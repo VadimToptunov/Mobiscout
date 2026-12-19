@@ -134,7 +134,7 @@ class LogsPanel(
                 // render gate above follow the engine's one stream.
                 daemonService.startAppLogs(this@LogsPanel, udid, bundle, platform) != null
             } catch (e: Exception) {
-                lastStartError = e.message ?: e.toString()
+                lastStartError = Notifier.userMessage(e)
                 false
             }
 

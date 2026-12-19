@@ -1,0 +1,143 @@
+package com.mobiletest.recorder.actions
+
+import com.google.gson.JsonElement
+import com.google.gson.JsonObject
+import java.io.File
+
+/**
+ * Reads a kit/generate summary (or a per-platform / per-app one) into what the result
+ * notifications say. Pure — no IDE — so the wording and the engine-contract tolerance are
+ * unit-tested.
+ *
+ * Every key read here beyond the original counts is optional: an engine older than the
+ * plugin sends none of `readme`, `primary_test`, `stop_reason`, `defects` (as a list) or
+ * `defects_file`, and the notification then reads exactly as it did before them.
+ */
+internal object KitReport {
+
+    /** Stop reasons where the crawl ran out of budget, not out of app — a bigger budget can find more. */
+    private val BUDGET_STOPS = setOf("step_budget", "time_budget", "novelty_plateau")
+
+    /** The engine's default wall clock for an IDE crawl (daemon _DEFAULT_KIT_MAX_SECONDS). */
+    const val DEFAULT_MAX_SECONDS = 600
+
+    fun string(summary: JsonObject?, key: String): String? =
+        summary?.get(key)?.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotBlank() }
+
+    fun int(summary: JsonObject?, key: String): Int =
+        summary?.get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asInt ?: 0
+
+    /** Set only when the crawl stopped on a device failure or a cancel: the counts are how far
+     *  it got, not the app's shape. */
+    fun endedEarly(summary: JsonObject?): String? = string(summary, "ended_early")
+
+    /** Why the crawl stopped, as a sentence — or null when the engine didn't say, or when
+     *  [endedEarly] already explains it (device_error, cancelled). */
+    fun stopReasonText(summary: JsonObject?, maxSteps: Int?): String? {
+        val screens = int(summary, "screens")
+        return when (string(summary, "stop_reason")) {
+            "explored" -> "Explored everything reachable."
+            "step_budget" -> "Stopped at the ${maxSteps?.let { "$it-step" } ?: "step"} budget after $screens " +
+                "screen(s) — more of the app is likely unexplored."
+            "time_budget" -> "Stopped at the time budget after $screens screen(s) — more of the app is likely unexplored."
+            "novelty_plateau" -> "Stopped after many steps found no new screen ($screens screen(s) mapped)."
+            else -> null
+        }
+    }
+
+    /** True when the crawl stopped on a budget (not a device error, cancel, or a finished map). */
+    fun canCrawlDeeper(summary: JsonObject?): Boolean =
+        endedEarly(summary) == null && string(summary, "stop_reason") in BUDGET_STOPS
+
+    /** [params] for a deeper re-run: twice the steps, and — when the clock was what stopped it —
+     *  twice the time, so the bigger step budget isn't cut short by the same wall clock. */
+    fun deeperParams(params: Map<String, Any>, stopReason: String?): Map<String, Any> {
+        val out = LinkedHashMap(params)
+        out["max_steps"] = maxSteps(params) * 2
+        if (stopReason == "time_budget") {
+            out["max_seconds"] = ((params["max_seconds"] as? Number)?.toInt() ?: DEFAULT_MAX_SECONDS) * 2
+        }
+        return out
+    }
+
+    fun maxSteps(params: Map<String, Any>): Int = (params["max_steps"] as? Number)?.toInt() ?: 40
+
+    /** One defect the crawl tied to a tap (contract: kind, screen, control, evidence, test_file,
+     *  test_name; crash_file when the engine kept a crash log for it). */
+    data class Defect(
+        val kind: String,
+        val screen: String,
+        val control: String,
+        val evidence: String,
+        val testFile: String?,
+        val testName: String?,
+        val crashFile: String?,
+    ) {
+        /** "crash on Checkout: tapping Pay" */
+        fun headline(): String = buildString {
+            append(kind.ifBlank { "defect" })
+            if (screen.isNotBlank()) append(" on $screen")
+            if (control.isNotBlank()) append(": tapping $control")
+        }
+    }
+
+    /** The defects, when the engine lists them; empty for an engine that sends only a count. */
+    fun defects(summary: JsonObject?): List<Defect> {
+        val list = summary?.get("defects")?.takeIf { it.isJsonArray }?.asJsonArray ?: return emptyList()
+        return list.filter { it.isJsonObject }.map { it.asJsonObject }.map { d ->
+            Defect(
+                kind = string(d, "kind").orEmpty(),
+                screen = string(d, "screen").orEmpty(),
+                control = string(d, "control").orEmpty(),
+                evidence = string(d, "evidence").orEmpty(),
+                testFile = string(d, "test_file"),
+                testName = string(d, "test_name"),
+                crashFile = string(d, "crash_file"),
+            )
+        }
+    }
+
+    /** How many defects: the list's size, or the bare count an older engine sends. */
+    fun defectCount(summary: JsonObject?): Int {
+        val el: JsonElement = summary?.get("defects") ?: return 0
+        return when {
+            el.isJsonArray -> el.asJsonArray.size()
+            el.isJsonPrimitive && el.asJsonPrimitive.isNumber -> el.asInt
+            else -> 0
+        }
+    }
+
+    /** A path the engine reported, made absolute against the kit dir if it isn't already. */
+    fun resolve(path: String?, outputDir: String?): File? {
+        if (path.isNullOrBlank()) return null
+        val f = File(path)
+        return if (f.isAbsolute || outputDir.isNullOrBlank()) f else File(outputDir, path)
+    }
+
+    /** "• Android — 12 screen(s), 30 case(s)" plus why it stopped: "stopped early: <reason>"
+     *  for a partial crawl, else the stop reason when the engine gave one. */
+    fun platformLine(name: String, summary: JsonObject?, maxSteps: Int?): String {
+        val error = string(summary, "error")
+        if (error != null) return "• $name — failed: $error"
+        val counts = buildString {
+            append("${int(summary, "screens")} screen(s)")
+            if (summary?.has("cases") == true) append(", ${int(summary, "cases")} case(s)")
+        }
+        val why = endedEarly(summary)?.let { " — stopped early: $it" }
+            ?: stopReasonText(summary, maxSteps)?.let { " — $it" }
+            ?: ""
+        return "• $name — $counts$why"
+    }
+
+    /** Ask for a Marketplace review now? Once ever, from the 2nd good kit on, and never beside
+     *  an upsell or after a partial run (a user who just hit a wall won't rate it kindly). */
+    fun shouldAskForReview(successfulKits: Int, alreadyAsked: Boolean, upsellShown: Boolean, partial: Boolean): Boolean =
+        !alreadyAsked && !upsellShown && !partial && successfulKits >= 2
+
+    /** The Marketplace reviews page from the Marketplace API's plugin record (its `link` is
+     *  "/plugin/<id>-<slug>"), or null when the record has none. */
+    fun reviewsUrl(pluginRecord: JsonObject?): String? {
+        val link = string(pluginRecord, "link")?.takeIf { it.startsWith("/plugin/") } ?: return null
+        return "https://plugins.jetbrains.com$link/reviews"
+    }
+}

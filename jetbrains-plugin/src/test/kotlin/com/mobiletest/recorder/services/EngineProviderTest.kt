@@ -179,6 +179,54 @@ class EngineProviderTest {
         assertEquals(emptyList<String>(), dir.list()!!.toList())
     }
 
+    // ---- why the download failed ------------------------------------------------------
+    //
+    // The start error is built from this. Without it a release that simply isn't published
+    // (live: v1.0.0 → HTTP 404) surfaced as a generic "couldn't download", and the plugin's
+    // fallback text told the user to check their internet connection.
+
+    @Test
+    fun `a missing release is named as not published, not as a network problem`(@TempDir dir: File) {
+        // URLConnection reports an HTTP 404 as a FileNotFoundException carrying the URL.
+        EngineProvider.ensureEngineBinary(
+            asset = ASSET,
+            dir = dir,
+            fetch = { throw java.io.FileNotFoundException("https://github.com/x/releases/download/v1.0.0/$ASSET") },
+            publishedDigest = { PAYLOAD_SHA256 },
+        )
+        val reason = EngineProvider.lastDownloadFailure!!
+        assertTrue(reason.contains("isn't published") && reason.contains("404"), reason)
+    }
+
+    @Test
+    fun `an unreachable host is named as a connection problem`(@TempDir dir: File) {
+        EngineProvider.ensureEngineBinary(
+            asset = ASSET,
+            dir = dir,
+            fetch = { throw java.net.UnknownHostException("github.com") },
+            publishedDigest = { PAYLOAD_SHA256 },
+        )
+        assertTrue(EngineProvider.lastDownloadFailure!!.contains("couldn't reach GitHub"))
+    }
+
+    @Test
+    fun `a failed checksum is named, and a success clears the reason`(@TempDir dir: File) {
+        EngineProvider.ensureEngineBinary(
+            asset = ASSET,
+            dir = dir,
+            fetch = { "abd".toByteArray().inputStream() },
+            publishedDigest = { PAYLOAD_SHA256 },
+        )
+        assertTrue(EngineProvider.lastDownloadFailure!!.contains("checksum"))
+        EngineProvider.ensureEngineBinary(
+            asset = ASSET,
+            dir = dir,
+            fetch = { PAYLOAD.inputStream() },
+            publishedDigest = { PAYLOAD_SHA256 },
+        )
+        assertNull(EngineProvider.lastDownloadFailure)
+    }
+
     @Test
     fun `an unsupported platform never downloads anything`(@TempDir dir: File) {
         val binary = EngineProvider.ensureEngineBinary(

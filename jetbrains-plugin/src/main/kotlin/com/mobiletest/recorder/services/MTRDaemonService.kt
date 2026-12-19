@@ -1,6 +1,7 @@
 package com.mobiletest.recorder.services
 
 import com.google.gson.JsonObject
+import com.intellij.notification.NotificationAction
 import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.diagnostic.logger
@@ -10,6 +11,7 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.util.concurrency.ThreadingAssertions
 import com.mobiletest.recorder.rpc.JsonRpcClient
 import com.mobiletest.recorder.rpc.JsonRpcNotification
+import com.mobiletest.recorder.ui.Notifier
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -43,8 +45,11 @@ class MTRDaemonService : Disposable {
     @Volatile
     private var logStreamOwner: Any? = null
 
-    private companion object {
+    companion object {
         private val LOG = logger<MTRDaemonService>()
+
+        /** The engine's stderr — where the real cause of an engine failure lands. */
+        fun logFile(): File = File(PathManager.getLogPath(), "mobiscout-daemon.log")
 
         /** A healthy engine answers health/check in well under this; a wedged one must fail
          *  the start fast rather than pinning the "Starting…" spinner on the RPC backstop. */
@@ -63,6 +68,19 @@ class MTRDaemonService : Disposable {
      */
     @Synchronized
     fun start(): Boolean {
+        starting = true
+        try {
+            return startEngine()
+        } finally {
+            starting = false
+        }
+    }
+
+    // True while start() runs: an engine that dies inside it is reported by start()'s own
+    // failure (lastStartError), so onEngineExit must not raise a second "stopped" balloon.
+    private var starting = false
+
+    private fun startEngine(): Boolean {
         if (isRunning && client != null) {
             return true
         }
@@ -77,8 +95,7 @@ class MTRDaemonService : Disposable {
             // Start daemon. The engine's stderr goes to the IDE log dir (not the IDE's
             // working directory, which may be read-only or unfindable to the user).
             val processBuilder = ProcessBuilder(command)
-            val logFile = File(PathManager.getLogPath(), "mobiscout-daemon.log")
-            processBuilder.redirectError(ProcessBuilder.Redirect.to(logFile))
+            processBuilder.redirectError(ProcessBuilder.Redirect.to(logFile()))
             // Pin the engine's stdio (and filesystem) encoding to UTF-8, which is what
             // JsonRpcClient writes. A Windows Python decodes a PIPED stdin with the ANSI
             // codepage by default, so a request carrying non-ASCII — the project path in
@@ -141,6 +158,19 @@ class MTRDaemonService : Disposable {
         if (process === dead) {
             LOG.warn("Mobiscout engine process exited unexpectedly")
             stop()
+            if (starting) return
+            // Without this an engine crash only flipped the status dot — the next click then
+            // failed with a transport error that named nothing. A Stop the user asked for never
+            // gets here: stop() clears `process` before this (same monitor) can run.
+            ApplicationManager.getApplication().invokeLater {
+                Notifier.warn(
+                    null,
+                    "Mobiscout engine stopped unexpectedly",
+                    "Exit code ${dead.exitValue()}. The engine log has the cause.",
+                    NotificationAction.createSimpleExpiring("Restart") { restartAsync() },
+                    Notifier.showEngineLogAction(null),
+                )
+            }
         }
     }
 
@@ -152,6 +182,22 @@ class MTRDaemonService : Disposable {
      *  to avoid freezing the IDE. The state listeners still fire (from the pooled thread). */
     fun stopAsync() {
         ApplicationManager.getApplication().executeOnPooledThread { stop() }
+    }
+
+    /** Start the engine off the EDT (the Restart action), reporting the cause if it fails. */
+    private fun restartAsync() {
+        ApplicationManager.getApplication().executeOnPooledThread {
+            if (!start()) {
+                ApplicationManager.getApplication().invokeLater {
+                    Notifier.error(
+                        null,
+                        "Couldn't start the engine",
+                        lastStartError ?: "The engine didn't start.",
+                        Notifier.showEngineLogAction(null),
+                    )
+                }
+            }
+        }
     }
 
     @Synchronized

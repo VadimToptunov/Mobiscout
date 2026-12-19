@@ -7,6 +7,7 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.progress.Task
+import com.intellij.openapi.project.Project
 import com.mobiletest.recorder.services.MTRDaemonService
 import com.mobiletest.recorder.ui.Notifier
 
@@ -19,9 +20,10 @@ import com.mobiletest.recorder.ui.Notifier
 class StartDaemonAction : AnAction() {
     override fun getActionUpdateThread() = ActionUpdateThread.BGT
 
-    override fun actionPerformed(e: AnActionEvent) {
+    override fun actionPerformed(e: AnActionEvent) = start(e.project)
+
+    private fun start(project: Project?) {
         val daemonService = service()
-        val project = e.project
         ProgressManager.getInstance().run(
             object : Task.Backgroundable(project, "Starting the Mobiscout engine", false) {
                 override fun run(indicator: ProgressIndicator) {
@@ -34,7 +36,9 @@ class StartDaemonAction : AnAction() {
                             Notifier.error(
                                 project,
                                 "Couldn't start the engine",
-                                daemonService.lastStartError ?: "Check your internet connection and try again.",
+                                daemonService.lastStartError ?: "The engine didn't start.",
+                                Notifier.retryAction { start(project) },
+                                Notifier.showEngineLogAction(project),
                             )
                         }
                     }
