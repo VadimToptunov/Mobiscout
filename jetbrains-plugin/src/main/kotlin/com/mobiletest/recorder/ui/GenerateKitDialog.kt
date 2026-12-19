@@ -12,18 +12,30 @@ import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.TextFieldWithBrowseButton
 import com.intellij.openapi.ui.ValidationInfo
 import com.intellij.openapi.ui.popup.JBPopupFactory
+import com.intellij.openapi.util.Disposer
+import com.intellij.ui.DocumentAdapter
+import com.intellij.ui.ScreenUtil
+import com.intellij.ui.dsl.builder.COLUMNS_LARGE
+import com.intellij.ui.dsl.builder.columns
 import com.intellij.ui.dsl.builder.panel
 import com.intellij.ui.SimpleListCellRenderer
 import com.intellij.ui.components.JBCheckBox
+import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBPasswordField
+import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextField
+import com.intellij.util.ui.JBUI
+import com.intellij.util.ui.UIUtil
 import com.mobiletest.recorder.services.MTRDaemonService
 import com.mobiletest.recorder.settings.MTRSettings
+import java.awt.Dimension
 import java.io.File
 import javax.swing.JButton
 import javax.swing.JComponent
 import javax.swing.JList
+import javax.swing.ScrollPaneConstants
 import javax.swing.SwingWorker
+import javax.swing.event.DocumentEvent
 
 /**
  * Parameter form for "Generate Test Kit" — you configure *what you want*
@@ -39,6 +51,7 @@ import javax.swing.SwingWorker
 class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
 
     private val settings = MTRSettings.getInstance()
+    private val daemonService = ApplicationManager.getApplication().getService(MTRDaemonService::class.java)
 
     // Language -> the frameworks it actually has, each as (menu label -> codegen
     // target id). BDD is just a Gherkin framework here, not a separate toggle.
@@ -61,9 +74,11 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
         "maestro" to listOf("YAML flows" to "maestro"),
     )
 
-    // Point at a project folder and fill package/platform/build automatically — the
-    // config becomes "confirm what was detected" rather than "type it all".
-    private val detectButton = JButton("Detect from project…")
+    // The open project is detected when the dialog opens (package/platform/build filled in);
+    // this button points detection at a different folder — a monorepo module, a sibling repo.
+    private val detectButton = JButton("Detect in another folder…")
+    // What the detection found (or didn't), so a filled form says where its values came from.
+    private val detectStatus = hintLabel()
     private val packageField = JBTextField(30)
     private val platformCombo = comboBox("android", "ios")
     private val driverCombo = comboBox("adb", "appium")
@@ -77,9 +92,30 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
     private val udidCombo = ComboBox<String>().apply { isEditable = true }
     private val deviceNames = HashMap<String, String>() // udid -> friendly name
     private val devicePlatforms = HashMap<String, String>() // udid -> platform
+    // "Looking for running devices…" while the list loads, and what an empty list means after.
+    private val deviceHint = hintLabel()
 
-    // The apps the last "Detect from project…" found. When there's more than one, the
-    // checkbox offers to generate a kit for each in parallel (each on its own device).
+    // The open project's detection has produced an answer (apps or none). Until then an engine
+    // that comes up later retries it — the dialog can open while the engine is still starting.
+    private var projectDetected = false
+
+    // Refresh the device list (and retry detection) when the engine comes up while the dialog
+    // is open: a list loaded before then is empty, and the user had to type the serial by hand.
+    // The service fires on any thread; removed when the dialog is disposed.
+    private val engineListener: (Boolean) -> Unit = { running ->
+        if (running) {
+            ApplicationManager.getApplication().invokeLater({
+                if (!isDisposed) {
+                    loadDevices()
+                    if (!projectDetected) detectInProject()
+                }
+            }, ModalityState.any())
+        }
+    }
+
+    // The apps the last detection found (the open project, or "Detect in another folder…").
+    // When there's more than one, the checkbox offers to generate a kit for each in parallel
+    // (each on its own device).
     private var detectedApps: List<JsonObject> = emptyList()
     private val generateAllCheck = JBCheckBox("Generate all detected apps in parallel", false)
         .apply { isVisible = false }
@@ -98,7 +134,7 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
     // past the sign-in gate and map the app behind it. Sent as a `waypoints` fill
     // instruction the engine already understands; the password is never stored.
     private val loginUserField = JBTextField(20)
-    private val loginPassField = JBPasswordField()
+    private val loginPassField = JBPasswordField().apply { columns = 20 }
     private val loginSubmitField = JBTextField("Log in", 12)
 
     // Second gate: a one-time code. Banking apps put 2FA behind the password, so a crawl
@@ -106,7 +142,7 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
     // has always supported a `totp` waypoint; without these fields there was no way to
     // reach it from the IDE. The secret is the Base32 string from the authenticator
     // enrolment ("otpauth://...?secret=THIS"), used to compute the code locally.
-    private val otpSecretField = JBPasswordField()
+    private val otpSecretField = JBPasswordField().apply { columns = 20 }
     private val otpSubmitField = JBTextField("Verify", 12)
 
     // Optional install → crawl → cleanup orchestration (not kit/generate params):
@@ -118,8 +154,16 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
     init {
         title = "Generate Test Kit"
         platformCombo.selectedItem = if (settings.targetPlatform.name.equals("IOS", true)) "ios" else "android"
-        languageCombo.selectedItem = dialogLanguage(settings.preferredLanguage)
+        languageCombo.selectedItem = dialogLanguage(settings.preferredLanguage, project.basePath)
+        // Ids stay the model values (they map to kit/generate params); only the text shown changes.
+        for (combo in listOf(platformCombo, driverCombo, languageCombo)) combo.renderer = labelRenderer { it }
         outputField.text = if (settings.createNewFramework) "mobile-tests" else settings.existingFrameworkPath
+        // The field is narrow next to its label, so the tooltip carries the full resolved path —
+        // a relative "mobile-tests" lands under the project root, which the field alone doesn't say.
+        updateOutputTooltip()
+        outputField.textField.document.addDocumentListener(object : DocumentAdapter() {
+            override fun textChanged(e: DocumentEvent) = updateOutputTooltip()
+        })
 
         // Keep the Framework list (and the Android-only backend) in sync with the
         // chosen Language/Platform — only ever showing what's actually available.
@@ -146,33 +190,55 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
                 .withTitle("Select the output directory")
                 .withDescription("Where the generated test kit is written")
         )
+        // A shown device name instead of a bare serial; set once, the items change on reload.
+        // A customize()-override subclass, not SimpleListCellRenderer.create(...): that factory is
+        // @Deprecated(forRemoval) from 2024.3 on (the verifier flags it against the 2026.x IDEs).
+        udidCombo.renderer = object : SimpleListCellRenderer<String>() {
+            override fun customize(list: JList<out String>, value: String?, index: Int, selected: Boolean, hasFocus: Boolean) {
+                val udid = value ?: ""
+                val name = deviceNames[udid]
+                text = if (name.isNullOrBlank()) udid else "$name — $udid"
+            }
+        }
+        daemonService.addStateListener(engineListener)
+        Disposer.register(disposable) { daemonService.removeStateListener(engineListener) }
         loadDevices()
-        detectButton.addActionListener { detectFromProject() }
+        detectInProject()
+        detectButton.addActionListener { detectInAnotherFolder() }
         init()
     }
 
-    /** The Language entry for a stored preference. Assigning a value the combo's model doesn't
-     *  hold is a silent no-op that leaves whatever was showing, so the mapping must be total:
-     *  a settings file from an older build can still carry SWIFT or GO, neither of which has a
-     *  codegen target, and those land on the default rather than on nothing. */
-    private fun dialogLanguage(language: MTRSettings.Language): String = when (language) {
-        MTRSettings.Language.JAVA -> "java"
-        MTRSettings.Language.KOTLIN -> "kotlin"
-        MTRSettings.Language.JAVASCRIPT, MTRSettings.Language.TYPESCRIPT -> "javascript"
-        else -> "python"
+    private fun updateOutputTooltip() {
+        outputField.textField.toolTipText = resolveOutput(outputField.text.trim().ifEmpty { "mobile-tests" })
     }
 
-    /** Pick a project folder, detect its app(s) via the engine, and fill the form. */
-    private fun detectFromProject() {
+    /** Detect the app(s) in the open project as the dialog opens, so the form starts filled in
+     *  rather than with a blank required package field. Quiet when the engine isn't up yet —
+     *  [engineListener] retries once it is. */
+    private fun detectInProject() {
+        val base = project.basePath ?: return
+        runDetect(base, auto = true)
+    }
+
+    /** Pick a different folder, detect its app(s) via the engine, and fill the form. */
+    private fun detectInAnotherFolder() {
         // Use the IDE's own file chooser (consistent look, remembers the last dir) instead of
         // a bare Swing JFileChooser.
         val descriptor = FileChooserDescriptorFactory.createSingleFolderDescriptor()
             .withTitle("Select the Project Folder")
             .withDescription("Detect the app(s) in this project and fill the form")
         val dir = FileChooser.chooseFile(descriptor, project, null) ?: return
-        val path = dir.path
+        runDetect(dir.path, auto = false)
+    }
+
+    /** Ask the engine for the app(s) under [path] and fill the form from them. [auto] is the
+     *  on-open detection of the open project: it never overwrites a package the user already
+     *  typed, never pops a chooser at them, and reports through [detectStatus] instead of the
+     *  dialog's error line. */
+    private fun runDetect(path: String, auto: Boolean) {
         detectButton.isEnabled = false
-        setErrorText(null)
+        if (!auto) setErrorText(null)
+        if (auto) detectStatus.text = "Detecting the app in this project…"
         (object : SwingWorker<JsonArray?, Void>() {
             // Distinguish "engine couldn't answer" (null) from "no app in that folder" (empty
             // list) — otherwise a dead engine tells the user their valid project has no app.
@@ -193,17 +259,36 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
             }
 
             override fun done() {
+                if (isDisposed) return
                 detectButton.isEnabled = true
                 if (failed) {
-                    setErrorText("Couldn't detect apps — is the engine running? Try again in a moment.")
+                    if (auto) {
+                        // The engine may still be starting; engineListener retries when it's up.
+                        detectStatus.text = ""
+                        if (packageField.text.isBlank()) packageField.requestFocusInWindow()
+                    } else {
+                        setErrorText("Couldn't detect apps — is the engine running? Try again in a moment.")
+                    }
                     return
                 }
+                if (auto) projectDetected = true
                 val apps = get()
                 detectedApps = apps?.map { it.asJsonObject } ?: emptyList()
                 generateAllCheck.isVisible = detectedApps.size > 1
                 generateAllCheck.text = "Generate all ${detectedApps.size} detected apps in parallel"
                 val platforms = detectedApps.mapNotNull { it.get("platform")?.asString }.toSet()
                 crossPlatformCheck.isVisible = platforms.containsAll(listOf("android", "ios"))
+                if (auto) {
+                    detectStatus.text = detectSummary(detectedApps)
+                    growToFit()
+                    // Don't overwrite a package typed while detection ran.
+                    if (detectedApps.isNotEmpty() && packageField.text.isBlank()) {
+                        fillFromApp(preferredApp(detectedApps, platformCombo.selectedItem as String))
+                    }
+                    if (packageField.text.isBlank()) packageField.requestFocusInWindow()
+                    return
+                }
+                detectStatus.text = ""
                 when {
                     apps == null || apps.size() == 0 -> setErrorText("No Android or iOS app found in that folder.")
                     apps.size() == 1 -> fillFromApp(apps[0].asJsonObject)
@@ -243,19 +328,12 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
         if (build != null && !build.isJsonNull) buildPathField.text = build.asString
     }
 
-    /** Populate the Device dropdown from the engine's running/connected devices, shown
+    /** (Re)populate the Device dropdown from the engine's running/connected devices, shown
      *  by friendly name. Best-effort: if the engine isn't running the combo stays empty
-     *  and editable, so a UDID can still be typed. Auto-selects the only device. */
+     *  and editable, so a UDID can still be typed. Runs on open and again whenever the engine
+     *  comes up; keeps a device the user already picked or typed (see [chooseDevice]). */
     private fun loadDevices() {
-        // A customize()-override subclass, not SimpleListCellRenderer.create(...): that factory is
-        // @Deprecated(forRemoval) from 2024.3 on (the verifier flags it against the 2026.x IDEs).
-        udidCombo.renderer = object : SimpleListCellRenderer<String>() {
-            override fun customize(list: JList<out String>, value: String?, index: Int, selected: Boolean, hasFocus: Boolean) {
-                val udid = value ?: ""
-                val name = deviceNames[udid]
-                text = if (name.isNullOrBlank()) udid else "$name — $udid"
-            }
-        }
+        deviceHint.text = "Looking for running devices…"
         val app = ApplicationManager.getApplication()
         // The device enumeration (adb / simctl) can take seconds — do it off the EDT via the
         // shared DeviceList loader (no more hand-rolled device/list parsing here), then populate
@@ -267,12 +345,27 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
                 emptyList() // engine down / no devices — leave the combo empty and editable
             }
             app.invokeLater({
+                if (isDisposed) return@invokeLater
+                val previous = selectedUdid()
+                udidCombo.removeAllItems()
+                deviceNames.clear()
+                devicePlatforms.clear()
                 for (device in found) {
                     deviceNames[device.id] = device.name
                     devicePlatforms[device.id] = device.platform
                     udidCombo.addItem(device.id)
                 }
-                if (udidCombo.itemCount == 1) udidCombo.selectedIndex = 0 else udidCombo.selectedItem = ""
+                udidCombo.selectedItem = chooseDevice(
+                    previous,
+                    found.map { it.id to it.platform },
+                    platformCombo.selectedItem as String,
+                )
+                deviceHint.text = when {
+                    found.isNotEmpty() -> ""
+                    !daemonService.isRunning() -> "Waiting for the engine to start…"
+                    else -> "None running — Generate boots one"
+                }
+                growToFit()
             }, ModalityState.any())
         }
     }
@@ -282,6 +375,19 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
         (udidCombo.editor.item ?: udidCombo.selectedItem)?.toString()?.trim().orEmpty()
 
     private fun comboBox(vararg items: String): ComboBox<String> = ComboBox(items.toList().toTypedArray())
+
+    /** Widen the dialog when a hint set after it opened no longer fits; never shrinks it (the
+     *  user may have resized it). Height is the collapsible group's job (packWindowHeight). */
+    private fun growToFit() {
+        val window = window ?: return
+        val width = window.preferredSize.width
+        if (width > window.width) window.setSize(width, window.height)
+    }
+
+    private fun hintLabel(): JBLabel = JBLabel().apply {
+        componentStyle = UIUtil.ComponentStyle.SMALL
+        fontColor = UIUtil.FontColor.BRIGHTER
+    }
 
     /** Repopulate the Framework list for the current language, dropping frameworks
      *  that don't apply to the current platform (Espresso is Android-only). Keeps
@@ -310,19 +416,25 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
 
     override fun createCenterPanel(): JComponent {
         // One Kotlin UI DSL panel for the whole form: the essentials up top, then Advanced as
-        // a collapsibleGroup that starts collapsed. The group must be a top-level element of
-        // this panel (not a nested panel{} dropped into a FormBuilder) or the dialog won't
-        // re-pack when it toggles — which left a large empty area under a collapsed Advanced.
-        return panel {
-            row { cell(detectButton) }
+        // a collapsibleGroup that starts collapsed. packWindowHeight re-packs the dialog height
+        // on every toggle: without it, collapsing Advanced left the dialog at its expanded
+        // height (taller than the IDE window) with a large empty area under the group.
+        val form = panel {
+            row {
+                cell(detectButton)
+                cell(detectStatus)
+            }
             row { cell(crossPlatformCheck) }
             row { cell(generateAllCheck) }
             row("App package / bundle id:") { cell(packageField) }
             row("Platform:") { cell(platformCombo) }
-            row("Device:") { cell(udidCombo) }
+            row("Device:") {
+                cell(udidCombo)
+                cell(deviceHint)
+            }
             row("Language / target:") { cell(languageCombo) }
             row("Framework:") { cell(frameworkCombo) }
-            row("Output directory:") { cell(outputField) }
+            row("Output directory:") { cell(outputField).columns(COLUMNS_LARGE) }
             row { cell(newProjectCheck) }
             collapsibleGroup("Advanced") {
                 row("Android backend:") { cell(driverCombo) }
@@ -341,13 +453,31 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
                 }
                 row("2FA submit button:") { cell(otpSubmitField) }
                 separator()
-                row("Install build first (.apk / .app):") { cell(buildPathField) }
+                row("Install build first (.apk / .app):") { cell(buildPathField).columns(COLUMNS_LARGE) }
                 row { cell(uninstallAfterCheck) }
                 row { cell(fuzzCheck) }
                 separator()
                 row("Max crawl steps:") { cell(maxStepsField) }
                 row("Max crawl depth:") { cell(maxDepthField) }
-            }.expanded = false
+            }.apply {
+                expanded = false
+                packWindowHeight = true
+            }
+        }
+        // Expanded Advanced is taller than a laptop screen: scroll the form past a share of the
+        // screen height instead of growing the dialog off-screen.
+        return object : JBScrollPane(form) {
+            override fun getPreferredSize(): Dimension {
+                val preferred = super.getPreferredSize()
+                val screen = if (isShowing) ScreenUtil.getScreenRectangle(this) else ScreenUtil.getMainScreenBounds()
+                val height = cappedFormHeight(preferred.height, screen.height)
+                if (height == preferred.height) return preferred
+                // Room for the vertical scrollbar, so capping the height never clips the width.
+                return Dimension(preferred.width + verticalScrollBar.preferredSize.width, height)
+            }
+        }.apply {
+            border = JBUI.Borders.empty()
+            horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
         }
     }
 
@@ -364,7 +494,7 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
         }
         // "Generate all" runs kit/generateMany, which has no install or cleanup step: the
         // action's install → crawl → uninstall orchestration belongs to the single-app path
-        // only. Say so here rather than dropping the options silently — "Detect from project"
+        // only. Say so here rather than dropping the options silently — project detection
         // auto-fills the build path, so the combination is one click away, and the crawls
         // would then run against whatever build already happens to be on each device.
         if (crossPlatformCheck.isVisible && crossPlatformCheck.isSelected) {
@@ -422,13 +552,86 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
         val text = field.text.trim()
         if (text.isEmpty()) return null
         val n = text.toIntOrNull()
-        return if (n == null || n <= 0) ValidationInfo("$label must be a positive whole number", field) else null
+        return if (n == null || n <= 0) ValidationInfo("$label should be a positive whole number", field) else null
     }
 
     /** The collected config, ready to send as `kit/generate` params. */
     private fun resolveOutput(out: String): String = resolveOutputPath(out, project.basePath)
 
     companion object {
+        /** What the user sees for a platform / backend / language id. The combos keep the ids
+         *  (they are kit/generate params); "csharp" and "ios" are not names to show anyone. */
+        private val DISPLAY_LABELS = mapOf(
+            "android" to "Android",
+            "ios" to "iOS",
+            "adb" to "adb",
+            "appium" to "Appium",
+            "auto" to "Auto (from the project)",
+            "python" to "Python",
+            "java" to "Java",
+            "kotlin" to "Kotlin",
+            "javascript" to "JavaScript",
+            "csharp" to "C#",
+            "maestro" to "Maestro",
+        )
+
+        /** The display label for an id; an unknown id is shown as is. */
+        fun displayLabel(id: String): String = DISPLAY_LABELS[id] ?: id
+
+        /** A combo renderer that shows [displayLabel] of each item's id. */
+        fun <T> labelRenderer(id: (T) -> String): SimpleListCellRenderer<T> = object : SimpleListCellRenderer<T>() {
+            override fun customize(list: JList<out T>, value: T?, index: Int, selected: Boolean, hasFocus: Boolean) {
+                text = value?.let { displayLabel(id(it)) } ?: ""
+            }
+        }
+
+        /** The Language entry for a stored preference. Assigning a value the combo's model
+         *  doesn't hold is a silent no-op that leaves whatever was showing, so the mapping must be
+         *  total: a settings file from an older build can still carry SWIFT or GO, neither of
+         *  which has a codegen target, and those land on the default rather than on nothing.
+         *  AUTO (no stored choice) follows the project: Kotlin when its root has a
+         *  build.gradle.kts, else Python. */
+        fun dialogLanguage(language: MTRSettings.Language, basePath: String?): String = when (language) {
+            MTRSettings.Language.JAVA -> "java"
+            MTRSettings.Language.KOTLIN -> "kotlin"
+            MTRSettings.Language.JAVASCRIPT, MTRSettings.Language.TYPESCRIPT -> "javascript"
+            MTRSettings.Language.CSHARP -> "csharp"
+            MTRSettings.Language.MAESTRO -> "maestro"
+            MTRSettings.Language.AUTO ->
+                if (basePath != null && File(basePath, "build.gradle.kts").isFile) "kotlin" else "python"
+            else -> "python"
+        }
+
+        /** The device to select after the list (re)loads: the one the user already picked or
+         *  typed, else the first running device of [platform], else none (""). [devices] are
+         *  (id, platform) pairs. */
+        fun chooseDevice(previous: String, devices: List<Pair<String, String>>, platform: String): String {
+            if (previous.isNotBlank()) return previous
+            return devices.firstOrNull { it.second == platform }?.first ?: ""
+        }
+
+        /** Which of several detected apps fills the form on open: the first on the form's
+         *  platform, else the first. No chooser pops up unasked; "Detect in another folder…"
+         *  keeps the explicit pick. [apps] is never empty. */
+        fun preferredApp(apps: List<JsonObject>, platform: String): JsonObject =
+            apps.firstOrNull { it.get("platform")?.asString == platform } ?: apps.first()
+
+        /** The one-line status for the on-open detection of the project. */
+        fun detectSummary(apps: List<JsonObject>): String {
+            val found = apps.joinToString(", ") {
+                "${it.get("package")?.asString} (${displayLabel(it.get("platform")?.asString ?: "")})"
+            }
+            return when (apps.size) {
+                0 -> "No Android or iOS app found in this project — enter the package id"
+                1 -> "Detected $found in this project"
+                else -> "${apps.size} apps detected in this project: $found"
+            }
+        }
+
+        /** The form's height in the dialog: its preferred height, capped to 70% of the screen
+         *  so the title bar and the OK/Cancel row still fit; beyond that the form scrolls. */
+        fun cappedFormHeight(preferred: Int, screenHeight: Int): Int = minOf(preferred, screenHeight * 7 / 10)
+
         /** Codegen targets that only produce runnable tests on one platform. Espresso is an
          *  Android instrumentation runner; its emitter happily writes androidx.test sources
          *  for an iOS bundle id, so the pairing has to be rejected here. */

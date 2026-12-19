@@ -5,6 +5,7 @@ import com.intellij.notification.NotificationAction
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.ex.ActionUtil
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
@@ -25,6 +26,12 @@ import java.io.File
  * new project — a runnable scaffold. Not a magic button; you configure it.
  */
 class GenerateKitAction : AnAction() {
+
+    init {
+        // Text beside the icon in the tool-window toolbar: icon-only, it sat next to Start/Stop
+        // Engine and read as one of them. Menus show the text anyway.
+        templatePresentation.putClientProperty(ActionUtil.SHOW_TEXT_IN_TOOLBAR, true)
+    }
 
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return

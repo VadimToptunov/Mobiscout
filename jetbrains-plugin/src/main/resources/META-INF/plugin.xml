@@ -6,93 +6,95 @@
     </vendor>
 
     <description><![CDATA[
-    <h1>Mobiscout - Intelligent Mobile Testing Platform</h1>
-    
-    <p>Point the IDE at a running app and get the artifacts a tester needs — a per-screen element
-    inventory, the app's interaction graph, and runnable tests — into a new or existing framework,
-    without leaving the IDE. Local-first: the engine runs on your machine, no servers.</p>
+    <p><b>Mobiscout crawls your Android or iOS app on an emulator or simulator and writes a runnable
+    Page-Object / BDD test suite into your project &mdash; offline, nothing uploaded.</b></p>
 
-    <h2>Key Features:</h2>
-    <ul>
-        <li><strong>📱 Device Management</strong> - Control Android emulators and iOS simulators directly from IDE</li>
-        <li><strong>🔍 UI Element Inspector</strong> - List the current screen's elements and copy or generate a ranked locator for any of them</li>
-        <li><strong>📊 Live Device Logs</strong> - Stream logcat/simctl logs in real-time</li>
-        <li><strong>🎯 Interactive Control</strong> - Tap the device screen from the IDE, mirrored live</li>
-        <li><strong>🧠 Ranked, self-healing selectors</strong> - accessibility-id → resource-id → text, with fallbacks; element types from a hybrid ML + heuristic classifier</li>
-        <li><strong>🔄 Interaction Graph</strong> - the app's navigation map, mined into multi-step, form-filling test paths, with structural findings (unreachable / dead-end screens)</li>
-        <li><strong>🌍 Multi-Language</strong> - generate tests in Python, Java, Kotlin, JavaScript, C# or Maestro (pytest / TestNG / JUnit / WebdriverIO / NUnit / YAML flows), imperative or BDD, flat files or Page-Object structure</li>
-        <li><strong>🔌 Backends</strong> - Appium (Android UiAutomator2 + iOS XCUITest) and on-device Espresso</li>
-        <li><strong>🔐 Gates</strong> - pass login, TOTP/2FA, biometric, QR/document-scan and permission prompts to test behind them</li>
-        <li><strong>➕ Only what's new</strong> - generate tests only for what your existing suite doesn't already cover</li>
-    </ul>
-    
-    <h2>Requirements:</h2>
-    <ul>
-        <li>For Android: Android Studio's SDK and an emulator or a connected device.
-        Crawling over adb needs nothing more; Appium-mode crawls and running the generated
-        kit need Node + Appium (<code>npm i -g appium</code>, then
-        <code>appium driver install uiautomator2</code>).</li>
-        <li>For iOS (macOS): Xcode and a simulator, plus Node + Appium with the
-        <code>xcuitest</code> driver (iOS crawls and kits run through Appium/XCUITest).</li>
-    </ul>
-    <p>No separate engine to install — Mobiscout sets up its own local engine
-    automatically on first use. Appium (above) is the one external tool the generated
-    tests run against; the plugin tells you if it isn't reachable rather than failing
-    silently.</p>
+    <p>Open your app's project and run <b>Tools &rarr; Mobiscout &rarr; Generate Test Kit&hellip;</b>.
+    The dialog starts filled in from the project &mdash; package or bundle id, platform, a build when
+    there is one, and a running device &mdash; so you pick a language and framework and press OK. The engine explores the
+    app screen by screen and writes a test project you can run as is.</p>
 
-    <h2>Getting started:</h2>
-    <ol>
-        <li>Open View → Tool Windows → Mobiscout.</li>
-        <li>Connect a device or boot an emulator.</li>
-        <li>Point it at your app and generate a test kit.</li>
-    </ol>
+    <h2>What you get</h2>
+    <ul>
+        <li><b>A runnable test suite</b> &mdash; Page Objects plus tests, or BDD feature files over the
+        same page objects, as its own project (dependencies, fixtures, tests).</li>
+        <li><b>Defect tests</b> &mdash; crashes and error screens the crawl runs into become tests that
+        fail until the app is fixed.</li>
+        <li><b>One suite for Android + iOS</b> &mdash; when the project holds both apps, one suite whose
+        tests run on either platform; the platform is picked at run time.</li>
+        <li><b>The app's map</b> &mdash; a per-screen element inventory with ranked locators
+        (accessibility id, then resource id, then text) and the interaction graph as Mermaid, DOT and
+        JSON, with unreachable and dead-end screens flagged.</li>
+        <li><b>Past the sign-in</b> &mdash; give a username and password, and a TOTP secret for 2FA,
+        and the crawl maps the app behind them. The password is never stored.</li>
+        <li><b>Stop any time</b> &mdash; cancel from the progress bar and keep the kit built from what
+        was explored so far.</li>
+        <li><b>Device tools</b> &mdash; boot emulators and simulators, mirror and tap the screen,
+        inspect the element tree and copy a locator, and stream device logs from the tool window.</li>
+    </ul>
+
+    <h2>Targets</h2>
+    <ul>
+        <li>Python &mdash; pytest, pytest-bdd, Behave</li>
+        <li>Java &mdash; TestNG, Cucumber</li>
+        <li>Kotlin &mdash; Appium, Cucumber, Espresso (Android only)</li>
+        <li>JavaScript &mdash; WebdriverIO, Cucumber</li>
+        <li>C# &mdash; NUnit, Reqnroll</li>
+        <li>Maestro &mdash; YAML flows</li>
+    </ul>
+    <p>See a generated kit without installing anything:
+    <a href="https://github.com/VadimToptunov/Mobiscout/tree/master/examples/shop_demo">examples/shop_demo</a>.</p>
+
+    <h2>Requirements</h2>
+    <table>
+        <tr><th align="left">To</th><th align="left">You need</th></tr>
+        <tr><td>Crawl an Android app</td>
+            <td>The Android SDK and an emulator or a connected device. Crawling over adb needs nothing else.</td></tr>
+        <tr><td>Crawl an iOS app</td>
+            <td>macOS with Xcode and a simulator, plus Node and Appium with the <code>xcuitest</code> driver.</td></tr>
+        <tr><td>Run a generated Appium-based suite</td>
+            <td>Node and Appium (<code>npm i -g appium</code>) with the <code>uiautomator2</code> (Android)
+            or <code>xcuitest</code> (iOS) driver, and the suite's own toolchain (Python, JDK, Node or .NET).</td></tr>
+        <tr><td>Run Espresso or Maestro tests</td>
+            <td>The app's Gradle build, or the Maestro CLI.</td></tr>
+    </table>
+
+    <h2>Engine download</h2>
+    <p>The plugin drives a local engine. On first use it downloads the self-contained engine for your
+    OS (about 33&ndash;52 MB) from this project's
+    <a href="https://github.com/VadimToptunov/Mobiscout/releases">GitHub releases</a>, checks it
+    against the published SHA-256 digest, and caches it in <code>~/.mobiscout/engine</code>. If the
+    download isn't possible, a <code>mobiscout</code> CLI on your PATH is used instead. After that
+    everything runs on your machine: your app, its build and the generated tests never leave it.</p>
 
     <p>Docs at <a href="https://github.com/VadimToptunov/Mobiscout">the repository</a>; questions and bugs via
     <a href="https://github.com/VadimToptunov/Mobiscout/issues">GitHub Issues</a>.</p>
     ]]>    </description>
 
     <change-notes><![CDATA[
-    <h3>1.0.0 — first stable release</h3>
+    <h3>1.0.0 &mdash; first stable release</h3>
     <ul>
-        <li><b>Engine + plugin reach 1.0 together.</b> Point the IDE at a running app and get
-        a per-screen element inventory, the interaction graph, and runnable tests — in Python,
-        Java, Kotlin, JavaScript, C# or Maestro, imperative or BDD, flat or Page-Object.</li>
-        <li><b>Smoother first run.</b> The one-time engine download now shows progress on the
-        tool-window auto-start, so a slow first download no longer looks like a hang.</li>
-        <li><b>Publish polish.</b> Trimmed change-notes, refreshed the feature list, and removed
-        the last deprecated IntelliJ API usages.</li>
+        <li><b>The Generate dialog fills itself in.</b> It detects the app in the open project
+        (package or bundle id, platform, build, a default language) and lists the running devices as
+        soon as the engine is up. <i>Detect in another folder&hellip;</i> covers apps outside it.</li>
+        <li><b>Stop a generation.</b> Cancel from the progress bar and keep a partial kit built from
+        what was explored.</li>
+        <li><b>A dialog that fits the screen.</b> Advanced re-packs when it collapses and scrolls when
+        it doesn't fit; the output path and the password fields are readable.</li>
+        <li><b>Clearer names.</b> <i>Generate Test Kit&hellip;</i> shows its text and a run icon in the
+        tool window; iOS, C# and Maestro read as such in the dialog and settings; the menu and the
+        notifications are called Mobiscout; the Devices table is read-only.</li>
+        <li><b>Smoother first run.</b> The one-time engine download shows progress.</li>
     </ul>
-    <h3>0.14.0 — senior kits, source/API tests, security scanning</h3>
+    <h3>0.14.0</h3>
     <ul>
-        <li><b>Generated kits rewritten to a senior bar.</b> Page-Object suites by default
-        for Python, Java, Kotlin, WebdriverIO and C# (new), with BDD on page objects
-        (pytest-bdd/Behave, Cucumber, Reqnroll) — from one model, not flat scripts.</li>
-        <li><b>One suite for Android + iOS.</b> The two platform models merge into a single
-        cross-platform suite; the platform is chosen at run time.</li>
-        <li><b>Tests that fail until the app is fixed.</b> Crashes and error screens become
-        failing defect tests; negative-form and robustness tests ship by default.</li>
-        <li><b>API tests from a crawl alone</b> via network capture, plus SwiftUI read from
-        the Swift AST for more accurate iOS locators and navigation.</li>
-        <li><b>Active API security scanning</b> (<code>security api --active</code>): SQLi,
-        XSS, path traversal, auth bypass, rate limiting and CORS — opt-in, authorized and
-        rate-limited; off by default.</li>
-        <li><b>Resilient runs:</b> a crashed session costs one test, not the run; one target
-        failing never costs the others.</li>
-    </ul>
-    <h3>0.13.3 — crawl quality + source-first graph</h3>
-    <ul>
-        <li><b>Interaction graph from source.</b> New <code>mobiscout source graph &lt;dir&gt;</code>
-        maps an app's screens and navigation straight from Android/Kotlin or iOS/Swift
-        source — no device — as Mermaid / DOT / JSON, so you see the predicted structure
-        before a crawl.</li>
-        <li><b>Dynamic lists no longer explode the crawl map.</b> A scrolling feed/list
-        was mapped as a new screen per row count; a list's length is treated as data now,
-        so the crawl reaches real screens instead of near-identical list states.</li>
-        <li><b>Appium starts itself from the CLI too.</b> <code>crawl --driver appium</code>
-        now auto-starts Appium (with <code>ANDROID_HOME</code>) like the IDE already did,
-        instead of failing with "No Appium server reachable".</li>
-        <li><b>Faster Android-over-Appium crawls</b> via an adaptive settle on native
-        screens, plus a safer negative-form probe and a Rust core on PyO3 0.29.</li>
+        <li><b>Page-Object suites by default</b> for Python, Java, Kotlin, WebdriverIO and C# (new),
+        with BDD over the same page objects (pytest-bdd, Behave, Cucumber, Reqnroll).</li>
+        <li><b>One suite for Android + iOS</b>, with the platform chosen at run time.</li>
+        <li><b>Defect tests:</b> crashes and error screens become tests that fail until the app is
+        fixed; negative-form and robustness tests ship by default.</li>
+        <li><b>A crashed session costs one test</b>, not the run; one target failing never costs the
+        others.</li>
     </ul>
     ]]></change-notes>
 
@@ -117,22 +119,24 @@
 
     <!-- Notification Group -->
     <extensions defaultExtensionNs="com.intellij">
-        <notificationGroup id="Mobiscout Framework" displayType="BALLOON"/>
+        <!-- The id stays stable (users' notification settings key on it); the shown name is "Mobiscout". -->
+        <notificationGroup id="Mobiscout Framework" displayType="BALLOON"
+                           bundle="messages.MobiscoutBundle" key="notification.group.mobiscout"/>
     </extensions>
 
     <actions>
-        <!-- The engine Start/Stop live in the Tools ▸ Mobiscout Framework menu below
+        <!-- The engine Start/Stop live in the Tools ▸ Mobiscout menu below
              (MTR.StartDaemon2 / MTR.StopDaemon2); the tool window builds its own toolbar in
              code. The former "MTR.ToolbarActions" group was never added to any menu — a dead
              duplicate registration — so it's gone. -->
         <!-- STEP 11: Enhanced Actions -->
-        <group id="MTR.MobiscoutActions" text="Mobiscout Framework" popup="true" icon="AllIcons.General.GearPlain">
+        <group id="MTR.MobiscoutActions" text="Mobiscout" popup="true" icon="AllIcons.General.GearPlain">
             <add-to-group group-id="ToolsMenu" anchor="last"/>
 
             <action id="MTR.GenerateKit" class="com.mobiletest.recorder.actions.GenerateKitAction"
-                    text="Generate Test Kit..."
-                    description="Configure parameters and generate an inventory, interaction graph and tests"
-                    icon="AllIcons.Actions.Download"/>
+                    text="Generate Test Kit…"
+                    description="Crawl the app and generate a runnable test suite, its inventory and interaction graph"
+                    icon="AllIcons.Actions.Execute"/>
             <action id="MTR.CaptureScreenshot" class="com.mobiletest.recorder.actions.CaptureScreenshotAction"
                     text="Save Device Screenshot..."
                     description="Capture the current device session's screen and save it to a PNG file"

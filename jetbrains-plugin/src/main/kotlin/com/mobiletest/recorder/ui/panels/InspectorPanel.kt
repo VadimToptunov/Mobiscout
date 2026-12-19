@@ -82,7 +82,7 @@ class InspectorPanel(
     }
 
     private inner class CopyLocatorAction :
-        AnAction("Copy locator", "Copy the most stable locator for the selected element", AllIcons.Actions.Copy) {
+        AnAction("Copy Locator", "Copy the most stable locator for the selected element", AllIcons.Actions.Copy) {
         override fun getActionUpdateThread() = ActionUpdateThread.EDT
         override fun update(e: AnActionEvent) {
             e.presentation.isEnabled = elementList.selectedValue != null
@@ -92,7 +92,7 @@ class InspectorPanel(
     }
 
     private inner class GenerateSelectorAction :
-        AnAction("Generate selector", "Generate a ranked self-healing selector", AllIcons.Actions.IntentionBulb) {
+        AnAction("Generate Selector", "Generate a ranked self-healing selector", AllIcons.Actions.IntentionBulb) {
         override fun getActionUpdateThread() = ActionUpdateThread.EDT
         override fun update(e: AnActionEvent) {
             e.presentation.isEnabled = elementList.selectedValue != null

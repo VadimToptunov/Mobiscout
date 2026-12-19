@@ -124,7 +124,7 @@ class LogsPanel(
         val bundle = appField.text.trim()
         val platform = selected?.platform ?: "ios"
         if (udid.isEmpty() || bundle.isEmpty()) {
-            Notifier.warn(project, "App Logs", "Pick a device and enter the app bundle id / package first.")
+            Notifier.warn(project, "App logs", "Pick a device and enter the app bundle id / package first.")
             return
         }
         lastStartError = null
@@ -147,7 +147,7 @@ class LogsPanel(
                     // engine that just returned this error plainly is.
                     Notifier.error(
                         project,
-                        "App Logs",
+                        "App logs",
                         lastStartError ?: "Couldn't start the log stream. Is the engine running?",
                     )
                 }
