@@ -55,12 +55,32 @@ internal object KitReport {
         val out = LinkedHashMap(params)
         out["max_steps"] = maxSteps(params) * 2
         if (stopReason == "time_budget") {
-            out["max_seconds"] = ((params["max_seconds"] as? Number)?.toInt() ?: DEFAULT_MAX_SECONDS) * 2
+            out["max_seconds"] = maxSeconds(params) * 2
         }
         return out
     }
 
     fun maxSteps(params: Map<String, Any>): Int = (params["max_steps"] as? Number)?.toInt() ?: 40
+
+    /** The crawl's wall-clock budget: its max_seconds, or the engine's default when unset. */
+    fun maxSeconds(params: Map<String, Any>): Int = (params["max_seconds"] as? Number)?.toInt() ?: DEFAULT_MAX_SECONDS
+
+    /** Slack over the crawl budget for what a kit run adds on top of the crawl: driver/Appium
+     *  setup, login seeding, codegen, scaffold and file writes. */
+    private const val RPC_SLACK_SECONDS = 20 * 60L
+
+    /**
+     * How long to wait for a crawl job's answer: the crawl budget plus [RPC_SLACK_SECONDS].
+     * Derived from the run, not fixed — "Crawl deeper" doubles max_seconds on a time-budget
+     * stop, and a fixed wait would fail a deeper run that is still legitimately crawling.
+     * [sequential]: the configs may crawl one after another (generateMany runs configs that
+     * share a device in turn), so their budgets add up; otherwise they crawl at once.
+     */
+    fun crawlRpcTimeoutMs(configs: List<Map<String, Any>>, sequential: Boolean): Long {
+        val budgets = configs.map { maxSeconds(it).toLong() }
+        val crawl = (if (sequential) budgets.sum() else budgets.maxOrNull()) ?: DEFAULT_MAX_SECONDS.toLong()
+        return (crawl + RPC_SLACK_SECONDS) * 1_000
+    }
 
     /** One defect the crawl tied to a tap (contract: kind, screen, control, evidence, test_file,
      *  test_name; crash_file when the engine kept a crash log for it). */
@@ -113,6 +133,26 @@ internal object KitReport {
         val f = File(path)
         return if (f.isAbsolute || outputDir.isNullOrBlank()) f else File(outputDir, path)
     }
+
+    /**
+     * The defect list(s) to offer, each with its action label: the engine's `defects_file`, else
+     * the kit's defects.md, else — a cross-platform kit from an engine without `defects_file`,
+     * whose defects.md is written only per platform — each platforms/<p>/defects.md, named by
+     * platform when there is more than one. Empty when none exists.
+     */
+    fun defectLists(summary: JsonObject?, kitDir: String?): List<Pair<String, File>> {
+        val single = resolve(string(summary, "defects_file"), kitDir)?.takeIf { it.isFile }
+            ?: kitDir?.let { File(it, "defects.md") }?.takeIf { it.isFile }
+        if (single != null) return listOf("Open all" to single)
+        val perPlatform = kitDir?.let { File(it, "platforms").listFiles() }.orEmpty()
+            .filter { it.isDirectory }
+            .sortedBy { it.name }
+            .mapNotNull { dir -> File(dir, "defects.md").takeIf { it.isFile }?.let { dir.name to it } }
+        if (perPlatform.size == 1) return listOf("Open all" to perPlatform.single().second)
+        return perPlatform.map { (platform, file) -> "Open ${PLATFORM_NAMES[platform] ?: platform} defects" to file }
+    }
+
+    private val PLATFORM_NAMES = mapOf("android" to "Android", "ios" to "iOS")
 
     /** "• Android — 12 screen(s), 30 case(s)" plus why it stopped: "stopped early: <reason>"
      *  for a partial crawl, else the stop reason when the engine gave one. */

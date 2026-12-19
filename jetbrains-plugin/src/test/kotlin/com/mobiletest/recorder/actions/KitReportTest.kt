@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
 import java.io.File
 
 /**
@@ -71,6 +72,34 @@ class KitReportTest {
         assertEquals(40, params["max_steps"], "the original run is left untouched for Retry")
     }
 
+    @Test
+    fun `the wait for a default crawl is the 30 minutes it always was`() {
+        val params = mapOf<String, Any>("package" to "com.app")
+        assertEquals(1_800_000L, KitReport.crawlRpcTimeoutMs(listOf(params), sequential = false))
+    }
+
+    @Test
+    fun `a chained crawl-deeper run is waited for past its own budget`() {
+        // 600 s → 1200 s → 2400 s: the second "Crawl deeper" asks for more than a fixed
+        // 30-minute wait, which would report "no response" while the engine still crawls.
+        val base = mapOf<String, Any>("package" to "com.app")
+        val twice = KitReport.deeperParams(KitReport.deeperParams(base, "time_budget"), "time_budget")
+        assertEquals(2400, twice["max_seconds"])
+        val timeout = KitReport.crawlRpcTimeoutMs(listOf(twice), sequential = false)
+        assertTrue(timeout > 2_400_000L, "waits $timeout ms for a 2400 s crawl")
+    }
+
+    @Test
+    fun `configs that may crawl one after another add up their budgets, parallel ones do not`() {
+        val deeper = KitReport.deeperParams(mapOf("package" to "a"), "time_budget") // 1200 s
+        val two = listOf(deeper, deeper + ("package" to "b"))
+        assertTrue(KitReport.crawlRpcTimeoutMs(two, sequential = true) > 2_400_000L)
+        assertEquals(
+            KitReport.crawlRpcTimeoutMs(listOf(deeper), sequential = false),
+            KitReport.crawlRpcTimeoutMs(two, sequential = false),
+        )
+    }
+
     // --- defects -----------------------------------------------------------------------
 
     @Test
@@ -97,6 +126,33 @@ class KitReportTest {
     @Test
     fun `no defects key means no defects`() {
         assertEquals(0, KitReport.defectCount(summary("""{"screens": 2}""")))
+    }
+
+    @Test
+    fun `the engine's defects_file is the list to open`(@TempDir kit: File) {
+        val json = File(kit, "defects.json").apply { writeText("[]") }
+        File(kit, "defects.md").writeText("# Defects")
+        val s = summary("""{"defects": 1, "defects_file": "${json.path.replace("\\", "\\\\")}"}""")
+        assertEquals(listOf("Open all" to json), KitReport.defectLists(s, kit.path))
+    }
+
+    @Test
+    fun `a cross-platform kit from an older engine opens each platform's defects md`(@TempDir kit: File) {
+        // Today's engine writes defects.md only under platforms/<p>/ and sends a bare count.
+        val android = File(kit, "platforms/android/defects.md").apply { parentFile.mkdirs(); writeText("a") }
+        val ios = File(kit, "platforms/ios/defects.md").apply { parentFile.mkdirs(); writeText("i") }
+        val s = summary("""{"cross_platform": true, "defects": 2}""")
+        assertEquals(
+            listOf("Open Android defects" to android, "Open iOS defects" to ios),
+            KitReport.defectLists(s, kit.path),
+        )
+        ios.delete()
+        assertEquals(listOf("Open all" to android), KitReport.defectLists(s, kit.path))
+    }
+
+    @Test
+    fun `no defect list on disk offers none`(@TempDir kit: File) {
+        assertEquals(emptyList<Pair<String, File>>(), KitReport.defectLists(summary("""{"defects": 2}"""), kit.path))
     }
 
     // --- paths, lines ------------------------------------------------------------------

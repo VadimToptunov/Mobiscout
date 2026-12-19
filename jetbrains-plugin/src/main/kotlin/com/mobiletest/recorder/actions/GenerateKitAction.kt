@@ -160,7 +160,7 @@ class GenerateKitAction : AnAction() {
                         val install = daemonService.installApp(platform, device, buildPath)
                         val ok = install?.get("ok")?.asBoolean ?: false
                         if (!ok) {
-                            val detail = install?.get("detail")?.asString ?: "No response from the daemon."
+                            val detail = install?.get("detail")?.asString ?: "No response from the engine."
                             throw IllegalStateException("Install failed: $detail")
                         }
                     }
@@ -188,7 +188,7 @@ class GenerateKitAction : AnAction() {
 
                     // 2. Crawl and generate.
                     indicator.text = "Crawling ${params["package"]} and generating tests…"
-                    val result = runCrawlJob(daemonService, indicator, "kit/generate", params)
+                    val result = runCrawlJob(daemonService, indicator, "kit/generate", params, KitReport.crawlRpcTimeoutMs(listOf(params), sequential = false))
 
                     val screens = result.get("screens")?.asInt ?: 0
                     val cases = result.get("cases")?.asInt ?: 0
@@ -389,7 +389,14 @@ class GenerateKitAction : AnAction() {
                     withEngine(project, daemonService) { generateCrossPlatform(project, daemonService, configs) }
                 }
                 try {
-                    val result = runCrawlJob(daemonService, indicator, "kit/generateCrossPlatform", mapOf("configs" to configs))
+                    val result = runCrawlJob(
+                        daemonService,
+                        indicator,
+                        "kit/generateCrossPlatform",
+                        mapOf("configs" to configs),
+                        // The two platforms crawl at once, each on its own device.
+                        KitReport.crawlRpcTimeoutMs(configs, sequential = false),
+                    )
                     val platforms = result.getAsJsonObject("platforms")
                     val names = listOf("android" to "Android", "ios" to "iOS")
                     val maxSteps = configs.firstOrNull()?.let { KitReport.maxSteps(it) }
@@ -467,6 +474,8 @@ class GenerateKitAction : AnAction() {
                         indicator,
                         "kit/generateMany",
                         mapOf("configs" to configs, "parallel" to true),
+                        // Configs that share a device crawl one after another.
+                        KitReport.crawlRpcTimeoutMs(configs, sequential = true),
                     )
                     val results = result.getAsJsonArray("results").map { it.asJsonObject }
                     val failed = results.count { KitReport.string(it, "error") != null }
@@ -619,15 +628,14 @@ class GenerateKitAction : AnAction() {
         val withTest = defects.firstOrNull { KitReport.resolve(it.testFile, kitDir)?.isFile == true }
         val crashLog = defects.firstNotNullOfOrNull { d -> KitReport.resolve(d.crashFile, kitDir)?.takeIf { it.isFile } }
             ?: kitDir?.let { File(it, "crashes").listFiles()?.filter { f -> f.isFile }?.minByOrNull { f -> f.name } }
-        val list = KitReport.resolve(KitReport.string(summary, "defects_file"), kitDir)?.takeIf { it.isFile }
-            ?: kitDir?.let { File(it, "defects.md") }?.takeIf { it.isFile }
         val actions = listOfNotNull(
             withTest?.let { d ->
                 NotificationAction.createSimple("Open test") { openTest(project, KitReport.resolve(d.testFile, kitDir)!!, d.testName) }
             },
             crashLog?.let { f -> NotificationAction.createSimple("Open crash log") { Notifier.openInEditor(project, f) } },
-            list?.let { f -> NotificationAction.createSimple("Open all") { Notifier.openInEditor(project, f) } },
-        )
+        ) + KitReport.defectLists(summary, kitDir).map { (label, f) ->
+            NotificationAction.createSimple(label) { Notifier.openInEditor(project, f) }
+        }
         Notifier.warn(project, title, body, *actions.toTypedArray())
     }
 
@@ -685,13 +693,6 @@ class GenerateKitAction : AnAction() {
     }
 
     private companion object {
-        // The engine caps the crawl itself (wall-clock budget, default 600 s); the full
-        // kit/generate then adds driver/Appium setup, codegen, scaffold and file writes on top.
-        // Give the RPC generous slack over that budget so a legitimate long crawl that runs to
-        // its own self-termination isn't reported as "no response from daemon" while the engine
-        // finishes and writes the kit. (The JsonRpcClient default equals the crawl budget.)
-        private const val KIT_RPC_TIMEOUT_MS = 1_800_000L // 30 min
-
         // kit/cancel only sets a flag in the engine, answered at once by its reader thread.
         private const val CANCEL_RPC_TIMEOUT_MS = 10_000L
 
@@ -713,12 +714,17 @@ class GenerateKitAction : AnAction() {
         indicator: ProgressIndicator,
         method: String,
         params: Map<String, Any>,
+        // The engine caps the crawl itself (max_seconds); this waits for that budget plus slack
+        // for setup and codegen (KitReport.crawlRpcTimeoutMs), so a legitimate long crawl that
+        // runs to its own self-termination isn't reported as "no response" while the engine
+        // finishes and writes the kit.
+        timeoutMs: Long,
     ): JsonObject {
-        val client = daemonService.getClient() ?: throw IllegalStateException("No response from daemon")
+        val client = daemonService.getClient() ?: throw IllegalStateException("The Mobiscout engine isn't running.")
         return client.callCancellable(
             method,
             params,
-            KIT_RPC_TIMEOUT_MS,
+            timeoutMs,
             isCancelled = { indicator.isCanceled },
             onCancel = {
                 indicator.text = "Stopping the crawl — keeping what it explored so far…"

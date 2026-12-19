@@ -11,6 +11,7 @@ import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.openapi.vfs.LocalFileSystem
+import com.mobiletest.recorder.services.EngineLog
 import com.mobiletest.recorder.services.MTRDaemonService
 import com.mobiletest.recorder.settings.MTRSettingsConfigurable
 import java.io.File
@@ -46,28 +47,44 @@ object Notifier {
     }
 
     private val RPC_PREFIX = Regex("""JSON-RPC Error \(-?\d+\):\s*""")
-    private val TIMEOUT = Regex("""within (\d+)\s?ms""")
-    private val CONNECTION_CLOSED = Regex("""(?i)daemon connection (is )?closed""")
+    // The plugin's OWN transport strings (JsonRpcClient), matched exactly. Engine and
+    // third-party text — adb's "cannot connect to daemon", an engine "within 500ms" — is
+    // the real cause in its own words and must reach the user untouched.
+    private val RPC_TIMEOUT = Regex("""No response from daemon for '([^']*)' within (\d+)ms""")
+    private val CONNECTION_CLOSED = Regex("""^daemon connection closed$|^Daemon connection is closed; cannot call '[^']*'\.$""")
 
     /**
      * The words to show the user for a failure: the cause in plain language, not transport
      * noise. Strips the `JSON-RPC Error (n):` prefix (anywhere — an install failure wraps the
-     * engine's error in its own message), turns a millisecond timeout into minutes or seconds,
-     * says "engine" rather than "daemon" (the user never installed a daemon), and names a dead
-     * connection for what it is: the engine stopped.
+     * engine's error in its own message), and rewrites only the plugin's own transport
+     * messages: an RPC timeout says "engine" (the user never installed a daemon) and a
+     * duration they can read, and a dead connection is named for what it is — the engine
+     * stopped. Everything else is passed through as the engine or tool wrote it.
      */
     fun userMessage(error: Throwable): String {
         val raw = error.message?.trim().orEmpty()
         if (raw.isEmpty()) return "Unexpected error (${error.javaClass.simpleName})."
-        if (CONNECTION_CLOSED.containsMatchIn(raw)) {
+        return userMessage(raw)
+    }
+
+    /** [userMessage] for an error that arrives as text (a JSON-RPC error object's message). */
+    fun userMessage(message: String): String {
+        val text = message.trim().replace(RPC_PREFIX, "")
+        if (CONNECTION_CLOSED.containsMatchIn(text)) {
             return "The Mobiscout engine stopped while working on this. Restart it and try again."
         }
-        return raw
-            .replace(RPC_PREFIX, "")
-            .replace(TIMEOUT) { "within ${humanDuration(it.groupValues[1].toLong())}" }
-            .replace("from daemon", "from the engine")
-            .replace(Regex("""\bdaemon\b"""), "engine")
-            .replace(Regex("""\bDaemon\b"""), "Engine")
+        return text.replace(RPC_TIMEOUT) {
+            "No response from the engine for '${it.groupValues[1]}' within ${humanDuration(it.groupValues[2].toLong())}"
+        }
+    }
+
+    /** Why the engine didn't start, for "Couldn't start the engine". An engine that exits while
+     *  starting (a crash at start-up — the most common start failure after the download) closes
+     *  the connection mid health/check: say that, and where its cause is, not "connection closed". */
+    fun engineStartFailure(error: Throwable): String {
+        val text = error.message?.trim().orEmpty().replace(RPC_PREFIX, "")
+        if (CONNECTION_CLOSED.containsMatchIn(text)) return "The engine exited while starting — see the engine log."
+        return userMessage(error)
     }
 
     /** 1_800_000 → "30 minutes", 15_000 → "15 seconds". */
@@ -84,15 +101,20 @@ object Notifier {
 
     /** Opens the engine's own log (its stderr) in an editor tab — where the real cause of an
      *  engine failure is. The device Logs tab only shows the app's logcat, not this. */
-    fun showEngineLogAction(project: Project?): AnAction =
-        object : NotificationAction("Show engine log") {
+    fun showEngineLogAction(project: Project?): AnAction {
+        // The engine this notification is about: a Restart or Retry since starts a new one, and
+        // its log is then the previous one (see EngineLog).
+        val generation = EngineLog.generation
+        return object : NotificationAction("Show engine log") {
             override fun actionPerformed(e: AnActionEvent, notification: Notification) {
                 val target = e.project ?: project ?: return
-                if (!openInEditor(target, MTRDaemonService.logFile())) {
-                    info(target, "Engine log", "The engine hasn't written a log yet (${MTRDaemonService.logFile().path}).")
+                val log = EngineLog.forGeneration(MTRDaemonService.logDir(), generation)
+                if (!openInEditor(target, log)) {
+                    info(target, "Engine log", "The engine hasn't written a log yet (${log.path}).")
                 }
             }
         }
+    }
 
     /** Runs [retry] once; the notification expires so a second click can't start a second run. */
     fun retryAction(retry: () -> Unit): AnAction = NotificationAction.createSimpleExpiring("Retry", retry)

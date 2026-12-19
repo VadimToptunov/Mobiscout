@@ -46,8 +46,43 @@ class NotifierTest {
     }
 
     @Test
-    fun `daemon becomes engine, keeping the capital`() {
-        assertEquals("Engine busy: the engine is crawling", Notifier.userMessage(IllegalStateException("Daemon busy: the daemon is crawling")))
+    fun `adb's own daemon is not renamed to the engine`() {
+        // adb stderr the engine passes through as an install failure's detail: the adb server
+        // is the problem here, and blaming the Mobiscout engine would send the user the wrong way.
+        val adb = "Install failed: * daemon not running; starting now at tcp:5037\nadb: error: cannot connect to daemon"
+        assertEquals(adb, Notifier.userMessage(IllegalStateException(adb)))
+    }
+
+    @Test
+    fun `an engine-side millisecond duration is left as the engine wrote it`() {
+        val ex = JsonRpcException(-32603, "element did not appear within 500ms")
+        assertEquals("element did not appear within 500ms", Notifier.userMessage(ex))
+    }
+
+    @Test
+    fun `a third-party closed connection is not reported as the engine stopping`() {
+        val ex = IllegalStateException("Install failed: usbmuxd daemon connection closed by peer")
+        assertEquals("Install failed: usbmuxd daemon connection closed by peer", Notifier.userMessage(ex))
+    }
+
+    @Test
+    fun `an engine that dies while starting says so, not the transport text`() {
+        // The reader fails the in-flight health/check with this when the engine exits at start-up.
+        assertEquals(
+            "The engine exited while starting — see the engine log.",
+            Notifier.engineStartFailure(JsonRpcException(-1, "daemon connection closed")),
+        )
+    }
+
+    @Test
+    fun `a wedged engine's start failure reads as plain words`() {
+        val ex = IOException("No response from daemon for 'health/check' within 15000ms")
+        assertEquals("No response from the engine for 'health/check' within 15 seconds", Notifier.engineStartFailure(ex))
+    }
+
+    @Test
+    fun `an engine error that arrives as text is cleaned the same way`() {
+        assertEquals("No module named appium", Notifier.userMessage("JSON-RPC Error (-32603): No module named appium"))
     }
 
     @Test
