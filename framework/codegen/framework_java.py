@@ -116,9 +116,11 @@ def _methods(fm: FrameworkModel, page: PageDef) -> List[dict]:
     for e in page.elements:
         label = e.label or e.key.replace("_", " ")
         base = {"key": e.key, "label": label, "pascal": pascal(e.key), "camel": camel(e.key)}
-        if e.role == "input" or e.key in used_enters:
+        entered = e.role == "input" or e.key in used_enters
+        if entered:
             methods.append({**base, "kind": "enter"})
-        elif e.role == "tap" or e.key in used_taps:
+        # A tapped field (a search box that opens a search screen) needs its tap too.
+        if (e.role == "tap" and not entered) or e.key in used_taps or e.navigates_to:
             target = fm.page(e.navigates_to) if e.navigates_to else None
             methods.append(
                 {
