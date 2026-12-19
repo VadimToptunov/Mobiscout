@@ -67,8 +67,10 @@ def _statements(bm: BddModel, d: StepDef) -> Tuple[List[str], Set[str]]:
 
 # Every step file with a value un-escapes it the way bdd_model.step_value escaped it.
 _JS_TEXT = r"""
-/** A step's quoted value, un-escaped: \" \\ \n in the feature are " \ and a line break. */
-const text = (value) => value.replace(/\\(.)/g, (_, c) => ({ n: '\n', r: '\r' })[c] ?? c);
+/** A step's quoted value, un-escaped: \" \\ \n \uXXXX in the feature are " \ a line break and that character. */
+const text = (value) =>
+  value.replace(/\\(u[0-9a-fA-F]{4}|.)/g, (_, c) =>
+    c.length === 5 ? String.fromCharCode(parseInt(c.slice(1), 16)) : ({ n: '\n', r: '\r' })[c] ?? c);
 """
 
 

@@ -91,12 +91,16 @@ def _call(bm: BddModel, d: StepDef, new: str, driver: str) -> Tuple[str, Set[str
 
 # Every step class with a value un-escapes it the way bdd_model.step_value escaped it.
 _JAVA_TEXT = r"""
-    /** A step's quoted value, un-escaped: \" \\ \n in the feature are " \ and a line break. */
+    /** A step's quoted value, un-escaped: \" \\ \n \\uXXXX in the feature are " \ a line break and that character. */
     private static String text(String value) {
         StringBuilder out = new StringBuilder();
         for (int i = 0; i < value.length(); i++) {
             char c = value.charAt(i);
-            if (c == '\\' && i + 1 < value.length()) {
+            if (c == '\\' && i + 5 < value.length() && value.charAt(i + 1) == 'u'
+                    && value.substring(i + 2, i + 6).matches("[0-9a-fA-F]{4}")) {
+                out.append((char) Integer.parseInt(value.substring(i + 2, i + 6), 16));
+                i += 5;
+            } else if (c == '\\' && i + 1 < value.length()) {
                 char next = value.charAt(++i);
                 out.append(next == 'n' ? '\n' : next == 'r' ? '\r' : next);
             } else {
@@ -108,13 +112,13 @@ _JAVA_TEXT = r"""
 """
 
 _KOTLIN_TEXT = r'''
-    /** A step's quoted value, un-escaped: \" \\ \n in the feature are " \ and a line break. */
+    /** A step's quoted value, un-escaped: \" \\ \n \uXXXX in the feature are " \ a line break and that character. */
     private fun text(value: String): String =
-        Regex("""\\(.)""").replace(value) {
+        Regex("""\\(u[0-9a-fA-F]{4}|.)""").replace(value) {
             when (val c = it.groupValues[1]) {
                 "n" -> "\n"
                 "r" -> "\r"
-                else -> c
+                else -> if (c.length == 5) c.substring(1).toInt(16).toChar().toString() else c
             }
         }
 '''

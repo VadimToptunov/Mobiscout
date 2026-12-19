@@ -294,21 +294,31 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
     return pages, by_fp
 
 
+def _defect_edges(result: CrawlResult) -> List[Tuple[str, CrawlElement, str]]:
+    """The taps (src, element, dst) that landed on a generic error screen — the bug, not a
+    destination: once it is fixed, the tap goes somewhere else."""
+    return [(f.src, f.element, f.dst) for f in result.findings if f.kind == "error_screen" and f.dst]
+
+
 def _defect_screens(result: CrawlResult) -> Set[str]:
-    """Fingerprints of the generic error screens the crawl's findings landed on — the bug,
-    not a destination: once it is fixed, the tap goes somewhere else."""
-    return {f.dst for f in result.findings if f.kind == "error_screen" and f.dst}
+    """Fingerprints only a defect tap reaches. A fingerprint ignores text, so an ordinary page
+    whose label once read "Something went wrong" shares it with that error state: the launch
+    screen, and any screen another tap enters, is a page of the app, not the bug."""
+    defect_edges = _defect_edges(result)
+    entry = next(iter(result.screens), None)
+    entered = {t[2] for t in result.transitions if t[0] != t[2] and tuple(t) not in defect_edges}
+    return {dst for _, _, dst in defect_edges} - entered - {entry}
 
 
 def _wire_navigation(result: CrawlResult, app_package: str, by_fp: Dict[str, PageDef]) -> None:
     """Record, per tappable element, the page its tap opens — so ``tap_x()`` can return the
     next page object, the way a hand-written POM chains pages. Only real taps: a ``probe``
     (a form submitted invalid to reach its error state) and a ``gate`` (the synthetic auth
-    crossing) are not what tapping the control does, and a tap into a defect's error screen
-    is the bug (its ``defect`` test), not navigation."""
-    defect_fps = _defect_screens(result)
+    crossing) are not what tapping the control does, and the tap that hit a defect's error
+    screen is the bug (its ``defect`` test), not navigation."""
+    defect_edges = _defect_edges(result)
     for transition in result.transitions:
-        if getattr(transition, "kind", "tap") != "tap" or transition[2] in defect_fps:
+        if getattr(transition, "kind", "tap") != "tap" or tuple(transition) in defect_edges:
             continue
         from_fp, element, to_fp = transition
         src, dst = by_fp.get(from_fp), by_fp.get(to_fp)
@@ -510,6 +520,11 @@ def build_framework_model(result: CrawlResult, model: TestModel, app_package: st
     defect_pages = {by_fp[fp].name for fp in _defect_screens(result) if fp in by_fp}
     for sc in navigation + _flow_scenarios(model.cases, pages, skipped) + robustness + defects:
         if sc.defect is None and any(c.page in defect_pages for c in sc.calls):
+            sc.calls, sc.skip = [], (
+                "It visits the error screen of a recorded defect, so it would pass only while the bug is there; "
+                "the defect's own test covers that screen."
+            )
+            skipped.append(sc)
             continue
         sig = tuple((c.page, c.op, c.element, c.value) for c in sc.calls)
         if sig in seen_sigs:  # the same test reached two ways — keep one

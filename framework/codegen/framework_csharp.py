@@ -283,12 +283,13 @@ def _step_body(bm: BddModel, d: StepDef) -> Tuple[str, Set[str]]:
 
 # Every step class with a value un-escapes it the way bdd_model.step_value escaped it.
 _CS_UNESCAPE = r"""
-    /// <summary>A step's quoted value, un-escaped: \" \\ \n in the feature are " \ and a line break.</summary>
+    /// <summary>A step's quoted value, un-escaped: \" \\ \n \uXXXX in the feature are " \ a line break and that character.</summary>
     private static string Unescape(string value) =>
-        System.Text.RegularExpressions.Regex.Replace(value, @"\\(.)", m => m.Groups[1].Value switch
+        System.Text.RegularExpressions.Regex.Replace(value, @"\\(u[0-9a-fA-F]{4}|.)", m => m.Groups[1].Value switch
         {
             "n" => "\n",
             "r" => "\r",
+            var c when c.Length == 5 => ((char)System.Convert.ToInt32(c.Substring(1), 16)).ToString(),
             var c => c,
         });
 """

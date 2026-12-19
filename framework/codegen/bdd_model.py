@@ -111,18 +111,26 @@ def _words(text: str) -> str:
     return " ".join(_UNSAFE.sub(" ", text or "").split())
 
 
+# The line boundaries besides \n and \r that Python's str.splitlines breaks at — behave reads a
+# feature with it, so one raw in a step splits the step and the whole feature fails to parse.
+_LINE_BOUNDARIES = "\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+
+
 def step_value(value: Optional[str]) -> str:
     """A step's value as written between the quotes of a Gherkin step — escaped, never
-    altered: ``\\`` ``"`` and line breaks become ``\\\\`` ``\\"`` ``\\n`` ``\\r``, and every
-    step definition un-escapes it (``\\X`` -> ``X``, ``\\n``/``\\r`` -> the line break), so
-    a BDD kit types and compares exactly what the Page-Object kit does. A ``'`` right after
-    a backslash is escaped as well: Cucumber's ``{string}`` itself turns ``\\'`` (and
-    ``\\"``) into the bare quote, and must not eat a backslash the value really has."""
+    altered: ``\\`` ``"`` and line breaks become ``\\\\`` ``\\"`` ``\\n`` ``\\r``, any other
+    line boundary (see ``_LINE_BOUNDARIES``) ``\\uXXXX``, and every step definition un-escapes
+    it (``\\X`` -> ``X``, ``\\n``/``\\r``/``\\uXXXX`` -> that character), so a BDD kit types
+    and compares exactly what the Page-Object kit does. A ``'`` right after a backslash is
+    escaped as well: Cucumber's ``{string}`` itself turns ``\\'`` (and ``\\"``) into the bare
+    quote, and must not eat a backslash the value really has."""
     out: List[str] = []
     prev = ""
     for ch in value or "":
         if ch in '\\"' or (ch == "'" and prev == "\\"):
             out.append("\\" + ch)
+        elif ch in _LINE_BOUNDARIES:
+            out.append(f"\\u{ord(ch):04x}")
         else:
             out.append({"\n": "\\n", "\r": "\\r"}.get(ch, ch))
         prev = ch

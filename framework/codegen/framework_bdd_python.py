@@ -103,8 +103,12 @@ def _pattern(d: StepDef) -> str:
 # The ``Text`` parse type every step module with a value defines: the quoted value, empty
 # allowed, un-escaped the way bdd_model.step_value escaped it.
 _TEXT_TYPE = r'''def text(value):
-    """A step's quoted value, un-escaped: \\" \\\\ \\n in the feature are " \\ and a line break."""
-    return re.sub(r"\\(.)", lambda m: {"n": "\n", "r": "\r"}.get(m.group(1), m.group(1)), value)
+    """A step's quoted value, un-escaped: \\" \\\\ \\n \\uXXXX in the feature are " \\ a line break and that character."""
+
+    def char(c):
+        return chr(int(c[1:], 16)) if len(c) == 5 else {"n": "\n", "r": "\r"}.get(c, c)
+
+    return re.sub(r"\\(u[0-9a-fA-F]{4}|.)", lambda m: char(m.group(1)), value)
 
 
 text.pattern = r'(?:[^"\\]|\\.)*'

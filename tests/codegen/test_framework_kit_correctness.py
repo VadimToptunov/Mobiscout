@@ -204,6 +204,49 @@ def test_a_defect_is_tested_as_a_defect_only():
     enshrined = [sc.name for sc in fm.scenarios if not sc.defect and any(c.page == error_page for c in sc.calls)]
     assert not enshrined, enshrined
     assert fm.pages[0].element("load_statements").navigates_to is None
+    # Left out loudly, never silently: each one is reported as skipped, with the reason.
+    assert [sc.name for sc in fm.skipped if "error screen of a recorded defect" in (sc.skip or "")]
+
+
+def _error_on_an_ordinary_page() -> CrawlResult:
+    """Cards links to Home (the entry page) and to Accounts, which Home's tap also enters. A
+    defect tap that met "Something went wrong" in one of those pages' labels has the page's own
+    fingerprint (fingerprints ignore text when a resource-id is present)."""
+    from framework.crawler.models import Transition
+
+    to_acc, to_cards = _el(BT, "Accounts", rid="to_acc", y=100), _el(BT, "Cards", rid="to_cards", y=200)
+    see_acc, go_home = _el(BT, "See accounts", rid="see_acc", y=100), _el(BT, "Back home", rid="go_home", y=200)
+    home = CrawlScreen("home", [_el(TV, "Home", rid="title", clk=False), to_acc, to_cards])
+    accounts = CrawlScreen(
+        "accounts",
+        [_el(TV, "Accounts", rid="title", clk=False), _el(TV, "$1,234.00", rid="balance", clk=False, y=50)],
+    )
+    cards = CrawlScreen("cards", [_el(TV, "Cards", rid="title", clk=False), see_acc, go_home])
+    res = CrawlResult(screens={"home": home, "accounts": accounts, "cards": cards})
+    res.transitions = [
+        Transition("home", to_acc, "accounts"),
+        Transition("home", to_cards, "cards"),
+        Transition("cards", see_acc, "accounts"),
+        Transition("cards", go_home, "home"),
+    ]
+    return res
+
+
+@pytest.mark.parametrize("dst", ["home", "accounts"])
+def test_a_page_that_once_showed_an_error_keeps_its_tests(dst):
+    from framework.crawler.models import Finding
+
+    baseline = _fm(_error_on_an_ordinary_page())
+    res = _error_on_an_ordinary_page()
+    edge = next(t for t in res.transitions if t.src == "cards" and t.dst == dst)
+    res.findings = [Finding("error_screen", "cards", edge.element, dst, "Something went wrong")]
+    fm = _fm(res)
+    assert [sc.name for sc in fm.scenarios if not sc.defect] == [sc.name for sc in baseline.scenarios]
+    assert len(fm.skipped) == len(baseline.skipped), [sc.skip for sc in fm.skipped]
+    # Only the tap that hit the error is not navigation; another tap into the same page is.
+    home, cards = fm.pages[0], fm.pages[2]
+    assert home.element("accounts").navigates_to == "Accounts"
+    assert cards.element("see_accounts" if dst == "accounts" else "back_home").navigates_to is None
 
 
 # --- a BDD step's value ---------------------------------------------------------------
@@ -224,6 +267,8 @@ _STEP_VALUES = [
     '\\"',
     "' OR '1'='1",
     "éèê€£¥™😀🔥",
+    # Every other line boundary Python's str.splitlines (behave's parser) breaks a line at.
+    "a\u2028b\u2029c\x85d\x0be\x0cf\x1cg\x1dh\x1ei",
 ]
 _CUCUMBER_STRING = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"')
 
@@ -273,6 +318,24 @@ def test_python_bdd_steps_capture_the_exact_value():
         assert match["value"] == value
 
 
+def test_behave_parses_every_step_value_back_exactly():
+    import parse
+    from behave.parser import parse_feature
+
+    from framework.codegen.bdd_model import step_value
+    from framework.codegen.framework_bdd_python import _TEXT_TYPE
+
+    namespace = {"re": re}
+    exec(_TEXT_TYPE, namespace)  # noqa: S102 - the generated helper, run as the kit runs it
+    pattern = parse.compile('I enter "{value:Text}" into Email', extra_types={"Text": namespace["text"]})
+    feature = "Feature: f\n\n" + "".join(
+        f'  Scenario: s{i}\n    When I enter "{step_value(v)}" into Email\n\n' for i, v in enumerate(_STEP_VALUES)
+    )
+    steps = [sc.steps for sc in parse_feature(feature).scenarios]
+    assert [len(s) for s in steps] == [1] * len(_STEP_VALUES), "a value broke its step across lines"
+    assert [pattern.parse(s[0].name)["value"] for s in steps] == _STEP_VALUES
+
+
 def test_js_cucumber_steps_receive_the_exact_value(tmp_path):
     import json
     import shutil
@@ -315,7 +378,9 @@ def test_java_cucumber_steps_receive_the_exact_value(tmp_path):
         encoding="utf-8",
         check=True,
     )
-    assert run.stdout.splitlines() == [v.replace("\n", "<LF>") for v in _STEP_VALUES * 2], json.dumps(given)
+    # Split on the line separator println writes only: a value's U+2028 is not a line break.
+    printed = [line.rstrip("\r") for line in run.stdout.split("\n")[:-1]]
+    assert printed == [v.replace("\n", "<LF>") for v in _STEP_VALUES * 2], json.dumps(given)
 
 
 @pytest.mark.parametrize("target", ["python_pytest_bdd", "java_cucumber", "js_cucumber", "csharp_reqnroll"])
