@@ -157,10 +157,33 @@ def generate_selector(params: Dict[str, Any]) -> Dict[str, Any]:
 class JSONRPCServer:
     """JSON-RPC 2.0 server for IDE plugin communication."""
 
-    # Wall-clock backstop for an IDE-driven crawl so a wedged device can't hang the
-    # single-threaded daemon forever. Generous — a real crawl is bounded by max_steps
-    # well under this; a caller may override via the request's max_seconds.
+    # Wall-clock backstop for an IDE-driven crawl so a wedged device can't crawl forever.
+    # Generous — a real crawl is bounded by max_steps well under this; a caller may
+    # override via the request's max_seconds.
     _DEFAULT_KIT_MAX_SECONDS = 600
+
+    # Methods that crawl (minutes): each runs as a background job so the reader keeps
+    # answering — health, device lists, screenshots, and kit/cancel — while it runs.
+    _JOB_METHODS = frozenset(
+        {"kit/generate", "kit/generateMany", "kit/generateCrossPlatform", "codegen/generate", "flow/getGraph"}
+    )
+    # Methods that drive or reconfigure a device. Refused while a job runs, so they can't
+    # tap through, reinstall, or restart the device under a crawl. (Before jobs, the
+    # serial loop queued them behind the crawl; refusing at once is the honest version.)
+    _BUSY_METHODS = frozenset(
+        {
+            "session/start",
+            "action/tap",
+            "action/swipe",
+            "action/type",
+            "app/install",
+            "app/uninstall",
+            "device/start",
+            "device/stop",
+            "device/prepare",
+        }
+    )
+    _BUSY_CODE = -32001  # JSON-RPC implementation-defined server error: busy with a job
 
     def __init__(self) -> None:
         # A GUI-launched IDE gives the engine a minimal PATH (no adb/emulator), so
@@ -182,6 +205,11 @@ class JSONRPCServer:
         # life of a connection so a log stream started over TCP reaches the TCP client
         # instead of leaking to the daemon's own stdout.
         self._emit_sink: Optional[Callable[[str], None]] = None
+        # The one running crawl job (see _JOB_METHODS) and its stop signal. One at a time:
+        # every job drives a device, and two crawls of one device corrupt each other.
+        self._job: Optional[threading.Thread] = None
+        self._job_lock = threading.Lock()
+        self._job_cancel = threading.Event()
 
         self.handlers = {
             "health/check": self.handle_health_check,
@@ -197,6 +225,7 @@ class JSONRPCServer:
             "kit/generate": self.handle_kit_generate,
             "kit/generateMany": self.handle_kit_generate_many,
             "kit/generateCrossPlatform": self.handle_kit_generate_cross_platform,
+            "kit/cancel": self.handle_kit_cancel,
             "codegen/generate": self.handle_kit_generate,  # alias: same parameterized pipeline
             "flow/getGraph": self.handle_flow_get_graph,
             "environment/detect": self.handle_environment_detect,
@@ -332,8 +361,8 @@ class JSONRPCServer:
         if not params.get("package"):
             raise ValueError("flow/getGraph requires 'package'")
         # Same wall-clock backstop as kit/generate — this crawls too, and an unbounded
-        # crawl on a wedged device blocks every later RPC on the single-threaded daemon.
-        return crawl_graph({"max_seconds": self._DEFAULT_KIT_MAX_SECONDS, **params})
+        # crawl on a wedged device would hold the job slot (and the device) forever.
+        return crawl_graph({"max_seconds": self._DEFAULT_KIT_MAX_SECONDS, **params}, cancel=self._job_cancel)
 
     def handle_environment_detect(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Report the automation toolchain (Appium/drivers/SDK/Java/Xcode) with
@@ -357,9 +386,9 @@ class JSONRPCServer:
         if not params.get("package"):
             raise ValueError("kit/generate requires 'package'")
         # Default a wall-clock budget so an IDE-driven crawl on a wedged device (adb
-        # command hangs, dead WDA) can't block the single-threaded daemon indefinitely;
-        # a caller-supplied max_seconds still wins.
-        return run_kit({"max_seconds": self._DEFAULT_KIT_MAX_SECONDS, **params})
+        # command hangs, dead WDA) can't hold the job slot indefinitely; a caller-supplied
+        # max_seconds still wins. kit/cancel ends it sooner, keeping the partial map.
+        return run_kit({"max_seconds": self._DEFAULT_KIT_MAX_SECONDS, **params}, cancel=self._job_cancel)
 
     def handle_kit_generate_many(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Crawl → kit for several apps in one call — a project's Android and iOS apps, or
@@ -376,7 +405,7 @@ class JSONRPCServer:
                 raise ValueError("each config in kit/generateMany requires 'package'")
         # Default the wall-clock budget per config (see handle_kit_generate).
         configs = [{"max_seconds": self._DEFAULT_KIT_MAX_SECONDS, **c} for c in configs]
-        return {"results": run_kits(configs, parallel=bool(params.get("parallel", True)))}
+        return {"results": run_kits(configs, parallel=bool(params.get("parallel", True)), cancel=self._job_cancel)}
 
     def handle_kit_generate_cross_platform(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """ONE kit for a project's Android and iOS apps: both crawled (each on its own device),
@@ -390,7 +419,20 @@ class JSONRPCServer:
             if not config.get("package"):
                 raise ValueError("each config in kit/generateCrossPlatform requires 'package'")
         # Default the wall-clock budget per config (see handle_kit_generate).
-        return run_cross_platform_kit([{"max_seconds": self._DEFAULT_KIT_MAX_SECONDS, **c} for c in configs])
+        return run_cross_platform_kit(
+            [{"max_seconds": self._DEFAULT_KIT_MAX_SECONDS, **c} for c in configs], cancel=self._job_cancel
+        )
+
+    def handle_kit_cancel(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Stop the running crawl job at its next step. The job still answers its own
+        request — with the kit built from the screens explored so far, flagged
+        ``ended_early`` — so cancelling never throws away a long crawl's work.
+        Returns ``{"cancelled": false}`` when no job is running."""
+        with self._job_lock:
+            running = self._job is not None and self._job.is_alive()
+            if running:
+                self._job_cancel.set()
+        return {"cancelled": running}
 
     def handle_health_check(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -950,6 +992,76 @@ class JSONRPCServer:
                 {"jsonrpc": "2.0", "id": None, "error": {"code": -32603, "message": f"Internal error: {str(e)}"}}
             )
 
+    def _peek_method(self, line: str) -> "tuple[Optional[str], Any]":
+        """The (method, id) of a request line, or (None, None) when it isn't a well-formed
+        request — :meth:`_process_line` then answers with the proper error. Oversized lines
+        are never parsed here, so the size guard in _process_line still runs first."""
+        if len(line) > self._MAX_MESSAGE_BYTES:
+            return None, None
+        try:
+            request = json.loads(line)
+        except ValueError:
+            return None, None
+        if not isinstance(request, dict):
+            return None, None
+        return request.get("method"), request.get("id")
+
+    def _dispatch(self, line: str, write: Callable[[str], None]) -> None:
+        """Answer one request line through ``write`` (which must serialize its own output).
+
+        A crawl (see _JOB_METHODS) runs on a worker thread and answers when it finishes,
+        so the reader keeps serving meanwhile — JSON-RPC responses carry their request id,
+        and the plugin's client matches them out of order. While a job runs, a second job
+        or a device-driving method is refused at once with a busy error."""
+        method, request_id = self._peek_method(line)
+        if method in self._JOB_METHODS or method in self._BUSY_METHODS:
+            with self._job_lock:
+                busy = self._job is not None and self._job.is_alive()
+                if not busy and method in self._JOB_METHODS:
+                    self._job_cancel = threading.Event()  # a fresh signal per job
+                    self._job = threading.Thread(
+                        target=self._run_job, args=(line, write), name=f"mobiscout-job {method}", daemon=True
+                    )
+                    self._job.start()
+                    return
+            if busy:
+                write(json.dumps(self._busy_error(request_id, str(method))))
+                return
+        response = self._process_line(line)
+        if response is not None:
+            write(response)
+
+    def _busy_error(self, request_id: Any, method: str) -> Dict[str, Any]:
+        """The JSON-RPC error for a request refused because a crawl job holds the device."""
+        what = "A crawl is already running" if method in self._JOB_METHODS else f"'{method}' is unavailable"
+        return {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "error": {
+                "code": self._BUSY_CODE,
+                "message": f"{what} while a crawl is running — wait for it to finish, or cancel it.",
+            },
+        }
+
+    def _run_job(self, line: str, write: Callable[[str], None]) -> None:
+        """Body of a job thread: run the request, then answer it (if its client is still there)."""
+        response = self._process_line(line)
+        if response is None:
+            return
+        try:
+            write(response)
+        except (OSError, ValueError):  # the client went away mid-crawl (closed socket / pipe)
+            logger.warning("crawl job finished after its client disconnected; result not delivered")
+
+    def _wait_for_job(self) -> None:
+        """Block until the running job (if any) has answered. Called when the input ends,
+        so a request piped in on its own (``echo … | mobiscout daemon``) still completes and
+        prints its result before exit — the same as when the loop ran it inline."""
+        with self._job_lock:
+            job = self._job
+        if job is not None:
+            job.join()
+
     def run_stdio(self) -> None:
         """Run server using stdin/stdout."""
         logger.info("Starting JSON-RPC server (stdio mode)")
@@ -958,13 +1070,15 @@ class JSONRPCServer:
         with self._io_lock:
             print(self._ready_notification(), flush=True)
 
+        def _write(response: str) -> None:
+            # Under the io lock so a job's response and a log-stream notification can't
+            # interleave mid-line with this one.
+            with self._io_lock:
+                print(response, flush=True)
+
         for line in sys.stdin:
-            response = self._process_line(line)
-            if response is not None:
-                # Under the io lock so a concurrent log-stream notification can't
-                # interleave mid-line with this response.
-                with self._io_lock:
-                    print(response, flush=True)
+            self._dispatch(line, _write)
+        self._wait_for_job()
 
     def run_tcp(self, port: int, host: str = "127.0.0.1") -> None:
         """Serve JSON-RPC over TCP, one client at a time — enough for the IDE
@@ -993,15 +1107,19 @@ class JSONRPCServer:
                         with self._io_lock:
                             stream.write((self._ready_notification() + "\n").encode("utf-8"))
                             stream.flush()
-                        for raw in stream:
-                            response = self._process_line(raw.decode("utf-8", "replace"))
-                            if response is None:
-                                continue
-                            # Under the io lock so a log-stream notification can't
-                            # interleave mid-line with this response (as in stdio mode).
+
+                        def _write(response: str, _s: Any = stream) -> None:
+                            # Under the io lock so a job's response and a log-stream
+                            # notification can't interleave mid-line (as in stdio mode).
                             with self._io_lock:
-                                stream.write((response + "\n").encode("utf-8"))
-                                stream.flush()
+                                _s.write((response + "\n").encode("utf-8"))
+                                _s.flush()
+
+                        for raw in stream:
+                            self._dispatch(raw.decode("utf-8", "replace"), _write)
+                        # Finish (not abandon) a crawl this client started, as stdio does,
+                        # before taking the next client — one device, one crawl at a time.
+                        self._wait_for_job()
                 except Exception as e:
                     # One client dropping or sending garbage must not take the daemon
                     # down — log it and go back to accept the next client.

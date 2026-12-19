@@ -21,7 +21,7 @@ from __future__ import annotations
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Deque, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Deque, Dict, List, Optional, Tuple
 
 from framework.crawler.errors import CrawlerDriverError
 from framework.crawler.form_values import (
@@ -151,11 +151,16 @@ class AppCrawler:
         allow_destructive: bool = False,
         max_seconds: float = 0.0,
         max_novelty_gap: int = 25,
+        should_stop: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.driver = driver
         self.app_package = app_package
         self.max_steps = max_steps
         self.max_depth = max_depth
+        # External stop request (the IDE's Cancel, via the daemon's kit/cancel). Polled at
+        # the same loop boundaries as the budgets, so a cancel ends the crawl at the next
+        # step and keeps the map gathered so far — like an expired budget, but flagged.
+        self._should_stop = should_stop
         # Wall-clock budget (0 = disabled). A step-only budget can't bound a crawl
         # whose per-step device reads are slow (e.g. an Android hybrid screen whose
         # uiautomator dump crawls) — the deadline caps total run time regardless.
@@ -898,6 +903,12 @@ class AppCrawler:
         """All three budgets: the step count, the wall clock (when set), and the
         novelty plateau (when set). Checked at every loop boundary so a slow device
         caps total run time and a saturated crawl stops instead of re-treading."""
+        if self._should_stop is not None and self._should_stop():
+            # Partial, never silent: the kit built from this map must read as "as far as
+            # we got", not as the app's real shape (see CrawlResult.ended_early).
+            if not result.ended_early:
+                result.ended_early = f"cancelled by the user after {len(result.screens)} screen(s)"
+            return False
         if result.steps >= self.max_steps or time.monotonic() >= self._deadline:
             return False
         # Re-anchor the plateau counter whenever the map grew a new screen template.
