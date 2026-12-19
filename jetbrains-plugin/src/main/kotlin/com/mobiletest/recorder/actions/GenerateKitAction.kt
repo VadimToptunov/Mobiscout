@@ -75,15 +75,6 @@ class GenerateKitAction : AnAction() {
         val appPackage = dialog.appPackage()
         val platform = dialog.platform()
 
-        if (buildPath.isNotEmpty() && deviceId.isEmpty()) {
-            Notifier.error(
-                project,
-                "Install build",
-                "Set the Device UDID (Appium) to install the build on — install needs a target device.",
-            )
-            return
-        }
-
         // Android + iOS: crawl both and write ONE suite that runs on either platform.
         val crossConfigs = dialog.crossPlatformConfigs()
         if (crossConfigs.size == 2) {
@@ -118,8 +109,9 @@ class GenerateKitAction : AnAction() {
                     if (indicator.isCanceled) return
                     params["udid"] = device
 
-                    // 1. Install the build on the device, if one was given. Fail the
-                    //    whole run on an install failure — there is nothing to crawl.
+                    // 1. Install the build on the device, if one was given — the chosen one, or the
+                    //    one step 0 found or booted. Fail the whole run on an install failure —
+                    //    there is nothing to crawl.
                     if (buildPath.isNotEmpty()) {
                         indicator.text = "Installing $buildPath on $device…"
                         val install = daemonService.installApp(platform, device, buildPath)

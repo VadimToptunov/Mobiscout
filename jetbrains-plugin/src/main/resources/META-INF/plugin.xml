@@ -10,8 +10,8 @@
     Page-Object / BDD test suite into your project &mdash; offline, nothing uploaded.</b></p>
 
     <p>Open your app's project and run <b>Tools &rarr; Mobiscout &rarr; Generate Test Kit&hellip;</b>.
-    The dialog starts filled in from the project &mdash; package or bundle id, platform, a build when
-    there is one, and a running device &mdash; so you pick a language and framework and press OK. The engine explores the
+    The dialog starts filled in from the project &mdash; package or bundle id, platform and a
+    running device &mdash; so you pick a language and framework and press OK. The engine explores the
     app screen by screen and writes a test project you can run as is.</p>
 
     <h2>What you get</h2>
@@ -75,7 +75,7 @@
     <h3>1.0.0 &mdash; first stable release</h3>
     <ul>
         <li><b>The Generate dialog fills itself in.</b> It detects the app in the open project
-        (package or bundle id, platform, build, a default language) and lists the running devices as
+        (package or bundle id, platform, a default language) and lists the running devices as
         soon as the engine is up. <i>Detect in another folder&hellip;</i> covers apps outside it.</li>
         <li><b>Stop a generation.</b> Cancel from the progress bar and keep a partial kit built from
         what was explored.</li>

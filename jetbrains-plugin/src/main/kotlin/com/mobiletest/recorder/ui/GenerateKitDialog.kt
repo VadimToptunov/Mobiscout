@@ -13,6 +13,7 @@ import com.intellij.openapi.ui.TextFieldWithBrowseButton
 import com.intellij.openapi.ui.ValidationInfo
 import com.intellij.openapi.ui.popup.JBPopupFactory
 import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.util.text.StringUtil
 import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.ScreenUtil
 import com.intellij.ui.dsl.builder.COLUMNS_LARGE
@@ -74,7 +75,7 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
         "maestro" to listOf("YAML flows" to "maestro"),
     )
 
-    // The open project is detected when the dialog opens (package/platform/build filled in);
+    // The open project is detected when the dialog opens (package/platform filled in);
     // this button points detection at a different folder — a monorepo module, a sibling repo.
     private val detectButton = JButton("Detect in another folder…")
     // What the detection found (or didn't), so a filled form says where its values came from.
@@ -91,7 +92,7 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
     // Still editable, so a device the engine can't see yet can be typed in.
     private val udidCombo = ComboBox<String>().apply { isEditable = true }
     private val deviceNames = HashMap<String, String>() // udid -> friendly name
-    private val devicePlatforms = HashMap<String, String>() // udid -> platform
+    private val devicePlatforms = LinkedHashMap<String, String>() // udid -> platform, in list order
     // "Looking for running devices…" while the list loads, and what an empty list means after.
     private val deviceHint = hintLabel()
 
@@ -173,6 +174,11 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
         platformCombo.addActionListener {
             reloadFrameworks()
             applyPlatform()
+            // A listed device of the old platform would fail validation ("That device is android,
+            // but the platform is set to ios") — swap it for one of the new platform, or none.
+            val selected = selectedUdid()
+            val device = reconcileDevice(selected, devicePlatforms.toList(), platformCombo.selectedItem as String)
+            if (device != selected) udidCombo.selectedItem = device
         }
 
         // .apk is a file, .app is a bundle directory — allow either. Title/description
@@ -280,18 +286,20 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
                 crossPlatformCheck.isVisible = platforms.containsAll(listOf("android", "ios"))
                 if (auto) {
                     detectStatus.text = detectSummary(detectedApps)
+                    detectStatus.toolTipText = detectTooltip(detectedApps)
                     growToFit()
                     // Don't overwrite a package typed while detection ran.
                     if (detectedApps.isNotEmpty() && packageField.text.isBlank()) {
-                        fillFromApp(preferredApp(detectedApps, platformCombo.selectedItem as String))
+                        fillFromApp(preferredApp(detectedApps, platformCombo.selectedItem as String), onOpen = true)
                     }
                     if (packageField.text.isBlank()) packageField.requestFocusInWindow()
                     return
                 }
                 detectStatus.text = ""
+                detectStatus.toolTipText = null
                 when {
                     apps == null || apps.size() == 0 -> setErrorText("No Android or iOS app found in that folder.")
-                    apps.size() == 1 -> fillFromApp(apps[0].asJsonObject)
+                    apps.size() == 1 -> fillFromApp(apps[0].asJsonObject, onOpen = false)
                     else -> chooseApp(apps)
                 }
             }
@@ -309,23 +317,23 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
             .setTitle("Which app?")
             .setItemChosenCallback { chosen ->
                 val idx = labels.indexOf(chosen)
-                if (idx >= 0) fillFromApp(apps[idx].asJsonObject)
+                if (idx >= 0) fillFromApp(apps[idx].asJsonObject, onOpen = false)
             }
             .createPopup()
             .showInCenterOf(rootPane)
     }
 
-    /** Fill package / platform / build from a detected app, and auto-pick a connected
-     *  device of that platform so an Android app lands on an Android device, not an iOS one. */
-    private fun fillFromApp(app: JsonObject) {
+    /** Fill package / platform (and, see [detectedBuild], the build) from a detected app, and
+     *  auto-pick a connected device of that platform so an Android app lands on an Android
+     *  device, not an iOS one. [onOpen] is the on-open detection of the open project. */
+    private fun fillFromApp(app: JsonObject, onOpen: Boolean) {
         packageField.text = app.get("package")?.asString ?: ""
         val platform = app.get("platform")?.asString
         if (platform != null) {
             platformCombo.selectedItem = platform
             devicePlatforms.entries.firstOrNull { it.value == platform }?.let { udidCombo.selectedItem = it.key }
         }
-        val build = app.get("build_path")
-        if (build != null && !build.isJsonNull) buildPathField.text = build.asString
+        detectedBuild(app, onOpen)?.let { buildPathField.text = it }
     }
 
     /** (Re)populate the Device dropdown from the engine's running/connected devices, shown
@@ -376,11 +384,12 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
 
     private fun comboBox(vararg items: String): ComboBox<String> = ComboBox(items.toList().toTypedArray())
 
-    /** Widen the dialog when a hint set after it opened no longer fits; never shrinks it (the
-     *  user may have resized it). Height is the collapsible group's job (packWindowHeight). */
+    /** Widen the dialog when a hint set after it opened no longer fits, up to 90% of the screen
+     *  (it must never be pushed off it); never shrinks it (the user may have resized it). Height
+     *  is the collapsible group's job (packWindowHeight). */
     private fun growToFit() {
         val window = window ?: return
-        val width = window.preferredSize.width
+        val width = cappedDialogWidth(window.preferredSize.width, ScreenUtil.getScreenRectangle(window).width)
         if (width > window.width) window.setSize(width, window.height)
     }
 
@@ -494,8 +503,8 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
         }
         // "Generate all" runs kit/generateMany, which has no install or cleanup step: the
         // action's install → crawl → uninstall orchestration belongs to the single-app path
-        // only. Say so here rather than dropping the options silently — project detection
-        // auto-fills the build path, so the combination is one click away, and the crawls
+        // only. Say so here rather than dropping the options silently — "Detect in another
+        // folder…" fills the build path, so the combination is one click away, and the crawls
         // would then run against whatever build already happens to be on each device.
         if (crossPlatformCheck.isVisible && crossPlatformCheck.isSelected) {
             CROSS_PLATFORM_UNSUPPORTED[selectedTarget()]?.let { return ValidationInfo(it, frameworkCombo) }
@@ -534,11 +543,6 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
             multiAppTargetError(selectedTarget(), detectedApps.mapNotNull { it.get("platform")?.asString })?.let {
                 return ValidationInfo(it, frameworkCombo)
             }
-        }
-        // "Install build first" needs a target device — catch it here instead of after the
-        // dialog closes (the action rejected it with a notification and made you reopen).
-        if (buildPathField.text.isNotBlank() && selectedUdid().isBlank()) {
-            return ValidationInfo("Choose a device (UDID) to install the build on", udidCombo)
         }
         // Reject garbage in the crawl limits instead of silently coercing it to the default.
         positiveIntError(maxStepsField, "Max crawl steps")?.let { return it }
@@ -610,23 +614,53 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
             return devices.firstOrNull { it.second == platform }?.first ?: ""
         }
 
+        /** The device to keep once the platform is [platform]: a listed device of another platform
+         *  is swapped for the first listed device of [platform], or none ("" — Generate boots one).
+         *  A device of [platform], or a hand-typed serial the engine didn't list, is kept. */
+        fun reconcileDevice(selected: String, devices: List<Pair<String, String>>, platform: String): String {
+            val listedPlatform = devices.firstOrNull { it.first == selected }?.second ?: return selected
+            return if (listedPlatform == platform) selected else chooseDevice("", devices, platform)
+        }
+
+        /** The build a detected app puts in "Install build first", or null to leave the field as
+         *  is. Only an explicit "Detect in another folder…" fills it: on open, the field sits in the
+         *  collapsed Advanced group, and a build filled there unseen made Generate install whatever
+         *  APK the project last built over the app on the device. */
+        fun detectedBuild(app: JsonObject, onOpen: Boolean): String? {
+            if (onOpen) return null
+            val build = app.get("build_path") ?: return null
+            return if (build.isJsonNull) null else build.asString
+        }
+
         /** Which of several detected apps fills the form on open: the first on the form's
          *  platform, else the first. No chooser pops up unasked; "Detect in another folder…"
          *  keeps the explicit pick. [apps] is never empty. */
         fun preferredApp(apps: List<JsonObject>, platform: String): JsonObject =
             apps.firstOrNull { it.get("platform")?.asString == platform } ?: apps.first()
 
-        /** The one-line status for the on-open detection of the project. */
-        fun detectSummary(apps: List<JsonObject>): String {
-            val found = apps.joinToString(", ") {
-                "${it.get("package")?.asString} (${displayLabel(it.get("platform")?.asString ?: "")})"
-            }
-            return when (apps.size) {
-                0 -> "No Android or iOS app found in this project — enter the package id"
-                1 -> "Detected $found in this project"
-                else -> "${apps.size} apps detected in this project: $found"
-            }
+        private fun appLabel(app: JsonObject): String =
+            "${app.get("package")?.asString} (${displayLabel(app.get("platform")?.asString ?: "")})"
+
+        /** The one-line status for the on-open detection of the project. Past two apps it only
+         *  counts them — a workspace folder can hold dozens, and listing them all on one line
+         *  widened the dialog off the screen; [detectTooltip] carries the list. */
+        fun detectSummary(apps: List<JsonObject>): String = when (apps.size) {
+            0 -> "No Android or iOS app found in this project — enter the package id"
+            1 -> "Detected ${appLabel(apps[0])} in this project"
+            2 -> "2 apps detected in this project: ${apps.joinToString(", ") { appLabel(it) }}"
+            else -> "${apps.size} apps detected in this project — hover to see them"
         }
+
+        /** The status tooltip: every detected app, one per line, when [detectSummary] only counts
+         *  them; else null. */
+        fun detectTooltip(apps: List<JsonObject>): String? {
+            if (apps.size <= 2) return null
+            return apps.joinToString("<br>", "<html>", "</html>") { StringUtil.escapeXmlEntities(appLabel(it)) }
+        }
+
+        /** The dialog's width when it grows to fit: its preferred width, capped to 90% of the
+         *  screen so it is never pushed off it (the form doesn't scroll sideways). */
+        fun cappedDialogWidth(preferred: Int, screenWidth: Int): Int = minOf(preferred, screenWidth * 9 / 10)
 
         /** The form's height in the dialog: its preferred height, capped to 70% of the screen
          *  so the title bar and the OK/Cancel row still fit; beyond that the form scrolls. */

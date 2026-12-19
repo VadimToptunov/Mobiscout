@@ -182,6 +182,61 @@ class GenerateKitDialogTest {
     }
 
     @Test
+    fun `a platform change swaps a listed device of the other platform`() {
+        val devices = listOf("emulator-5554" to "android", "SIM-1" to "ios", "SIM-2" to "ios")
+        // Android emulator pre-selected, platform switched to iOS: the first simulator takes over.
+        assertEquals("SIM-1", GenerateKitDialog.reconcileDevice("emulator-5554", devices, "ios"))
+        // Only an Android device running and the platform is iOS: none — Generate boots a simulator.
+        assertEquals("", GenerateKitDialog.reconcileDevice("emulator-5554", listOf("emulator-5554" to "android"), "ios"))
+    }
+
+    @Test
+    fun `a platform change keeps a matching device, a typed serial and no device`() {
+        val devices = listOf("emulator-5554" to "android", "SIM-2" to "ios", "SIM-1" to "ios")
+        assertEquals("SIM-1", GenerateKitDialog.reconcileDevice("SIM-1", devices, "ios"))
+        // A serial the engine didn't list has no known platform: the user typed it, keep it.
+        assertEquals("my-typed-serial", GenerateKitDialog.reconcileDevice("my-typed-serial", devices, "ios"))
+        assertEquals("", GenerateKitDialog.reconcileDevice("", devices, "ios"))
+    }
+
+    @Test
+    fun `on-open detection never fills Install build first, an explicit detect does`() {
+        // Any Android project built once has an APK under build/outputs; filled unseen into the
+        // collapsed Advanced group it was installed over the app on the device, or (no device
+        // running) made Generate refuse to run.
+        val built = app("com.acme.bank", "android").apply {
+            addProperty("build_path", "/p/app/build/outputs/apk/accessibility/debug/app-accessibility-debug.apk")
+        }
+        assertEquals(null, GenerateKitDialog.detectedBuild(built, onOpen = true))
+        assertEquals(
+            "/p/app/build/outputs/apk/accessibility/debug/app-accessibility-debug.apk",
+            GenerateKitDialog.detectedBuild(built, onOpen = false),
+        )
+        val noBuild = app("com.acme.bank", "android").apply { add("build_path", com.google.gson.JsonNull.INSTANCE) }
+        assertEquals(null, GenerateKitDialog.detectedBuild(noBuild, onOpen = false))
+        assertEquals(null, GenerateKitDialog.detectedBuild(app("com.acme.bank", "android"), onOpen = false))
+    }
+
+    @Test
+    fun `a folder with many apps keeps the status short and lists them in the tooltip`() {
+        // A workspace folder held 17 apps: listed on one line, the status was ~670 characters and
+        // widened the dialog off the screen.
+        val apps = (1..17).map { app("com.example.workspace.app$it", if (it % 2 == 0) "ios" else "android") }
+        val summary = GenerateKitDialog.detectSummary(apps)
+        assertEquals("17 apps detected in this project — hover to see them", summary)
+        assertEquals(true, summary.length <= 80, summary)
+        val tooltip = GenerateKitDialog.detectTooltip(apps)!!
+        for (it in 1..17) assertEquals(true, "com.example.workspace.app$it " in tooltip, "app$it")
+        assertEquals(null, GenerateKitDialog.detectTooltip(apps.take(2)))  // the status lists them itself
+    }
+
+    @Test
+    fun `the dialog never grows wider than the screen`() {
+        assertEquals(700, GenerateKitDialog.cappedDialogWidth(700, 1440))  // fits: unchanged
+        assertEquals(1296, GenerateKitDialog.cappedDialogWidth(4000, 1440))  // capped to 90%
+    }
+
+    @Test
     fun `the form scrolls instead of growing past the screen`() {
         assertEquals(500, GenerateKitDialog.cappedFormHeight(500, 1080))  // fits: unchanged
         assertEquals(537, GenerateKitDialog.cappedFormHeight(900, 768))  // 13" laptop: capped to 70%
