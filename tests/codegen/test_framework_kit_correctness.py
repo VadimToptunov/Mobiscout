@@ -140,3 +140,44 @@ def test_a_rejected_form_check_cannot_heal_onto_the_next_screen(fixture):
             s.value for p in fm.pages if p is not page for e in p.elements for s in [e.selector, *e.selector.fallbacks]
         }
         assert not chain & others, f"{sc.name}: the 'still here' check also matches another screen: {chain & others}"
+
+
+# --- synthetic crawl edges ------------------------------------------------------------
+
+
+def test_a_gate_edge_is_not_wired_as_navigation():
+    from framework.crawler.models import Transition
+
+    email = _el(ET, rid="email", desc="Email", y=100)
+    login = CrawlScreen(
+        "login",
+        [
+            _el(TV, "Sign in to Acme", clk=False),
+            email,
+            _el(ET, rid="pwd", desc="Password"),
+            _el(BT, "Log in", rid="go"),
+        ],
+    )
+    home = CrawlScreen("home", [_el(TV, "Dashboard", clk=False), _el(BT, "Transfers", rid="tx", y=100)])
+    res = CrawlResult(screens={"login": login, "home": home})
+    # The crawler's synthetic auth crossing, labelled with the gate's first control.
+    res.transitions = [Transition("login", email, "home", kind="gate")]
+    res.gated = {"home"}
+    fm = _fm(res)
+    assert fm.pages[0].element("email").navigates_to is None
+    assert not [sc.name for sc in fm.scenarios if "_opens_" in sc.name]
+
+
+def test_a_probe_edge_is_not_wired_as_navigation():
+    from framework.crawler.models import Transition
+
+    submit = _el(BT, "Continue", rid="go", y=200)
+    form = CrawlScreen("form", [_el(TV, "Your details", clk=False), _el(ET, rid="mail", desc="Email", y=100), submit])
+    err = CrawlScreen("err", [_el(TV, "Check your email", clk=False), _el(BT, "Try again", rid="retry", y=100)])
+    ok = CrawlScreen("ok", [_el(TV, "All set", clk=False), _el(BT, "Done", rid="done", y=100)])
+    res = CrawlResult(screens={"form": form, "err": err, "ok": ok})
+    # Recorded first: the form submitted with invalid data to reach its error state.
+    res.transitions = [Transition("form", submit, "err", kind="probe"), Transition("form", submit, "ok", kind="tap")]
+    fm = _fm(res)
+    assert fm.pages[0].element("continue_").navigates_to == "AllSet"
+    assert not [sc.name for sc in fm.scenarios if "check_your_email" in sc.name and "_opens_" in sc.name]

@@ -291,8 +291,13 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
 
 def _wire_navigation(result: CrawlResult, app_package: str, by_fp: Dict[str, PageDef]) -> None:
     """Record, per tappable element, the page its tap opens — so ``tap_x()`` can return the
-    next page object, the way a hand-written POM chains pages."""
-    for from_fp, element, to_fp in result.transitions:
+    next page object, the way a hand-written POM chains pages. Only real taps: a ``probe``
+    (a form submitted invalid to reach its error state) and a ``gate`` (the synthetic auth
+    crossing) are not what tapping the control does."""
+    for transition in result.transitions:
+        if getattr(transition, "kind", "tap") != "tap":
+            continue
+        from_fp, element, to_fp = transition
         src, dst = by_fp.get(from_fp), by_fp.get(to_fp)
         if src is None or dst is None or src is dst:
             continue
