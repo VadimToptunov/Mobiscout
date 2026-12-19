@@ -11,6 +11,7 @@ import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.progress.Task
 import com.intellij.openapi.project.Project
 import com.intellij.notification.NotificationGroupManager
+import com.google.gson.JsonObject
 import com.mobiletest.recorder.services.MTRDaemonService
 import com.mobiletest.recorder.settings.MTRSettings
 import com.mobiletest.recorder.ui.GenerateKitDialog
@@ -91,22 +92,23 @@ class GenerateKitAction : AnAction() {
             return
         }
 
-        // Not cancellable: the crawl runs inside a single blocking `kit/generate` RPC and the
-        // daemon reads its stdio serially, so a cancel request would sit unread until the crawl
-        // finished — the button would do nothing. The crawl self-terminates on its wall-clock
-        // budget instead. Better an honest bar with no Cancel than a Cancel that lies.
-        ProgressManager.getInstance().run(object : Task.Backgroundable(project, "Generating test kit", false) {
+        // Cancellable: the engine runs the crawl as a background job and keeps answering, so
+        // Cancel reaches it (kit/cancel) and the crawl stops at its next step — the result is
+        // the kit built from what was explored, reported as partial (see runCrawlJob).
+        ProgressManager.getInstance().run(object : Task.Backgroundable(project, "Generating test kit", true) {
             override fun run(indicator: ProgressIndicator) {
                 indicator.isIndeterminate = true
                 // The indicator text tracks the phases this action drives (boot, install,
                 // crawl). It cannot follow the crawl screen by screen: the engine emits no
                 // per-screen notification — its only server-initiated message is the device
-                // log stream — so there is nothing to mirror while kit/generate blocks.
+                // log stream — so there is nothing to mirror while kit/generate runs.
                 try {
                     // 0. Auto-degrade: make sure a device is available before crawling. If
                     //    none is running for this platform, boot a candidate (an AVD, or a
                     //    shut-down simulator) instead of failing on an empty crawl.
                     val device = ensureDevice(daemonService, platform, deviceId, indicator)
+                    // Cancelled while booting: nothing is on the device yet, so just stop.
+                    if (indicator.isCanceled) return
                     params["udid"] = device
 
                     // 1. Install the build on the device, if one was given. Fail the
@@ -121,11 +123,30 @@ class GenerateKitAction : AnAction() {
                         }
                     }
 
+                    // Cancelled while installing: stop before starting a crawl — but still honour
+                    // "uninstall after" for the build this run put on the device, and say so.
+                    if (indicator.isCanceled) {
+                        if (buildPath.isEmpty() || !uninstallAfter || appPackage.isEmpty()) return
+                        indicator.text = "Uninstalling $appPackage from $device…"
+                        val uninstall = try {
+                            daemonService.uninstallApp(platform, device, appPackage)
+                        } catch (ex: Exception) {
+                            null
+                        }
+                        val note = if (uninstall?.get("ok")?.asBoolean == true) {
+                            "Uninstalled $appPackage."
+                        } else {
+                            "Uninstall failed: ${uninstall?.get("detail")?.asString ?: "no response"}"
+                        }
+                        ApplicationManager.getApplication().invokeLater {
+                            Notifier.info(project, "Generation cancelled", "Cancelled before the crawl started. $note")
+                        }
+                        return
+                    }
+
                     // 2. Crawl and generate.
                     indicator.text = "Crawling ${params["package"]} and generating tests…"
-                    val result = daemonService.getClient()
-                        ?.call("kit/generate", params, timeoutMs = KIT_RPC_TIMEOUT_MS)?.getResultOrThrow()
-                        ?: throw IllegalStateException("No response from daemon")
+                    val result = runCrawlJob(daemonService, indicator, "kit/generate", params)
 
                     val screens = result.get("screens")?.asInt ?: 0
                     val cases = result.get("cases")?.asInt ?: 0
@@ -251,6 +272,8 @@ class GenerateKitAction : AnAction() {
         }
         val deadline = System.currentTimeMillis() + 120_000
         while (System.currentTimeMillis() < deadline) {
+            // Cancelled mid-boot: stop waiting; the caller sees isCanceled and stops too.
+            if (indicator.isCanceled) return ""
             runningDeviceFor(daemonService, platform)?.let { return it }
             Thread.sleep(3_000)
         }
@@ -288,20 +311,19 @@ class GenerateKitAction : AnAction() {
      *  both crawled at once (each on its own device), merged into one suite whose tests pick
      *  their platform at run time. Reports what each platform contributed. */
     private fun generateCrossPlatform(project: Project, daemonService: MTRDaemonService, configs: List<Map<String, Any>>) {
-        // Not cancellable, same as the single-kit path: one blocking RPC.
-        ProgressManager.getInstance().run(object : Task.Backgroundable(project, "Generating one suite for Android + iOS", false) {
+        // Cancellable, like the single-kit path (see runCrawlJob): both crawls stop at their next step.
+        ProgressManager.getInstance().run(object : Task.Backgroundable(project, "Generating one suite for Android + iOS", true) {
             override fun run(indicator: ProgressIndicator) {
                 indicator.isIndeterminate = true
                 indicator.text = "Crawling the Android and the iOS app…"
                 try {
-                    val result = daemonService.getClient()
-                        ?.call("kit/generateCrossPlatform", mapOf("configs" to configs), timeoutMs = KIT_RPC_TIMEOUT_MS)
-                        ?.getResultOrThrow() ?: throw IllegalStateException("No response from daemon")
+                    val result = runCrawlJob(daemonService, indicator, "kit/generateCrossPlatform", mapOf("configs" to configs))
                     val platforms = result.getAsJsonObject("platforms")
                     val perPlatform = listOf("android" to "Android", "ios" to "iOS").joinToString("\n") { (key, name) ->
                         val r = platforms?.getAsJsonObject(key)
-                        "• $name — ${r?.get("screens")?.asInt ?: 0} screen(s)"
+                        "• $name — ${r?.get("screens")?.asInt ?: 0} screen(s)${partialNote(r)}"
                     }
+                    val partial = listOf("android", "ios").any { partialNote(platforms?.getAsJsonObject(it)).isNotEmpty() }
                     val cases = result.get("cases")?.asInt ?: 0
                     val output = result.get("output")?.asString ?: ""
                     val gaps = buildString {
@@ -312,11 +334,12 @@ class GenerateKitAction : AnAction() {
                         if (notGenerated > 0 || failed > 0) append("\n⚠️ see generation-report.md")
                     }
                     ApplicationManager.getApplication().invokeLater {
-                        Notifier.info(
-                            project,
-                            "One suite for Android + iOS: $cases scenario(s)",
-                            "$perPlatform\nRun it on either with MOBISCOUT_PLATFORM=android|ios.\n$output$gaps",
-                        )
+                        val body = "$perPlatform\nRun it on either with MOBISCOUT_PLATFORM=android|ios.\n$output$gaps"
+                        if (partial) {
+                            Notifier.warn(project, "Partial suite for Android + iOS: $cases scenario(s)", body)
+                        } else {
+                            Notifier.info(project, "One suite for Android + iOS: $cases scenario(s)", body)
+                        }
                     }
                 } catch (ex: Exception) {
                     ApplicationManager.getApplication().invokeLater {
@@ -331,34 +354,35 @@ class GenerateKitAction : AnAction() {
      *  engine's kit/generateMany — crawled in parallel, each on its own device — and report
      *  a per-app summary in one notification. */
     private fun generateMany(project: Project, daemonService: MTRDaemonService, configs: List<Map<String, Any>>) {
-        // Not cancellable, same as the single-kit path: kit/generateMany is one blocking RPC.
-        ProgressManager.getInstance().run(object : Task.Backgroundable(project, "Generating ${configs.size} kits", false) {
+        // Cancellable, like the single-kit path (see runCrawlJob): running crawls stop at their next
+        // step, and apps not started yet are skipped.
+        ProgressManager.getInstance().run(object : Task.Backgroundable(project, "Generating ${configs.size} kits", true) {
             override fun run(indicator: ProgressIndicator) {
                 indicator.isIndeterminate = true
                 indicator.text = "Crawling ${configs.size} apps in parallel…"
                 try {
-                    val result = daemonService.getClient()
-                        ?.call(
-                            "kit/generateMany",
-                            mapOf("configs" to configs, "parallel" to true),
-                            timeoutMs = KIT_RPC_TIMEOUT_MS,
-                        )
-                        ?.getResultOrThrow() ?: throw IllegalStateException("No response from daemon")
+                    val result = runCrawlJob(
+                        daemonService,
+                        indicator,
+                        "kit/generateMany",
+                        mapOf("configs" to configs, "parallel" to true),
+                    )
                     val results = result.getAsJsonArray("results")
                     val failed = results.count { r ->
                         r.asJsonObject.get("error")?.takeIf { !it.isJsonNull } != null
                     }
+                    val partial = results.any { partialNote(it.asJsonObject).isNotEmpty() }
                     val lines = results.joinToString("\n") { el ->
                         val r = el.asJsonObject
                         val pkg = r.get("package")?.asString ?: "?"
                         val err = r.get("error")?.takeIf { !it.isJsonNull }?.asString
                         if (err != null) "• $pkg — failed: $err"
-                        else "• $pkg — ${r.get("screens")?.asInt ?: 0} screen(s), ${r.get("cases")?.asInt ?: 0} case(s)"
+                        else "• $pkg — ${r.get("screens")?.asInt ?: 0} screen(s), ${r.get("cases")?.asInt ?: 0} case(s)${partialNote(r)}"
                     }
                     ApplicationManager.getApplication().invokeLater {
                         val title = "Generated ${configs.size - failed}/${configs.size} kits"
-                        // All failed → warn; otherwise a normal info summary.
-                        if (failed == configs.size) Notifier.warn(project, title, lines)
+                        // All failed, or any kit partial → warn; otherwise a normal info summary.
+                        if (failed == configs.size || partial) Notifier.warn(project, title, lines)
                         else Notifier.info(project, title, lines)
                     }
                 } catch (ex: Exception) {
@@ -426,5 +450,44 @@ class GenerateKitAction : AnAction() {
         // its own self-termination isn't reported as "no response from daemon" while the engine
         // finishes and writes the kit. (The JsonRpcClient default equals the crawl budget.)
         private const val KIT_RPC_TIMEOUT_MS = 1_800_000L // 30 min
+
+        // kit/cancel only sets a flag in the engine, answered at once by its reader thread.
+        private const val CANCEL_RPC_TIMEOUT_MS = 10_000L
+    }
+
+    /**
+     * Run a crawl job ([method] = kit/generate, kit/generateMany, kit/generateCrossPlatform) and
+     * return its result, cancellable from the progress bar. Cancel asks the engine to stop at the
+     * crawl's next step (kit/cancel); the job then still answers — with the kit built from the
+     * screens explored so far, flagged `ended_early` — so a cancel never throws a long crawl away.
+     */
+    private fun runCrawlJob(
+        daemonService: MTRDaemonService,
+        indicator: ProgressIndicator,
+        method: String,
+        params: Map<String, Any>,
+    ): JsonObject {
+        val client = daemonService.getClient() ?: throw IllegalStateException("No response from daemon")
+        return client.callCancellable(
+            method,
+            params,
+            KIT_RPC_TIMEOUT_MS,
+            isCancelled = { indicator.isCanceled },
+            onCancel = {
+                indicator.text = "Stopping the crawl — keeping what it explored so far…"
+                try {
+                    client.call("kit/cancel", timeoutMs = CANCEL_RPC_TIMEOUT_MS)
+                } catch (ex: Exception) {
+                    // The crawl still ends on its own wall-clock budget; nothing else to do.
+                }
+            },
+        ).getResultOrThrow()
+    }
+
+    /** " (partial — <why>)" for a summary whose crawl stopped early (device error or a cancel),
+     *  else "". Its counts are how far the crawl got, not the app's shape — never report it as whole. */
+    private fun partialNote(summary: JsonObject?): String {
+        val why = summary?.get("ended_early")?.takeIf { !it.isJsonNull }?.asString ?: return ""
+        return " (partial — $why)"
     }
 }

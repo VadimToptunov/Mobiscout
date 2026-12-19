@@ -27,6 +27,7 @@ Config keys (all but ``package`` optional):
 from __future__ import annotations
 
 import re
+import threading
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
@@ -446,10 +447,17 @@ def _merge_results(into: CrawlResult, extra: CrawlResult) -> CrawlResult:
     return into
 
 
-def _seed_deeplinks(config: Dict[str, Any], driver: Any, result: CrawlResult, waypoints: List[Any]) -> CrawlResult:
+def _seed_deeplinks(
+    config: Dict[str, Any],
+    driver: Any,
+    result: CrawlResult,
+    waypoints: List[Any],
+    cancel: Optional[threading.Event] = None,
+) -> CrawlResult:
     """Open each configured/extracted deeplink as an extra crawl root and merge the
     screens it reaches into ``result`` — coverage a tap-only walk can't reach. No-op
-    when there are no deeplinks or the driver can't open one."""
+    when there are no deeplinks or the driver can't open one. A set ``cancel`` stops
+    seeding (and any seed crawl in flight) at its next step."""
     from framework.crawler.deeplinks import extract_deeplinks
 
     seeds = extract_deeplinks(config)
@@ -460,6 +468,8 @@ def _seed_deeplinks(config: Dict[str, Any], driver: Any, result: CrawlResult, wa
     depth = int(config.get("max_depth", 8))
     seconds = float(config.get("seed_max_seconds", 60) or 0)
     for uri in seeds:
+        if cancel is not None and cancel.is_set():
+            break
         try:
             if not driver.open_url(uri, package=package):
                 continue  # opened a browser / another app, or failed — skip it
@@ -473,14 +483,17 @@ def _seed_deeplinks(config: Dict[str, Any], driver: Any, result: CrawlResult, wa
             waypoints=waypoints,
             max_seconds=seconds,
             allow_destructive=bool(config.get("allow_destructive")),  # same safety mode as the main crawl
+            should_stop=cancel.is_set if cancel is not None else None,
         ).crawl()
         result = _merge_results(result, seeded)
     return result
 
 
-def _crawl(config: Dict[str, Any], driver: Any = None) -> CrawlResult:
+def _crawl(config: Dict[str, Any], driver: Any = None, cancel: Optional[threading.Event] = None) -> CrawlResult:
     """Crawl the app described by ``config`` (or use an injected ``driver``),
-    passing any configured gates. Shared by run_kit and crawl_graph."""
+    passing any configured gates. Shared by run_kit and crawl_graph. Setting
+    ``cancel`` ends the crawl at its next step, keeping the partial map (flagged
+    ``ended_early``) — the daemon's kit/cancel."""
     owns = False
     if driver is None:
         driver, owns = _make_driver(config)
@@ -506,9 +519,10 @@ def _crawl(config: Dict[str, Any], driver: Any = None) -> CrawlResult:
             # here made it a silent no-op for every daemon/MCP caller, who then got a crawl
             # that still skipped the controls they explicitly opted into.
             allow_destructive=bool(config.get("allow_destructive")),
+            should_stop=cancel.is_set if cancel is not None else None,
         ).crawl()
         # Extra entry way: seed the graph from deeplinks the UI walk can't reach.
-        return _seed_deeplinks(config, driver, result, waypoints)
+        return _seed_deeplinks(config, driver, result, waypoints, cancel)
     finally:
         if owns and hasattr(driver, "quit"):
             driver.quit()
@@ -608,7 +622,7 @@ def _collect_crashes(config: Dict[str, Any], since: float) -> "List[tuple[str, b
     return []
 
 
-def run_kit(config: Dict[str, Any], driver: Any = None) -> Dict[str, Any]:
+def run_kit(config: Dict[str, Any], driver: Any = None, cancel: Optional[threading.Event] = None) -> Dict[str, Any]:
     """Crawl the app described by ``config`` (or use an injected ``driver``) and
     build the kit. The one call the CLI and the IDE plugin both drive.
 
@@ -628,7 +642,7 @@ def run_kit(config: Dict[str, Any], driver: Any = None) -> Dict[str, Any]:
     # Opt-in (#312): capture the app's HTTP traffic during the crawl, so the kit gets API
     # tests from it — no external proxy/HAR needed.
     with network_capture_for(config) as capture:
-        result = _crawl(config, driver)
+        result = _crawl(config, driver, cancel)
     captured = capture.captured if capture is not None else None
     if captured and not config.get("har"):
         config = {**config, "har": captured}
@@ -649,7 +663,9 @@ def run_kit(config: Dict[str, Any], driver: Any = None) -> Dict[str, Any]:
     return summary
 
 
-def run_kits(configs: List[Dict[str, Any]], parallel: bool = True) -> List[Dict[str, Any]]:
+def run_kits(
+    configs: List[Dict[str, Any]], parallel: bool = True, cancel: Optional[threading.Event] = None
+) -> List[Dict[str, Any]]:
     """Build a kit for each config — one crawl per app, so a project's Android and iOS
     apps (or several apps in a monorepo) generate in a single action. ``parallel`` runs
     configs on *distinct* devices at once (bounded pool); configs that resolve to the same
@@ -662,8 +678,16 @@ def run_kits(configs: List[Dict[str, Any]], parallel: bool = True) -> List[Dict[
     configs = _isolate_colliding_outputs(configs)
 
     def _one(config: Dict[str, Any]) -> Dict[str, Any]:
+        if cancel is not None and cancel.is_set():
+            # Cancelled before this app's turn: don't boot a driver just to stop it.
+            return {
+                "package": config.get("package", ""),
+                "error": "cancelled before it started",
+                "screens": 0,
+                "cases": 0,
+            }
         try:
-            return run_kit(config)
+            return run_kit(config, cancel=cancel)
         except Exception as exc:  # one app's failure must not kill the rest of the batch
             return {"package": config.get("package", ""), "error": str(exc), "screens": 0, "cases": 0}
 
@@ -744,12 +768,12 @@ def _isolate_colliding_outputs(configs: List[Dict[str, Any]]) -> List[Dict[str, 
     return isolated
 
 
-def crawl_graph(config: Dict[str, Any], driver: Any = None) -> Dict[str, Any]:
+def crawl_graph(config: Dict[str, Any], driver: Any = None, cancel: Optional[threading.Event] = None) -> Dict[str, Any]:
     """Crawl and return just the interaction graph as a dict — the IDE plugin's
     ``flow/getGraph``, with no files written."""
     from framework.crawler.graph import build_graph
 
-    return build_graph(_crawl(config, driver), config.get("package", "")).to_dict()
+    return build_graph(_crawl(config, driver, cancel), config.get("package", "")).to_dict()
 
 
 def build_cross_platform_kit(
@@ -820,7 +844,11 @@ def build_cross_platform_kit(
     }
 
 
-def run_cross_platform_kit(configs: List[Dict[str, Any]], drivers: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def run_cross_platform_kit(
+    configs: List[Dict[str, Any]],
+    drivers: Optional[Dict[str, Any]] = None,
+    cancel: Optional[threading.Event] = None,
+) -> Dict[str, Any]:
     """Crawl the Android and the iOS app of one project (at the same time — they are on
     different devices) and build ONE kit for both: :func:`build_cross_platform_kit`.
 
@@ -836,7 +864,7 @@ def run_cross_platform_kit(configs: List[Dict[str, Any]], drivers: Optional[Dict
     ensure_tooling_on_path()
     order = ["android", "ios"]
     with ThreadPoolExecutor(max_workers=2) as pool:
-        crawls = dict(zip(order, pool.map(lambda p: _crawl(by_platform[p], (drivers or {}).get(p)), order)))
+        crawls = dict(zip(order, pool.map(lambda p: _crawl(by_platform[p], (drivers or {}).get(p), cancel), order)))
     primary = by_platform["android"]
     return build_cross_platform_kit(
         {p: (crawls[p], by_platform[p]) for p in order},
