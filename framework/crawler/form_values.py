@@ -139,12 +139,12 @@ _ALWAYS_FINANCIAL_LABELS = (
     "transfer",
     "withdraw",
     "place order",
-    "subscribe",
 )
 _CONTEXT_FINANCIAL_LABELS = (
     "send",
     "confirm",
     "exchange",
+    "subscribe",  # a paid plan, but also a free newsletter / channel — money screens only
 )
 _FINANCIAL_LABELS = _ALWAYS_FINANCIAL_LABELS + _CONTEXT_FINANCIAL_LABELS
 
@@ -154,8 +154,12 @@ _MONEY_SYMBOLS = ("$", "€", "£", "¥", "₽", "₹", "₩", "₺", "₪", "�
 # An amount written with an ISO 4217 code (or a crypto ticker) instead of a symbol:
 # "100.00 EUR", "CHF 50", "0.01 BTC". Needs a digit next to the code, so a bare "EUR"
 # in a settings list or "usd" inside a word never counts.
-_MONEY_CODES = "eur|usd|gbp|chf|jpy|cny|inr|rub|pln|sek|nok|dkk|czk|huf|aud|cad|nzd|btc|eth|usdt"
-_MONEY_CODE = re.compile(rf"\b(?:\d[\d.,\s]*\s?(?:{_MONEY_CODES})\b|(?:{_MONEY_CODES})\s?\d)")
+_MONEY_CODES = "eur|usd|gbp|chf|jpy|cny|inr|rub|pln|nok|dkk|czk|huf|aud|cad|nzd|btc|usdt"
+# "sek" and "eth" are also words — "Skicka igen om 30 sek" is a resend countdown in seconds,
+# "eth0" a network interface — so they count only after an amount with decimals ("99,50 SEK").
+_MONEY_CODE = re.compile(
+    rf"\b(?:\d[\d.,\s]*\s?(?:{_MONEY_CODES})\b|(?:{_MONEY_CODES})\s?\d|\d+[.,]\d+\s?(?:sek|eth)\b)"
+)
 _MONEY_HINTS = ("amount", "currency", "iban", "sort code", "account number", "recipient", "balance")
 
 

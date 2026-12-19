@@ -35,8 +35,13 @@ def _stop_managed_appium(crawl_driver: object) -> None:
             pass
 
 
-# Words that mark a text field as the one-time-code box (what waypoints._totp types into).
-_OTP_FIELD_HINTS = ("otp", "code", "one-time", "verification")
+# Words that mark a text field as the one-time-code box (what waypoints._totp types into),
+# matched as whole words of its text/desc/id — and the words that make a "code" field some
+# other code (postal, promo, dialling, bank sort code, card security code).
+_OTP_FIELD_HINTS = ("otp", "totp", "code", "passcode", "one-time", "one time", "verification",
+                    "pin", "token", "mfa", "2fa", "twofa")  # fmt: skip
+_NOT_OTP_HINTS = ("zip", "post", "postal", "promo", "coupon", "voucher", "discount", "gift", "referral", "invite",
+                  "country", "dial", "area", "sort", "swift", "bank", "branch", "card", "cvv", "cvc")  # fmt: skip
 
 
 def _gate_waypoints(
@@ -79,7 +84,7 @@ def _gate_waypoints(
     if secret:
         gates.append(
             Waypoint(
-                when={"input_hint": _OTP_FIELD_HINTS},
+                when={"input_hint": _OTP_FIELD_HINTS, "input_hint_not": _NOT_OTP_HINTS},
                 action="totp",
                 data={"secret": secret, "submit": otp_submit or "verify"},
             )

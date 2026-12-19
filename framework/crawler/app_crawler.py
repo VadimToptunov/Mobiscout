@@ -88,7 +88,6 @@ SESSION_BLOCKLIST = (
 # a control that's a "submit" must also be gated here if it moves money.
 DESTRUCTIVE_BLOCKLIST = (
     "delete",
-    "remove",
     "remove account",
     "close account",
     "deactivate",
@@ -100,7 +99,6 @@ DESTRUCTIVE_BLOCKLIST = (
     "wipe",
     "uninstall",
     "löschen",
-    "entfernen",
     "supprimer",
     "eliminar",
     "borrar",
@@ -290,12 +288,13 @@ class AppCrawler:
         as blocked only when ``money_context`` — the screen shows a money field. So an OTP
         "Send code" or a chat "Send" is still crawled, while "Send" on a transfer form is not.
         """
-        # Every name the control carries, not just the one it displays: an icon button
-        # has only an id ("btn_delete", "deleteAccountButton"), and a control's
-        # content-desc can say "Delete" while its text says something else.
-        names = [n for n in (element.text, element.content_desc, _id_words(element.resource_id)) if n]
-        if not names:
-            names = [element.label]
+        # Every name the control shows (text and content-desc can differ: "Edit" / "Delete").
+        # The id is read only when it shows none — an icon button ("btn_delete",
+        # "deleteAccountButton"); a labelled control's id names its flow, not its action
+        # ("Cancel" with id btn_cancel_transfer is the safe way off a transfer sheet).
+        names = [n for n in (element.text, element.content_desc) if n and n.strip()] or [
+            _id_words(element.resource_id) or element.label
+        ]
         haystack = "\n".join(n.strip().lower() for n in names)
         for b in self.blocklist:
             if not _label_has_token(b, haystack):
@@ -370,7 +369,7 @@ class AppCrawler:
             screen = parse_screen(self.driver.page_source())
         except Exception:
             return False
-        safe: List[Tuple[bool, int, CrawlElement]] = []
+        safe: List[Tuple[bool, int, int, CrawlElement]] = []
         for element in screen.elements:
             # Typographic apostrophes ("Don’t allow", as iOS and most localised apps write
             # it) must read as the ASCII ones the unsafe list spells.
@@ -379,17 +378,20 @@ class AppCrawler:
             # "Unlock" and "allow" on "Allowance", tapping an ordinary control while thinking
             # it dismissed a system dialog. _label_has_token is the same word-boundary check
             # _blocked already uses.
-            if not (label and element.bounds and any(_label_has_token(k, label) for k in self._SAFE_DIALOG_LABELS)):
+            ranks = [i for i, k in enumerate(self._SAFE_DIALOG_LABELS) if _label_has_token(k, label)]
+            if not (label and element.bounds and ranks):
                 continue
             if any(_label_has_token(n, label) for n in self._UNSAFE_DIALOG_LABELS):
                 continue  # "Don't allow"/"Deny" — matches "allow" but must not be tapped
-            safe.append((not element.clickable, len(label), element))
+            safe.append((not element.clickable, min(ranks), len(label), element))
         if not safe:
             return False
         # The dialog's button, not its message: "Allow Example to send you notifications?"
-        # contains "allow" too. A clickable control beats static text, then the shortest label.
-        safe.sort(key=lambda t: (t[0], t[1]))
-        self.driver.tap(*safe[0][2].center)
+        # contains "allow" too. A clickable control beats static text, then the label's place
+        # in _SAFE_DIALOG_LABELS ("While using the app" over "Only this time", whose one-time
+        # grant comes back after every relaunch), then the shortest label.
+        safe.sort(key=lambda t: t[:3])
+        self.driver.tap(*safe[0][3].center)
         return True
 
     # How many stacked non-terminal obstacles (onboarding page, then a consent
@@ -552,11 +554,11 @@ class AppCrawler:
         # Every entry must be labelled: an unlabelled bottom control is decoration or a
         # single action, not a named destination.
         row = [e for e in row if e.label.strip()]
-        # A bottom row holding a blocked control ("Cancel | Pay now") is an action bar, not
-        # navigation; learning it would have the tab pass tap "Pay now" outside _blocked.
+        # A blocked entry is never a tab: a banking bar's "Transfer" is dropped while Home /
+        # Cards / Profile are still learned, and a "Cancel | Pay now" action bar falls below
+        # _MIN_NAV_ENTRIES once "Pay now" is out.
         money = self._money_screen(screen)
-        if any(self._blocked(e, money_context=money) for e in row):
-            return
+        row = [e for e in row if not self._blocked(e, money_context=money)]
         if len(row) >= self._MIN_NAV_ENTRIES:
             self._nav_keys = {self._element_key(e) for e in row}
 
