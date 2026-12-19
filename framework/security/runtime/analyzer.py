@@ -1,8 +1,13 @@
 """Analyzer extracted from runtime_protection (mechanical split; see runtime/base.py)."""
 
+import tempfile
+import zipfile
+from html import escape
 from pathlib import Path
+from typing import List
 
 from framework.security.runtime.base import (
+    ProtectionAnalysis,
     ProtectionCategory,
     ProtectionStatus,
     BypassMethod,
@@ -12,6 +17,15 @@ from framework.security.runtime.base import (
 
 from framework.security.runtime.android import AndroidProtectionAnalyzer
 from framework.security.runtime.ios import IOSProtectionAnalyzer
+from framework.security.scanner import _PRINTABLE, _zip_strings
+
+
+def _app_strings(app_path: Path) -> str:
+    """Printable strings of an app binary: every entry of an APK/IPA (a zip — dex, native
+    libs, the Mach-O executable, resources), or the file's own bytes when it is not a zip."""
+    if zipfile.is_zipfile(app_path):
+        return _zip_strings(app_path, lambda _name: True)
+    return b"\n".join(_PRINTABLE.findall(app_path.read_bytes())).decode("ascii", "ignore")
 
 
 class RuntimeProtectionAnalyzer:
@@ -31,12 +45,18 @@ class RuntimeProtectionAnalyzer:
 
         This method returns a RuntimeProtectionResult for CLI compatibility.
         """
-        # Use the source analysis and convert to CLI-compatible result
-        analyses = []
-        if platform == "android":
-            analyses = self.android_analyzer.analyze_source(app_path.parent if app_path.is_file() else app_path)
+        # A directory is analyzed as source. A file (APK/IPA/binary) is analyzed through the
+        # strings inside it — never its parent folder, whose unrelated files are not the app.
+        platform_analyzer = self.android_analyzer if platform == "android" else self.ios_analyzer
+        analyses: List[ProtectionAnalysis]
+        if app_path.is_file():
+            with tempfile.TemporaryDirectory() as tmp:
+                # One file the platform analyzer scans (its first source extension).
+                dump = Path(tmp) / f"{app_path.name}{platform_analyzer.EXTENSIONS[0]}"
+                dump.write_text(_app_strings(app_path), encoding="utf-8")
+                analyses = platform_analyzer.analyze_source(Path(tmp))
         else:
-            analyses = self.ios_analyzer.analyze_source(app_path.parent if app_path.is_file() else app_path)
+            analyses = platform_analyzer.analyze_source(app_path)
 
         result = RuntimeProtectionResult()
         all_recommendations = []
@@ -183,7 +203,7 @@ class RuntimeProtectionAnalyzer:
         <div class="protection {status_class}">
             <div>
                 <strong>{name}</strong>
-                <div class="strength">Strength: {prot.strength.upper()}</div>
+                <div class="strength">Strength: {escape(prot.strength.upper())}</div>
             </div>
             <div class="status {status_class}">{status_text}</div>
         </div>
@@ -196,7 +216,7 @@ class RuntimeProtectionAnalyzer:
             <ul>
 """
             for rec in result.recommendations:
-                html += f"            <li>{rec}</li>\n"
+                html += f"            <li>{escape(rec)}</li>\n"
             html += """
             </ul>
         </div>
@@ -209,8 +229,8 @@ class RuntimeProtectionAnalyzer:
             for bypass in result.bypass_methods:
                 html += f"""
         <div class="bypass">
-            <strong>{bypass.method}</strong> ({bypass.difficulty})
-            <p>{bypass.description}</p>
+            <strong>{escape(bypass.method)}</strong> ({escape(bypass.difficulty)})
+            <p>{escape(bypass.description)}</p>
         </div>
 """
 

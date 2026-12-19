@@ -3,6 +3,7 @@
 import json
 import logging
 from datetime import datetime
+from html import escape
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -338,13 +339,13 @@ class AdvancedSecurityScanner:
         for vuln in sorted(self.all_vulnerabilities, key=lambda v: v.risk_level.value, reverse=True):
             html += f"""
         <div class="vulnerability {vuln.risk_level.name}">
-            <h4><span class="badge {vuln.risk_level.name}">{vuln.risk_level.name}</span> {vuln.title}</h4>
+            <h4><span class="badge {vuln.risk_level.name}">{vuln.risk_level.name}</span> {escape(vuln.title)}</h4>
             <p><strong>Category:</strong> {vuln.owasp_category.value}</p>
-            <p><strong>Location:</strong> <code>{vuln.location}</code></p>
-            <p>{vuln.description}</p>
-            <p><strong>Evidence:</strong> <code>{vuln.evidence[:200]}...</code></p>
-            <p><strong>Remediation:</strong> {vuln.remediation}</p>
-            <p><strong>CWE:</strong> {', '.join(f'CWE-{cwe}' for cwe in vuln.cwe_ids)}</p>
+            <p><strong>Location:</strong> <code>{escape(vuln.location)}</code></p>
+            <p>{escape(vuln.description)}</p>
+            <p><strong>Evidence:</strong> <code>{escape(vuln.evidence[:200])}...</code></p>
+            <p><strong>Remediation:</strong> {escape(vuln.remediation)}</p>
+            <p><strong>CWE:</strong> {escape(', '.join(f'CWE-{cwe}' for cwe in vuln.cwe_ids))}</p>
         </div>
 """
 
@@ -355,7 +356,7 @@ class AdvancedSecurityScanner:
             <ul>
 """
         for rec in report["recommendations"]:
-            html += f"                <li>{rec}</li>\n"
+            html += f"                <li>{escape(rec)}</li>\n"
 
         html += """
             </ul>

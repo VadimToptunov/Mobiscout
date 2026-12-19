@@ -6,6 +6,7 @@ explicit coverage finding whenever it could not inspect the manifest/bytecode, s
 an empty result is never mistaken for a clean bill of health. These pin both.
 """
 
+import plistlib
 import zipfile
 
 from framework.security.scanner import AndroidSecurityScanner, IOSSecurityScanner
@@ -58,8 +59,47 @@ def test_non_apk_file_is_not_reported_as_secure(tmp_path):
     assert any("Partial analysis" in f.title for f in findings)
 
 
+def _make_ipa(path, info):
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("Payload/Fake.app/Info.plist", plistlib.dumps(info))
+        z.writestr("Payload/Fake.app/Fake", b"\xcf\xfa\xed\xfe" + b"\x00" * 64)  # Mach-O magic only
+    return path
+
+
 def test_ios_scan_is_honest(tmp_path):
     ipa = tmp_path / "app.ipa"
     ipa.write_bytes(b"not analyzed")
     findings = IOSSecurityScanner().scan(ipa)
     assert any("Partial analysis" in f.title for f in findings)
+    # Nothing could be read, so nothing may be claimed: the only finding is the coverage note.
+    assert [f.severity.value for f in findings] == ["info"], _titles(findings)
+    assert "Info.plist" in findings[0].description
+
+
+def test_ios_scan_makes_no_pie_claim_without_macho_evidence(tmp_path):
+    ipa = _make_ipa(tmp_path / "app.ipa", {"CFBundleIdentifier": "com.example.fake"})
+    findings = IOSSecurityScanner().scan(ipa)
+    assert not [f for f in findings if "PIE" in f.title], _titles(findings)
+    assert [f.severity.value for f in findings] == ["info"], _titles(findings)
+
+
+def test_ios_scan_reads_info_plist_and_reports_ats_disabled(tmp_path):
+    ipa = _make_ipa(
+        tmp_path / "app.ipa",
+        {"CFBundleIdentifier": "com.example.fake", "NSAppTransportSecurity": {"NSAllowsArbitraryLoads": True}},
+    )
+    ats = [f for f in IOSSecurityScanner().scan(ipa) if f.title == "ATS Disabled"]
+    assert ats and ats[0].severity.value == "high"
+
+
+def test_ios_scan_does_not_report_ats_when_arbitrary_loads_is_false(tmp_path):
+    ipa = _make_ipa(tmp_path / "app.ipa", {"NSAppTransportSecurity": {"NSAllowsArbitraryLoads": False}})
+    assert "ATS Disabled" not in _titles(IOSSecurityScanner().scan(ipa))
+
+
+def test_ios_scan_survives_a_malformed_info_plist(tmp_path):
+    ipa = tmp_path / "app.ipa"
+    with zipfile.ZipFile(ipa, "w") as z:
+        z.writestr("Payload/Fake.app/Info.plist", b"<plist><dict><key>truncated")
+    findings = IOSSecurityScanner().scan(ipa)
+    assert [f.severity.value for f in findings] == ["info"], _titles(findings)

@@ -1,7 +1,9 @@
 """Analyzer extracted from sast_analyzer (mechanical split; see sast/base.py)."""
 
 import json
+import zipfile
 from collections import defaultdict
+from html import escape
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 
@@ -18,6 +20,32 @@ from framework.security.sast.crypto import CryptoAnalyzer
 from framework.security.sast.insecure_api import InsecureAPIAnalyzer
 from framework.security.sast.android_manifest import AndroidManifestAnalyzer
 from framework.security.sast.ios_plist import IOSPlistAnalyzer
+
+_DEFAULT_EXCLUDES = ["node_modules", "venv", ".git", "__pycache__", "build", "dist"]
+_SOURCE_EXTENSIONS = {".py", ".java", ".kt", ".swift", ".m", ".h", ".js", ".ts", ".xml", ".plist"}
+_SPECIAL_FILES = ("AndroidManifest.xml", "Info.plist")
+# ``language`` -> the source extensions it selects ("auto" = every analyzable file).
+_LANGUAGE_EXTENSIONS = {
+    "python": {".py"},
+    "java": {".java"},
+    "kotlin": {".kt"},
+    "swift": {".swift"},
+    "javascript": {".js", ".ts"},
+}
+# App binaries are zip archives of compiled code: SAST over them as text analyzes nothing.
+_BINARY_SUFFIXES = {".apk", ".aab", ".ipa"}
+
+
+def _is_app_binary(path: Path) -> bool:
+    """True for an app archive (.apk/.aab/.ipa, or any zip) — not source SAST can read."""
+    return path.suffix.lower() in _BINARY_SUFFIXES or zipfile.is_zipfile(path)
+
+
+def _language_accepts(path: Path, language: str) -> bool:
+    """Whether ``path`` is a file the selected ``language`` covers."""
+    if language == "auto":
+        return path.suffix.lower() in _SOURCE_EXTENSIONS or path.name in _SPECIAL_FILES
+    return path.suffix.lower() in _LANGUAGE_EXTENSIONS[language]
 
 
 def _group_by_path(findings: List[SASTFinding]) -> Dict[str, List[SASTFinding]]:
@@ -65,16 +93,17 @@ class SASTAnalyzer:
             )
         return findings
 
-    def analyze_file(self, file_path: Path) -> List[SASTFinding]:
+    def analyze_file(self, file_path: Path, enable_taint: bool = True, enable_crypto: bool = True) -> List[SASTFinding]:
         """Analyze a single file"""
-        findings = self._taint_findings(file_path)
+        findings = self._taint_findings(file_path) if enable_taint else []
 
         # Control flow analysis (Python)
         if file_path.suffix.lower() == ".py":
             findings.extend(self.control_flow_analyzer.analyze_python(file_path))
 
         # Cryptographic + insecure-API analysis (regex line scanners)
-        findings.extend(self.crypto_analyzer.analyze(file_path))
+        if enable_crypto:
+            findings.extend(self.crypto_analyzer.analyze(file_path))
         findings.extend(self.api_analyzer.analyze(file_path))
 
         # Android manifest / iOS plist
@@ -85,8 +114,33 @@ class SASTAnalyzer:
 
         return findings
 
+    @staticmethod
+    def _collect_files(
+        directory: Path, recursive: bool, exclude_patterns: Optional[List[str]], language: str
+    ) -> List[Path]:
+        """The files under ``directory`` that SAST analyzes.
+
+        An exclude entry drops a file when it equals one of the file's path components
+        RELATIVE to ``directory`` — so a checkout under ``/builds/...`` (every GitLab CI job)
+        or ``rebuild-2026/`` is still scanned, and ``.git`` does not swallow ``.github``.
+        """
+        exclude = set(exclude_patterns or _DEFAULT_EXCLUDES)
+        return [
+            p
+            for p in directory.glob("**/*" if recursive else "*")
+            if p.is_file()
+            and not exclude.intersection(p.relative_to(directory).parts)
+            and _language_accepts(p, language)
+        ]
+
     def analyze_directory(
-        self, directory: Path, recursive: bool = True, exclude_patterns: Optional[List[str]] = None
+        self,
+        directory: Path,
+        recursive: bool = True,
+        exclude_patterns: Optional[List[str]] = None,
+        language: str = "auto",
+        enable_taint: bool = True,
+        enable_crypto: bool = True,
     ) -> List[SASTFinding]:
         """Analyze all files in a directory.
 
@@ -96,17 +150,11 @@ class SASTAnalyzer:
         per-file. Finding order is unchanged — per file: taint, control-flow, crypto,
         insecure-API, manifest, plist — so results are identical to the per-file path.
         """
-        exclude = exclude_patterns or ["node_modules", "venv", ".git", "__pycache__", "build", "dist"]
-        extensions = {".py", ".java", ".kt", ".swift", ".m", ".h", ".js", ".ts", ".xml", ".plist"}
-        special = ("AndroidManifest.xml", "Info.plist")
+        file_paths = self._collect_files(directory, recursive, exclude_patterns, language)
+        return self._analyze_paths(file_paths, enable_taint, enable_crypto)
 
-        def eligible(path: Path) -> bool:
-            if not path.is_file() or any(ex in str(path) for ex in exclude):
-                return False
-            return path.suffix.lower() in extensions or path.name in special
-
-        file_paths = [p for p in directory.glob("**/*" if recursive else "*") if eligible(p)]
-
+    def _analyze_paths(self, file_paths: List[Path], enable_taint: bool, enable_crypto: bool) -> List[SASTFinding]:
+        """Batched analysis of already-selected files (see :meth:`analyze_directory`)."""
         # Read each file once; batch the two regex analyzers across all readable files.
         loaded: List[tuple] = []
         for path in file_paths:
@@ -115,12 +163,13 @@ class SASTAnalyzer:
             except (OSError, UnicodeDecodeError):
                 loaded.append((path, None))
         scan_input = [(p, c) for p, c in loaded if c is not None]
-        crypto_by = _group_by_path(self.crypto_analyzer.analyze_files(scan_input))
+        crypto_by = _group_by_path(self.crypto_analyzer.analyze_files(scan_input)) if enable_crypto else {}
         api_by = _group_by_path(self.api_analyzer.analyze_files(scan_input))
 
         findings: List[SASTFinding] = []
         for path, content in loaded:
-            findings.extend(self._taint_findings(path))
+            if enable_taint:
+                findings.extend(self._taint_findings(path))
             if path.suffix.lower() == ".py":
                 findings.extend(self.control_flow_analyzer.analyze_python(path))
             findings.extend(crypto_by.get(str(path), []))
@@ -242,34 +291,37 @@ class SASTAnalyzer:
             enable_taint: Enable taint analysis
             enable_crypto: Enable cryptographic weakness detection
             recursive: Recursively analyze directories
-            exclude_patterns: Patterns to exclude from analysis
+            exclude_patterns: Folder/file names to exclude (matched as whole path components)
 
         Returns:
-            SASTResult with findings and metadata
+            SASTResult with findings and metadata. ``files_scanned == 0`` means nothing was
+            analyzed — callers must not present that as a clean result.
+
+        Raises:
+            ValueError: for an unknown ``language``, or an app binary (.apk/.aab/.ipa) as
+                ``source_path`` — SAST reads source, so it would analyze nothing in one.
         """
-        findings = []
+        if language != "auto" and language not in _LANGUAGE_EXTENSIONS:
+            raise ValueError(f"Unsupported language {language!r}; choose auto or one of {sorted(_LANGUAGE_EXTENSIONS)}")
+        if source_path.is_file() and _is_app_binary(source_path):
+            raise ValueError(
+                f"{source_path} is an app binary, not source code — SAST would analyze nothing in it. "
+                f"Use `mobiscout security comprehensive {source_path} -p android|ios -n <AppName>` "
+                "(decompiles it, then runs SAST on the output) or `mobiscout security scan` for binary checks."
+            )
+
+        findings: List[SASTFinding] = []
         files_scanned = 0
 
         if source_path.is_file():
-            findings = self.analyze_file(source_path)
-            files_scanned = 1
+            # A file named explicitly is analyzed whatever its extension — unless a language was chosen.
+            if language == "auto" or _language_accepts(source_path, language):
+                findings = self.analyze_file(source_path, enable_taint=enable_taint, enable_crypto=enable_crypto)
+                files_scanned = 1
         elif source_path.is_dir():
-            findings = self.analyze_directory(source_path, recursive=recursive, exclude_patterns=exclude_patterns)
-            # Count files scanned
-            exclude = exclude_patterns or ["node_modules", "venv", ".git", "__pycache__", "build", "dist"]
-            extensions = {".py", ".java", ".kt", ".swift", ".m", ".h", ".js", ".ts", ".xml", ".plist"}
-
-            def should_exclude(path: Path) -> bool:
-                return any(ex in str(path) for ex in exclude)
-
-            pattern = "**/*" if recursive else "*"
-            for file_path in source_path.glob(pattern):
-                if file_path.is_file() and not should_exclude(file_path):
-                    if file_path.suffix.lower() in extensions or file_path.name in [
-                        "AndroidManifest.xml",
-                        "Info.plist",
-                    ]:
-                        files_scanned += 1
+            file_paths = self._collect_files(source_path, recursive, exclude_patterns, language)
+            findings = self._analyze_paths(file_paths, enable_taint, enable_crypto)
+            files_scanned = len(file_paths)
 
         return SASTResult(
             findings=findings,
@@ -322,8 +374,8 @@ class SASTAnalyzer:
 <body>
     <div class="container">
         <h1>SAST Analysis Report</h1>
-        <p><strong>Source:</strong> {result.source_path}</p>
-        <p><strong>Scan Time:</strong> {result.scan_time}</p>
+        <p><strong>Source:</strong> {escape(result.source_path)}</p>
+        <p><strong>Scan Time:</strong> {escape(result.scan_time)}</p>
         <p><strong>Files Scanned:</strong> {result.files_scanned}</p>
 
         <div class="summary">
@@ -360,27 +412,27 @@ class SASTAnalyzer:
                 severity_class = f"severity-{finding.severity.value}"
                 html_content += f"""            <div class="finding">
                 <div class="finding-header">
-                    <span class="finding-title">{finding.title}</span>
+                    <span class="finding-title">{escape(finding.title)}</span>
                     <span class="severity-badge {severity_class}">{finding.severity.value}</span>
                 </div>
-                <p class="finding-details">{finding.description}</p>
-                <p class="finding-location">{finding.file_path}:{finding.line_number}</p>
+                <p class="finding-details">{escape(finding.description)}</p>
+                <p class="finding-location">{escape(finding.file_path)}:{finding.line_number}</p>
 """
                 if finding.code_snippet:
-                    escaped_snippet = finding.code_snippet.replace("<", "&lt;").replace(">", "&gt;")
+                    escaped_snippet = escape(finding.code_snippet)
                     html_content += f'                <pre class="code-snippet">{escaped_snippet}</pre>\n'
 
                 if finding.recommendation:
                     html_content += (
-                        f"                <p><strong>Recommendation:</strong> {finding.recommendation}</p>\n"
+                        f"                <p><strong>Recommendation:</strong> {escape(finding.recommendation)}</p>\n"
                     )
 
                 html_content += '                <div class="metadata">\n'
                 if finding.cwe_id:
-                    html_content += f"                    <span><strong>CWE:</strong> {finding.cwe_id}</span>\n"
+                    html_content += f"                    <span><strong>CWE:</strong> {escape(finding.cwe_id)}</span>\n"
                 if finding.owasp_category:
                     html_content += (
-                        f"                    <span><strong>OWASP:</strong> {finding.owasp_category}</span>\n"
+                        f"                    <span><strong>OWASP:</strong> {escape(finding.owasp_category)}</span>\n"
                     )
                 html_content += (
                     f"                    <span><strong>Type:</strong> {finding.vulnerability_type.value}</span>\n"

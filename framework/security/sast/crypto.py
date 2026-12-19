@@ -33,12 +33,23 @@ class CryptoAnalyzer:
         "RC2": ("CWE-327", "RC2 is considered weak"),
         "Blowfish": ("CWE-327", "Blowfish with small key sizes is weak"),
         "ECB": ("CWE-327", "ECB mode doesn't provide semantic security"),
+        # CommonCrypto (iOS/macOS) spells these as C identifiers — `\bMD5\b` cannot match
+        # inside CC_MD5 / kCCAlgorithmDES because '_' and letters are word characters.
+        "CC_MD5": ("CWE-327", "CommonCrypto CC_MD5 computes MD5, which is cryptographically broken"),
+        "CC_SHA1": ("CWE-327", "CommonCrypto CC_SHA1 computes SHA1, which is weak for security purposes"),
+        "kCCAlgorithmDES": ("CWE-327", "CommonCrypto DES has insufficient key length"),
+        "kCCAlgorithm3DES": ("CWE-327", "CommonCrypto Triple DES is deprecated"),
+        "kCCAlgorithmRC4": ("CWE-327", "CommonCrypto RC4 has multiple vulnerabilities"),
+        "kCCOptionECBMode": ("CWE-327", "CommonCrypto ECB mode doesn't provide semantic security"),
     }
 
     # Match-pattern overrides for algorithms whose written form varies. Without
     # this, `\bSHA1\b` misses the common "SHA-1" / "SHA_1" / "SHA 1" spellings.
     ALGO_PATTERN_OVERRIDES = {
         "SHA1": r"\bSHA[-_ ]?1\b",
+        # Also the CC_MD5_Init / _Update / _Final / _DIGEST_LENGTH family.
+        "CC_MD5": r"\bCC_MD5\w*",
+        "CC_SHA1": r"\bCC_SHA1\w*",
     }
 
     # Insecure random. NB: arc4random / arc4random_uniform are intentionally
@@ -59,6 +70,12 @@ class CryptoAnalyzer:
         r'iv\s*=\s*["\'][0-9a-fA-F]{16,}["\']',
         r'nonce\s*=\s*["\'][0-9a-fA-F]+["\']',
     ]
+
+    # Per-key-rule confirmation, run (Python ``re``) only on lines the batched scan flagged.
+    # The Rust RegexSet has no lookbehind, so the exclusion lives here: rule 0's bare
+    # ``key:`` alternative also matched every Swift/ObjC ``forKey: "..."`` argument label
+    # (UserDefaults / NSCoder / KVC) — a storage key name, not a cryptographic key.
+    KEY_CONFIRM = {0: re.compile(r"(?<!for)" + KEY_PATTERNS[0], re.IGNORECASE)}
 
     # Regex rules as ordered pattern STRINGS, so the whole scan runs through ONE batched
     # native.scan_lines call (RegexSet — one pass, files in parallel) instead of a re.search
@@ -131,7 +148,8 @@ class CryptoAnalyzer:
 
             # Hardcoded keys (regex rules, indices after the algo rules).
             for ki in range(len(self.KEY_PATTERNS)):
-                if (n_algo + ki) in line_hits:
+                confirm = self.KEY_CONFIRM.get(ki)
+                if (n_algo + ki) in line_hits and (confirm is None or confirm.search(line)):
                     findings.append(
                         SASTFinding(
                             vulnerability_type=VulnerabilityType.HARDCODED_KEY,

@@ -73,7 +73,7 @@ def hello():
             analyzer = SASTAnalyzer()
             findings = analyzer.analyze_file(Path(f.name))
 
-            assert isinstance(findings, list)
+            assert findings == []  # nothing insecure in a plain print
             os.unlink(f.name)
 
     def test_detect_hardcoded_credentials(self):
@@ -449,18 +449,18 @@ class TestHardcodedSecretsDetection:
 API_KEY = "aVeryLongSecretKeyThatIs32CharsPlus"
 """
         issues = validate_no_hardcoded_secrets(code, "test.py")
-        # May or may not match depending on patterns - test pattern exists
-        assert isinstance(issues, list)
+        assert [(i["type"], i["line"]) for i in issues] == [("Potential API Key", 2)]
 
     def test_detect_aws_key(self):
         """Test detection of AWS keys pattern"""
         code = """
-aws_access_key = "AKIAIOSFODNN7EXAMPLE"
+aws_access_key = "AKIAQ3EGRLWX2PZ7HJKM"
 """
         issues = validate_no_hardcoded_secrets(code, "production.py")
-        # AWS key pattern: AKIA followed by 16 alphanumeric chars
+        # AWS key pattern: AKIA followed by 16 alphanumeric chars. (AWS's documented
+        # AKIAIOSFODNN7EXAMPLE is deliberately skipped as a placeholder, so not used here.)
         aws_issues = [i for i in issues if "AWS" in i.get("type", "")]
-        assert len(aws_issues) >= 0  # Pattern may or may not match
+        assert [(i["line"], i["snippet"]) for i in aws_issues] == [(2, "AKIAQ3EGRLWX2PZ7HJKM")]
 
     def test_detect_hardcoded_password(self):
         """Test detection of hardcoded passwords"""
@@ -468,8 +468,7 @@ aws_access_key = "AKIAIOSFODNN7EXAMPLE"
 password = "supersecretpassword123"
 """
         issues = validate_no_hardcoded_secrets(code, "production.py")
-        # Check that function returns list
-        assert isinstance(issues, list)
+        assert [(i["type"], i["line"]) for i in issues] == [("Hardcoded Password", 2)]
 
     def test_skip_example_code(self):
         """Test that example code is skipped"""
@@ -505,7 +504,7 @@ cursor.execute(user_input)
             flows = analyzer.analyze_file(Path(f.name))
 
             # Should detect flow from input() to execute()
-            assert isinstance(flows, list)
+            assert [(fl.source.name, fl.sink.name) for fl in flows] == [("user_input", "cursor.execute")]
             os.unlink(f.name)
 
 

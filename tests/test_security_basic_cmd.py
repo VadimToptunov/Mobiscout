@@ -8,6 +8,7 @@ exit codes and rendered summaries under test are genuine.
 """
 
 import json
+import plistlib
 import zipfile
 from pathlib import Path
 
@@ -70,6 +71,17 @@ def test_scan_ios_ipa(runner, tmp_path):
     assert "Platform: ios" in result.output
 
 
+def _fake_ipa(path: Path) -> Path:
+    # A real app-bundle Info.plist: ATS disabled (HIGH) and a cleartext URL (MEDIUM).
+    info = {
+        "NSAppTransportSecurity": {"NSAllowsArbitraryLoads": True},
+        "APIBaseURL": "http://api.example.com",
+    }
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("Payload/App.app/Info.plist", plistlib.dumps(info))
+    return path
+
+
 # --------------------------------------------------------------------------- audit
 
 
@@ -80,27 +92,29 @@ def test_audit_missing_path_exits_one(runner, tmp_path):
 
 
 def test_audit_renders_findings(runner, tmp_path):
-    ipa = _fake_apk(tmp_path / "app.ipa", entry="Info.plist", content="<plist></plist>")
+    ipa = _fake_ipa(tmp_path / "app.ipa")
     result = runner.invoke(security, ["audit", str(ipa), "-p", "ios", "-n", "App"])
     _no_crash(result)
-    # The real iOS scan emits a MEDIUM binary finding and the INFO coverage note.
-    # An audit that rendered nothing would read as a clean bill of health, which is
-    # the one thing this scanner must never say by accident.
-    assert "PIE Not Enabled" in result.output
+    # The real iOS scan reads Info.plist (ATS disabled -> HIGH) and emits the INFO
+    # coverage note. An audit that rendered nothing would read as a clean bill of
+    # health, which is the one thing this scanner must never say by accident.
+    assert "ATS Disabled" in result.output
     assert "Partial analysis" in result.output
+    assert "PIE Not Enabled" not in result.output  # no binary-protection claim without Mach-O evidence
 
 
 def test_audit_severity_filter_is_applied(runner, tmp_path):
-    ipa = _fake_apk(tmp_path / "app.ipa", entry="Info.plist", content="<plist></plist>")
+    ipa = _fake_ipa(tmp_path / "app.ipa")
     medium = runner.invoke(security, ["audit", str(ipa), "-p", "ios", "-n", "App", "--severity", "medium"])
     critical = runner.invoke(security, ["audit", str(ipa), "-p", "ios", "-n", "App", "--severity", "critical"])
     _no_crash(medium)
     _no_crash(critical)
-    # --severity medium keeps the MEDIUM finding and drops the INFO coverage note...
-    assert "PIE Not Enabled" in medium.output
+    # --severity medium keeps the MEDIUM finding and drops the HIGH one and the INFO note...
+    assert "Insecure HTTP URLs" in medium.output
+    assert "ATS Disabled" not in medium.output
     assert "Partial analysis" not in medium.output
     # ...and nothing here is critical, so that filter renders nothing at all.
-    assert "PIE Not Enabled" not in critical.output
+    assert "Insecure HTTP URLs" not in critical.output and "ATS Disabled" not in critical.output
 
 
 # ---------------------------------------------------------------------------- list

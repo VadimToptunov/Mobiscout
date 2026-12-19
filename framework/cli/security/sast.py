@@ -24,6 +24,16 @@ from framework.cli.security.base import (
 )
 
 
+def _fail_if_nothing_scanned(files_scanned: int, source_path: Path) -> None:
+    """An empty scan is not a clean pass: say so and exit non-zero."""
+    if files_scanned == 0:
+        console.print(
+            f"[red]✗[/red] No analyzable source files found in {source_path} — nothing was scanned, "
+            "so this is NOT a clean result."
+        )
+        raise SystemExit(1)
+
+
 @security.command()
 @click.argument("source_path", type=Path)
 @click.option(
@@ -68,15 +78,20 @@ def sast(
 
     analyzer = SASTAnalyzer()
 
-    with create_progress_context() as progress:
-        task = progress.add_task("Running SAST analysis...", total=None)
-        result = analyzer.analyze(
-            source_path,
-            language=language if language != "all" else "auto",
-            enable_taint=taint,
-            enable_crypto=crypto,
-        )
-        progress.update(task, completed=True)
+    try:
+        with create_progress_context() as progress:
+            task = progress.add_task("Running SAST analysis...", total=None)
+            result = analyzer.analyze(
+                source_path,
+                language=language if language != "all" else "auto",
+                enable_taint=taint,
+                enable_crypto=crypto,
+            )
+            progress.update(task, completed=True)
+    except ValueError as e:  # an app binary / unknown language: nothing analyzable
+        console.print(f"[red]✗[/red] {e}")
+        raise SystemExit(1)
+    _fail_if_nothing_scanned(result.files_scanned, source_path)
 
     console.print()
     console.print(Panel.fit("SAST Analysis Results", style="bold green"))
@@ -155,8 +170,13 @@ def taint(source_path: Path, output: Optional[Path]) -> None:
 
     analyzer = SASTAnalyzer()
 
-    with console.status("[cyan]Analyzing taint flows..."):
-        result = analyzer.analyze(source_path, enable_taint=True, enable_crypto=False)
+    try:
+        with console.status("[cyan]Analyzing taint flows..."):
+            result = analyzer.analyze(source_path, enable_taint=True, enable_crypto=False)
+    except ValueError as e:  # an app binary: nothing analyzable
+        console.print(f"[red]✗[/red] {e}")
+        raise SystemExit(1)
+    _fail_if_nothing_scanned(result.files_scanned, source_path)
 
     taint_vulns = [v for v in result.findings if v.taint_flow]
 
