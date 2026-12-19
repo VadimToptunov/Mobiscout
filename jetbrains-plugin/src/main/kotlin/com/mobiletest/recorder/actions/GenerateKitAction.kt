@@ -107,6 +107,8 @@ class GenerateKitAction : AnAction() {
                     //    none is running for this platform, boot a candidate (an AVD, or a
                     //    shut-down simulator) instead of failing on an empty crawl.
                     val device = ensureDevice(daemonService, platform, deviceId, indicator)
+                    // Cancelled while booting: nothing is on the device yet, so just stop.
+                    if (indicator.isCanceled) return
                     params["udid"] = device
 
                     // 1. Install the build on the device, if one was given. Fail the
@@ -121,8 +123,26 @@ class GenerateKitAction : AnAction() {
                         }
                     }
 
-                    // Cancelled while booting/installing: stop before starting a crawl.
-                    if (indicator.isCanceled) return
+                    // Cancelled while installing: stop before starting a crawl — but still honour
+                    // "uninstall after" for the build this run put on the device, and say so.
+                    if (indicator.isCanceled) {
+                        if (buildPath.isEmpty() || !uninstallAfter || appPackage.isEmpty()) return
+                        indicator.text = "Uninstalling $appPackage from $device…"
+                        val uninstall = try {
+                            daemonService.uninstallApp(platform, device, appPackage)
+                        } catch (ex: Exception) {
+                            null
+                        }
+                        val note = if (uninstall?.get("ok")?.asBoolean == true) {
+                            "Uninstalled $appPackage."
+                        } else {
+                            "Uninstall failed: ${uninstall?.get("detail")?.asString ?: "no response"}"
+                        }
+                        ApplicationManager.getApplication().invokeLater {
+                            Notifier.info(project, "Generation cancelled", "Cancelled before the crawl started. $note")
+                        }
+                        return
+                    }
 
                     // 2. Crawl and generate.
                     indicator.text = "Crawling ${params["package"]} and generating tests…"
@@ -252,6 +272,8 @@ class GenerateKitAction : AnAction() {
         }
         val deadline = System.currentTimeMillis() + 120_000
         while (System.currentTimeMillis() < deadline) {
+            // Cancelled mid-boot: stop waiting; the caller sees isCanceled and stops too.
+            if (indicator.isCanceled) return ""
             runningDeviceFor(daemonService, platform)?.let { return it }
             Thread.sleep(3_000)
         }

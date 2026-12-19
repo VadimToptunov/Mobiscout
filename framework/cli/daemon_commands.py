@@ -170,9 +170,14 @@ class JSONRPCServer:
     # Methods that drive or reconfigure a device. Refused while a job runs, so they can't
     # tap through, reinstall, or restart the device under a crawl. (Before jobs, the
     # serial loop queued them behind the crawl; refusing at once is the honest version.)
+    # ui/getTree dumps the UI hierarchy through a second driver on the device (uiautomator
+    # allows one client; on iOS a second Appium session kills the crawl's), and
+    # session/stop quits a driver on the same device — both would break a running crawl.
     _BUSY_METHODS = frozenset(
         {
             "session/start",
+            "session/stop",
+            "ui/getTree",
             "action/tap",
             "action/swipe",
             "action/type",
@@ -208,6 +213,10 @@ class JSONRPCServer:
         # The one running crawl job (see _JOB_METHODS) and its stop signal. One at a time:
         # every job drives a device, and two crawls of one device corrupt each other.
         self._job: Optional[threading.Thread] = None
+        # True from a job's start until just before it writes its answer — not until its
+        # thread exits — so a client that sends its next request the moment the answer
+        # arrives is never refused as busy. (``_job`` stays set so _wait_for_job can join it.)
+        self._job_running = False
         self._job_lock = threading.Lock()
         self._job_cancel = threading.Event()
 
@@ -429,7 +438,7 @@ class JSONRPCServer:
         ``ended_early`` — so cancelling never throws away a long crawl's work.
         Returns ``{"cancelled": false}`` when no job is running."""
         with self._job_lock:
-            running = self._job is not None and self._job.is_alive()
+            running = self._job_running
             if running:
                 self._job_cancel.set()
         return {"cancelled": running}
@@ -1004,7 +1013,10 @@ class JSONRPCServer:
             return None, None
         if not isinstance(request, dict):
             return None, None
-        return request.get("method"), request.get("id")
+        method = request.get("method")
+        # A non-string method (a list/object) is unhashable in the set lookups of _dispatch;
+        # leave it to _process_line, which answers it with the proper error.
+        return (method if isinstance(method, str) else None), request.get("id")
 
     def _dispatch(self, line: str, write: Callable[[str], None]) -> None:
         """Answer one request line through ``write`` (which must serialize its own output).
@@ -1016,9 +1028,10 @@ class JSONRPCServer:
         method, request_id = self._peek_method(line)
         if method in self._JOB_METHODS or method in self._BUSY_METHODS:
             with self._job_lock:
-                busy = self._job is not None and self._job.is_alive()
+                busy = self._job_running
                 if not busy and method in self._JOB_METHODS:
                     self._job_cancel = threading.Event()  # a fresh signal per job
+                    self._job_running = True
                     self._job = threading.Thread(
                         target=self._run_job, args=(line, write), name=f"mobiscout-job {method}", daemon=True
                     )
@@ -1033,19 +1046,26 @@ class JSONRPCServer:
 
     def _busy_error(self, request_id: Any, method: str) -> Dict[str, Any]:
         """The JSON-RPC error for a request refused because a crawl job holds the device."""
-        what = "A crawl is already running" if method in self._JOB_METHODS else f"'{method}' is unavailable"
+        what = (
+            "A crawl is already running"
+            if method in self._JOB_METHODS
+            else f"'{method}' is unavailable while a crawl is running"
+        )
         return {
             "jsonrpc": "2.0",
             "id": request_id,
-            "error": {
-                "code": self._BUSY_CODE,
-                "message": f"{what} while a crawl is running — wait for it to finish, or cancel it.",
-            },
+            "error": {"code": self._BUSY_CODE, "message": f"{what} — wait for it to finish, or cancel it."},
         }
 
     def _run_job(self, line: str, write: Callable[[str], None]) -> None:
         """Body of a job thread: run the request, then answer it (if its client is still there)."""
-        response = self._process_line(line)
+        try:
+            response = self._process_line(line)
+        finally:
+            # Free the slot before answering: once the client reads this answer it may send
+            # its next device call (an uninstall-after-crawl) or a new crawl straight away.
+            with self._job_lock:
+                self._job_running = False
         if response is None:
             return
         try:

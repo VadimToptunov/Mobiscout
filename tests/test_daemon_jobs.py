@@ -15,6 +15,7 @@ import pytest
 from framework.cli.daemon_commands import JSONRPCServer
 from framework.crawler.app_crawler import AppCrawler
 from tests.test_crawler import APP, FakeDriver
+from tests.test_crawler_negative_form import _ERROR_SOURCE, FormDriver
 
 _JOB_WAIT = 5.0  # generous; a passing test never waits this long
 
@@ -85,6 +86,67 @@ def test_reader_answers_while_a_crawl_runs_and_cancel_ends_it(server):
     result = sink.wait_for(1)["result"]
     assert result["ended_early"].startswith("cancelled")
     server._wait_for_job()
+
+
+@pytest.mark.parametrize("method", ["ui/getTree", "session/stop"])
+def test_methods_that_drive_the_device_through_a_session_are_refused_during_a_crawl(server, method):
+    """ui/getTree dumps the UI through a second driver, session/stop quits one — either on
+    the crawled device breaks the crawl, so both wait for it like the other device calls."""
+    started = threading.Event()
+    server.handlers["kit/generate"] = _blocking_kit(server, started)
+    sink = _Sink()
+    server._dispatch(_req(1, "kit/generate", {"package": "com.x"}), sink)
+    assert started.wait(_JOB_WAIT), "the job never started"
+    server._dispatch(_req(2, method, {"session_id": "s"}), sink)
+    assert sink.wait_for(2)["error"]["code"] == server._BUSY_CODE
+    server.handle_kit_cancel({})
+    sink.wait_for(1)
+    server._wait_for_job()
+
+
+def test_busy_messages_read_cleanly(server):
+    assert server._busy_error(1, "kit/generate")["error"]["message"] == (
+        "A crawl is already running — wait for it to finish, or cancel it."
+    )
+    assert server._busy_error(1, "app/uninstall")["error"]["message"] == (
+        "'app/uninstall' is unavailable while a crawl is running — wait for it to finish, or cancel it."
+    )
+
+
+def test_non_string_method_is_answered_and_the_daemon_keeps_serving(server):
+    # An unhashable method (a list) used to raise out of _dispatch and kill the stdio loop.
+    sink = _Sink()
+    server._dispatch(json.dumps({"jsonrpc": "2.0", "id": 1, "method": ["x"]}), sink)
+    assert sink.lines and "error" in sink.lines[0]  # _process_line's error answer, as before jobs
+    server._dispatch(_req(2, "health/check"), sink)
+    assert "result" in sink.wait_for(2)
+
+
+def test_job_slot_is_free_as_soon_as_its_answer_is_written(server):
+    """A client that sends its next device call the moment the crawl's answer arrives (the
+    plugin's uninstall-after-crawl) must not be refused as busy while the job thread exits."""
+    server.handlers["kit/generate"] = lambda params: {"screens": 1}
+    server.handlers["app/uninstall"] = lambda params: {"ok": True}
+    answers: dict = {}
+
+    def write(line: str) -> None:
+        answer = json.loads(line)
+        answers[answer["id"]] = answer
+        if answer["id"] == 1:  # still on the job thread, which hasn't exited yet
+            server._dispatch(_req(2, "app/uninstall", {"package": "com.x"}), write)
+
+    server._dispatch(_req(1, "kit/generate", {"package": "com.x"}), write)
+    server._wait_for_job()
+    assert answers[2].get("result") == {"ok": True}, answers[2]
+
+
+def test_cancel_before_the_crawl_starts_skips_the_entry_gates_and_form():
+    """A cancel sent while the driver was starting must not log in or submit the entry
+    form: those run before the first budget check, so they check for a cancel themselves."""
+    driver = FormDriver(_ERROR_SOURCE)
+    result = AppCrawler(driver, APP, max_steps=50, should_stop=lambda: True).crawl()
+    assert driver.taps == [] and driver.typed == []
+    assert result.ended_early and result.ended_early.startswith("cancelled by the user")
 
 
 def test_cancel_without_a_job_is_a_no_op(server):
