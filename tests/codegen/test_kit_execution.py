@@ -654,7 +654,17 @@ def test_python_bdd_negative_scenario_fails_when_the_app_accepts_invalid_input(t
     kit = _emit_python_bdd_kit(result, tmp_path, flavour)
     proc = _run_python_bdd(kit, _fake_app(result, "com.x"), flavour)
     assert proc.returncode != 0, f"an app that accepts invalid input must fail the negative scenario:\n{proc.stdout}"
-    assert "rejected" in proc.stdout.lower(), f"a different scenario failed, not the negative one:\n{proc.stdout}"
+    out = proc.stdout
+    # Every Examples row — the empty one too — must fail AT the "still on the form" check. A
+    # row whose value no step definition captures also fails (and its title says "rejected"),
+    # but for the wrong reason: its steps never ran.
+    at_check = (
+        out.count("Then I am still on the Your phone screen ... failed")
+        if flavour == "behave"
+        else out.count('@then("I am still on the Your phone screen")')
+    )
+    assert at_check == 2, f"a negative row did not reach its check:\n{out}"
+    assert "undefined" not in out and "StepDefinitionNotFound" not in out, out
 
 
 def test_back_navigation_test_runs_green_and_fails_when_back_goes_nowhere(tmp_path):

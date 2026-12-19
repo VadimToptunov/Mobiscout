@@ -93,8 +93,21 @@ def _quote(text: str) -> str:
 
 
 def _pattern(d: StepDef) -> str:
-    """The step's parse-style pattern (the value, if any, captured as ``value``)."""
-    return d.text.replace(PARAM, '"{value}"')
+    """The step's parse-style pattern (the value, if any, captured as ``value`` by the
+    ``Text`` type — parse's default ``{value}`` needs a character, so the "rejects empty
+    input" step would match no definition)."""
+    return d.text.replace(PARAM, '"{value:Text}"')
+
+
+# The ``Text`` parse type every step module with a value defines: the quoted value, empty
+# allowed, un-escaped the way bdd_model.step_value escaped it.
+_TEXT_TYPE = r'''def text(value):
+    """A step's quoted value, un-escaped: \\" \\\\ \\n in the feature are " \\ and a line break."""
+    return re.sub(r"\\(.)", lambda m: {"n": "\n", "r": "\r"}.get(m.group(1), m.group(1)), value)
+
+
+text.pattern = r'(?:[^"\\]|\\.)*'
+'''
 
 
 def _step_module(bm: BddModel, page_name: str, flavour: str) -> str:
@@ -112,22 +125,27 @@ def _step_module(bm: BddModel, page_name: str, flavour: str) -> str:
         if behave:
             decorator = f"@{d.keyword.lower()}({_quote(_pattern(d))})"
         elif d.has_param:
-            decorator = f"@{d.keyword.lower()}(parsers.parse({_quote(_pattern(d))}))"
+            decorator = f'@{d.keyword.lower()}(parsers.parse({_quote(_pattern(d))}, extra_types={{"Text": text}}))'
         else:
             decorator = f"@{d.keyword.lower()}({_quote(d.text)})"
         args = f"{first}, value" if d.has_param else first
         blocks.append(f"{decorator}\ndef {_fn_name(d)}({args}):\n" + "".join(f"    {ln}\n" for ln in lines))
     title = bm.fm.page(page_name).title
+    param = any(d.has_param for d in defs)
     if behave:
-        imports = f"from behave import {', '.join(keywords)}\n"
+        imports = f"from behave import {', '.join(keywords + (['register_type'] if param else []))}\n"
     else:
-        extra = ["parsers"] if any(d.has_param for d in defs) else []
+        extra = ["parsers"] if param else []
         imports = f"from pytest_bdd import {', '.join(sorted(keywords + extra))}\n"
     used = sorted((page_module(p), p.class_name) for p in bm.fm.pages if p.name in constructed)
     pages = "".join(f"from pages.{module} import {cls}\n" for module, cls in used)
+    text_type = ""
+    if param:
+        imports = "import re\n\n" + imports
+        text_type = "\n\n" + _TEXT_TYPE + ("\n\nregister_type(Text=text)\n" if behave else "")
     return (
         f'"""\nSteps on the {title} screen — each one a call on a page object.\n\n{_HEADER}\n"""\n\n'
-        f"{imports}\n{pages}\n\n" + "\n\n".join(blocks)
+        f"{imports}\n{pages}{text_type}\n\n" + "\n\n".join(blocks)
     )
 
 

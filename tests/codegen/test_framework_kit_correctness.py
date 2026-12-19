@@ -204,3 +204,137 @@ def test_a_defect_is_tested_as_a_defect_only():
     enshrined = [sc.name for sc in fm.scenarios if not sc.defect and any(c.page == error_page for c in sc.calls)]
     assert not enshrined, enshrined
     assert fm.pages[0].element("load_statements").navigates_to is None
+
+
+# --- a BDD step's value ---------------------------------------------------------------
+
+# Values that used to be rewritten (quotes, backslashes, table/outline syntax, line breaks,
+# runs of spaces) or could not be captured at all (empty), next to ordinary ones.
+_STEP_VALUES = [
+    'say "hi"',
+    "C:\\",
+    "x\\'y",
+    "it's",
+    "line 1\nline 2",
+    "a|b",
+    "",
+    "<script>alert(1)</script>",
+    "a\\nb",
+    'Fees:  "Standard"  <5 EUR>',
+    '\\"',
+    "' OR '1'='1",
+    "éèê€£¥™😀🔥",
+]
+_CUCUMBER_STRING = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"')
+
+
+def _step_texts(values):
+    """Every value as a plain step and as an Outline row, compiled to the step texts a runner
+    matches (the Gherkin parser substitutes the un-escaped cell into the step)."""
+    from gherkin.parser import Parser
+    from gherkin.pickles.compiler import Compiler
+    from gherkin.token_scanner import TokenScanner
+
+    from framework.codegen.bdd_model import step_value, table_cell
+
+    plain = "".join(
+        f'  Scenario: s{i}\n    When I enter "{step_value(v)}" into Email\n\n' for i, v in enumerate(values)
+    )
+    rows = "".join(f"      | {table_cell(step_value(v))} |\n" for v in values)
+    feature = (
+        f'Feature: f\n\n{plain}  Scenario Outline: o\n    When I enter "<v>" into Email\n\n'
+        f"    Examples:\n      | v |\n{rows}"
+    )
+    doc = Parser().parse(TokenScanner(feature))
+    doc["uri"] = "f.feature"
+    return [step["text"] for pickle in Compiler().compile(doc) for step in pickle["steps"]]
+
+
+def _cucumber_string(text):
+    """What Cucumber's {string} hands a step definition: the quoted text, with \\" and \\'
+    (only those) un-escaped — cucumber-expressions' own transformer."""
+    raw = _CUCUMBER_STRING.search(text).group(1)
+    return raw.replace('\\"', '"').replace("\\'", "'")
+
+
+def test_python_bdd_steps_capture_the_exact_value():
+    import parse
+
+    from framework.codegen.framework_bdd_python import _TEXT_TYPE
+
+    namespace = {"re": re}
+    exec(_TEXT_TYPE, namespace)  # noqa: S102 - the generated helper, run as the kit runs it
+    pattern = parse.compile('I enter "{value:Text}" into Email', extra_types={"Text": namespace["text"]})
+    texts = _step_texts(_STEP_VALUES)
+    assert len(texts) == 2 * len(_STEP_VALUES)
+    for text, value in zip(texts, _STEP_VALUES * 2):
+        match = pattern.parse(text)
+        assert match is not None, f"no definition captures {text!r}"
+        assert match["value"] == value
+
+
+def test_js_cucumber_steps_receive_the_exact_value(tmp_path):
+    import json
+    import shutil
+    import subprocess
+
+    from framework.codegen.framework_bdd_js import _JS_TEXT
+
+    if not shutil.which("node"):
+        pytest.skip("needs node")
+    given = [_cucumber_string(t) for t in _step_texts(_STEP_VALUES)]
+    script = tmp_path / "unescape.mjs"
+    script.write_text(_JS_TEXT + f"\nconsole.log(JSON.stringify({json.dumps(given)}.map(text)));\n", encoding="utf-8")
+    out = subprocess.run(["node", str(script)], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+    assert json.loads(out) == _STEP_VALUES * 2
+
+
+def test_java_cucumber_steps_receive_the_exact_value(tmp_path):
+    import json
+    import shutil
+    import subprocess
+
+    from framework.codegen.emitters._java_common import java_str
+    from framework.codegen.framework_bdd_jvm import _JAVA_TEXT
+
+    if not shutil.which("java"):
+        pytest.skip("needs a JDK")
+    given = [_cucumber_string(t) for t in _step_texts(_STEP_VALUES)]
+    source = (
+        "public class Unescape {\n"
+        + _JAVA_TEXT
+        + "    public static void main(String[] args) {\n"
+        + "".join(f'        System.out.println(text({java_str(v)}).replace("\\n", "<LF>"));\n' for v in given)
+        + "    }\n}\n"
+    )
+    (tmp_path / "Unescape.java").write_text(source, encoding="utf-8")
+    run = subprocess.run(
+        ["java", "-Dstdout.encoding=UTF-8", str(tmp_path / "Unescape.java")],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    assert run.stdout.splitlines() == [v.replace("\n", "<LF>") for v in _STEP_VALUES * 2], json.dumps(given)
+
+
+@pytest.mark.parametrize("target", ["python_pytest_bdd", "java_cucumber", "js_cucumber", "csharp_reqnroll"])
+def test_bdd_feature_carries_the_pom_value_unaltered(target):
+    # The same crawl, a text with quotes / angle brackets / a run of spaces: the POM kit
+    # compares the exact text, so the BDD step must carry it (escaped, never rewritten).
+    form = CrawlScreen(
+        "form",
+        [
+            _el(TV, "Your details", clk=False),
+            _el(TV, 'Fees:  "Standard"  <5 EUR>', rid="fees", clk=False, y=50),
+            _el(ET, rid="mail", desc="Email", y=100),
+            _el(BT, "Continue", rid="go", y=200),
+        ],
+    )
+    done = CrawlScreen("done", [_el(TV, "All set", clk=False), _el(BT, "Done", rid="done", y=100)])
+    res = CrawlResult(screens={"form": form, "done": done})
+    res.transitions = [("form", _el(BT, "Continue", rid="go", y=200), "done")]
+    model = build_test_model(res, app_package="com.x", app_activity=".Main", assert_values=True)
+    fm = build_framework_model(res, model, "com.x")
+    feature = "\n".join(c for p, c in RENDERERS[target](fm).items() if p.endswith(".feature"))
+    assert 'shows "Fees:  \\"Standard\\"  <5 EUR>"' in feature, feature

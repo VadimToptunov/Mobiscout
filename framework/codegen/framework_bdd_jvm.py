@@ -75,18 +75,49 @@ def _call(bm: BddModel, d: StepDef, new: str, driver: str) -> Tuple[str, Set[str
         return f"assertTrue({new}{start}({driver}){chain}.isDisplayed())", {start}
     statement = {
         "tap": f"{obj}.tap{pascal(el)}()",
-        "enter": f"{obj}.enter{pascal(el)}(value)",
+        "enter": f"{obj}.enter{pascal(el)}(text(value))",
         "enter_long": f"{obj}.enter{pascal(el)}({java_value(d.sample) if new else kotlin_value(d.sample)})",
         "is_displayed": f"assertTrue({obj}.isDisplayed())",
         "stays": f"assertTrue({obj}.isDisplayed())",
         "has": f"assertTrue({obj}.has{pascal(el)}())",
         "lacks": f"assertTrue({obj}.lacks{pascal(el)}())",
-        "text_is": f"assertEquals(value, {obj}.{camel(el)}Text())",
+        "text_is": f"assertEquals(text(value), {obj}.{camel(el)}Text())",
         "is_enabled": f"assertTrue({obj}.{camel(el)}IsEnabled())",
         "app_running": f"assertTrue({obj}.isAppRunning())",
         "back": f"{obj}.goBack()",
     }[d.op]
     return statement, {cls}
+
+
+# Every step class with a value un-escapes it the way bdd_model.step_value escaped it.
+_JAVA_TEXT = r"""
+    /** A step's quoted value, un-escaped: \" \\ \n in the feature are " \ and a line break. */
+    private static String text(String value) {
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '\\' && i + 1 < value.length()) {
+                char next = value.charAt(++i);
+                out.append(next == 'n' ? '\n' : next == 'r' ? '\r' : next);
+            } else {
+                out.append(c);
+            }
+        }
+        return out.toString();
+    }
+"""
+
+_KOTLIN_TEXT = r'''
+    /** A step's quoted value, un-escaped: \" \\ \n in the feature are " \ and a line break. */
+    private fun text(value: String): String =
+        Regex("""\\(.)""").replace(value) {
+            when (val c = it.groupValues[1]) {
+                "n" -> "\n"
+                "r" -> "\r"
+                else -> c
+            }
+        }
+'''
 
 
 def _asserts(statements: List[str]) -> List[str]:
@@ -123,6 +154,7 @@ def _java_steps(bm: BddModel, page_name: str) -> str:
         + f"\n\n/**\n * Steps on the {title} screen — each one a call on a page object.\n *\n * <p>{_HEADER}\n */\n"
         + f"public class {pascal(page_name)}Steps {{\n\n"
         + "\n".join(blocks)
+        + (_JAVA_TEXT if any(d.has_param for d in defs) else "")
         + "}\n"
     )
 
@@ -154,6 +186,7 @@ def _kotlin_steps(bm: BddModel, page_name: str) -> str:
         + f"\n/**\n * Steps on the {title} screen — each one a call on a page object.\n *\n * {_HEADER}\n */\n"
         + f"class {pascal(page_name)}Steps {{\n\n"
         + "\n".join(blocks)
+        + (_KOTLIN_TEXT if any(d.has_param for d in defs) else "")
         + "}\n"
     )
 

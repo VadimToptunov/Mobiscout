@@ -50,18 +50,25 @@ def _statements(bm: BddModel, d: StepDef) -> Tuple[List[str], Set[str]]:
         return [*taps, f"expect(await {var}.isDisplayed()).toBe(true);"], used
     statement = {
         "tap": f"await {var}.tap{pascal(el)}();",
-        "enter": f"await {var}.enter{pascal(el)}(value);",
+        "enter": f"await {var}.enter{pascal(el)}(text(value));",
         "enter_long": f"await {var}.enter{pascal(el)}({js_value(d.sample)});",
         "is_displayed": f"expect(await {var}.isDisplayed()).toBe(true);",
         "stays": f"expect(await {var}.isDisplayed()).toBe(true);",
         "has": f"expect(await {var}.has{pascal(el)}()).toBe(true);",
         "lacks": f"expect(await {var}.lacks{pascal(el)}()).toBe(true);",
-        "text_is": f"expect(await {var}.{camel(el)}Text()).toBe(value);",
+        "text_is": f"expect(await {var}.{camel(el)}Text()).toBe(text(value));",
         "is_enabled": f"expect(await {var}.{camel(el)}IsEnabled()).toBe(true);",
         "app_running": f"expect(await {var}.isAppRunning()).toBe(true);",
         "back": f"await {var}.goBack();",
     }[d.op]
     return [statement], {d.page}
+
+
+# Every step file with a value un-escapes it the way bdd_model.step_value escaped it.
+_JS_TEXT = r"""
+/** A step's quoted value, un-escaped: \" \\ \n in the feature are " \ and a line break. */
+const text = (value) => value.replace(/\\(.)/g, (_, c) => ({ n: '\n', r: '\r' })[c] ?? c);
+"""
 
 
 def _step_file(bm: BddModel, page_name: str) -> str:
@@ -82,7 +89,11 @@ def _step_file(bm: BddModel, page_name: str) -> str:
     title = bm.fm.page(page_name).title
     return (
         f"/**\n * Steps on the {title} screen — each one a call on a page object.\n *\n * {_HEADER}\n */\n\n"
-        f"import {{ {', '.join(keywords)} }} from '@wdio/cucumber-framework';\n\n" + pages + "\n" + "\n".join(blocks)
+        f"import {{ {', '.join(keywords)} }} from '@wdio/cucumber-framework';\n\n"
+        + pages
+        + (_JS_TEXT if any(d.has_param for d in defs) else "")
+        + "\n"
+        + "\n".join(blocks)
     )
 
 

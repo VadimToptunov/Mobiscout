@@ -266,10 +266,10 @@ def _step_body(bm: BddModel, d: StepDef) -> Tuple[str, Set[str]]:
         return f"Assert.That(new {start}(Session.Driver){chain}.IsDisplayed(), Is.True)", {start}
     expression = {
         "tap": f"{obj}.Tap{el}()",
-        "enter": f"{obj}.Enter{el}(value)",
+        "enter": f"{obj}.Enter{el}(Unescape(value))",
         "enter_long": f"{obj}.Enter{el}({cs_value(d.sample)})",
         "back": f"{obj}.GoBack()",
-        "text_is": f"Assert.That({obj}.{el}Text(), Is.EqualTo(value))",
+        "text_is": f"Assert.That({obj}.{el}Text(), Is.EqualTo(Unescape(value)))",
         "is_displayed": f"Assert.That({obj}.IsDisplayed(), Is.True)",
         "stays": f"Assert.That({obj}.IsDisplayed(), Is.True)",
         "has": f"Assert.That({obj}.Has{el}(), Is.True)",
@@ -280,10 +280,24 @@ def _step_body(bm: BddModel, d: StepDef) -> Tuple[str, Set[str]]:
     return expression, {page.class_name}
 
 
+# Every step class with a value un-escapes it the way bdd_model.step_value escaped it.
+_CS_UNESCAPE = r"""
+    /// <summary>A step's quoted value, un-escaped: \" \\ \n in the feature are " \ and a line break.</summary>
+    private static string Unescape(string value) =>
+        System.Text.RegularExpressions.Regex.Replace(value, @"\\(.)", m => m.Groups[1].Value switch
+        {
+            "n" => "\n",
+            "r" => "\r",
+            var c => c,
+        });
+"""
+
+
 def _steps_class(bm: BddModel, page_name: str) -> str:
     """The Reqnroll step-definition class driving one page."""
     blocks: List[str] = []
-    for d in bm.steps_for(page_name):
+    defs = bm.steps_for(page_name)
+    for d in defs:
         expression, _ = _step_body(bm, d)
         param = "string value" if d.has_param else ""
         blocks.append(
@@ -295,7 +309,10 @@ def _steps_class(bm: BddModel, page_name: str) -> str:
         "namespace MobileTests.StepDefinitions;\n\n"
         f"/// <summary>Steps on the {_xmldoc(title)} screen — each one a call on a page object.</summary>\n"
         f"/// <remarks>{_HEADER}</remarks>\n"
-        f"[Binding]\npublic sealed class {pascal(page_name)}Steps\n{{\n" + "\n".join(blocks) + "}\n"
+        f"[Binding]\npublic sealed class {pascal(page_name)}Steps\n{{\n"
+        + "\n".join(blocks)
+        + (_CS_UNESCAPE if any(d.has_param for d in defs) else "")
+        + "}\n"
     )
 
 
