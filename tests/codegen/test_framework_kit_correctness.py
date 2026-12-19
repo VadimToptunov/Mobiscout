@@ -383,3 +383,11 @@ def test_element_keys_stay_unique_in_every_naming_convention():
     source = "\n".join(RENDERERS["java_testng"](fm).values())
     defs = re.findall(r"public \w+ (tap\w+)\(\)", source)
     assert len(defs) == len(set(defs)), defs
+
+
+def test_csharp_literal_escapes_the_line_breaks_csharp_has_and_java_lacks():
+    from framework.codegen.framework_csharp import cs_str
+
+    literal = cs_str("a\u0085b\u2028c\u2029d\ne")
+    assert literal == '"a\\u0085b\\u2028c\\u2029d\\ne"'
+    assert not any(ch in literal for ch in "\u0085\u2028\u2029\n\r")
