@@ -137,17 +137,29 @@ _ALWAYS_FINANCIAL_LABELS = (
     "checkout",
     "wire",
     "transfer",
+    "withdraw",
+    "place order",
 )
 _CONTEXT_FINANCIAL_LABELS = (
     "send",
     "confirm",
     "exchange",
+    "subscribe",  # a paid plan, but also a free newsletter / channel — money screens only
 )
 _FINANCIAL_LABELS = _ALWAYS_FINANCIAL_LABELS + _CONTEXT_FINANCIAL_LABELS
 
 # Signals that a screen involves money — a visible currency symbol, or an amount/account
 # hint. Used to gate the ambiguous _CONTEXT_FINANCIAL_LABELS.
-_MONEY_SYMBOLS = ("$", "€", "£", "¥", "₽")
+_MONEY_SYMBOLS = ("$", "€", "£", "¥", "₽", "₹", "₩", "₺", "₪", "₫", "₴", "₦", "₱", "₿", "zł")
+# An amount written with an ISO 4217 code (or a crypto ticker) instead of a symbol:
+# "100.00 EUR", "CHF 50", "0.01 BTC". Needs a digit next to the code, so a bare "EUR"
+# in a settings list or "usd" inside a word never counts.
+_MONEY_CODES = "eur|usd|gbp|chf|jpy|cny|inr|rub|pln|nok|dkk|czk|huf|aud|cad|nzd|btc|usdt"
+# "sek" and "eth" are also words — "Skicka igen om 30 sek" is a resend countdown in seconds,
+# "eth0" a network interface — so they count only after an amount with decimals ("99,50 SEK").
+_MONEY_CODE = re.compile(
+    rf"\b(?:\d[\d.,\s]*\s?(?:{_MONEY_CODES})\b|(?:{_MONEY_CODES})\s?\d|\d+[.,]\d+\s?(?:sek|eth)\b)"
+)
 _MONEY_HINTS = ("amount", "currency", "iban", "sort code", "account number", "recipient", "balance")
 
 
@@ -165,7 +177,8 @@ def _is_money_screen(elements: Iterable[CrawlElement]) -> bool:
     or hint *word* is still recognised), or a money hint (currency/iban/recipient/…) anywhere
     in an element's text/id/class."""
     for e in elements:
-        if any(sym in f"{e.text} {e.content_desc}" for sym in _MONEY_SYMBOLS):
+        visible = f"{e.text} {e.content_desc}"
+        if any(sym in visible for sym in _MONEY_SYMBOLS) or _MONEY_CODE.search(visible.lower()):
             return True
         if _is_amount_field(e):
             return True

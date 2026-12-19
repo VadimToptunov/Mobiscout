@@ -22,7 +22,7 @@ touches the driver.
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from framework.crawler.models import CrawlElement, CrawlScreen
 
@@ -137,16 +137,19 @@ def _blob(screen: CrawlScreen) -> str:
     return " ".join(f"{e.text} {e.content_desc}" for e in screen.elements).lower()
 
 
-def _find(screen: CrawlScreen, needles: Iterable[str]) -> Optional[CrawlElement]:
+def _find(
+    screen: CrawlScreen, needles: Iterable[str], blocked: Optional[Callable[[CrawlElement], bool]] = None
+) -> Optional[CrawlElement]:
     """The on-screen control whose visible label matches a needle, preferring the
     shortest label — a control reads "Retry" / "Reject all" / "Skip", while the
     same word buried in a sentence ("...please try again.") is body text we must
-    not tap. Shortest-match picks the button, not the prose."""
+    not tap. Shortest-match picks the button, not the prose. A control the crawler's
+    blocklist forbids is never a candidate: "Pay later" contains the nag's "later"."""
     needles = tuple(needles)
     best: Optional[CrawlElement] = None
     best_len = 0
     for e in screen.elements:
-        if not e.bounds:
+        if not e.bounds or (blocked is not None and blocked(e)):
             continue
         label = (e.text or e.content_desc or "").strip().lower()
         if label and any(n in label for n in needles):
@@ -156,27 +159,30 @@ def _find(screen: CrawlScreen, needles: Iterable[str]) -> Optional[CrawlElement]
     return best
 
 
-def clear_obstacle(driver: Any, screen: CrawlScreen) -> Optional[str]:
+def clear_obstacle(
+    driver: Any, screen: CrawlScreen, blocked: Optional[Callable[[CrawlElement], bool]] = None
+) -> Optional[str]:
     """Dismiss one non-terminal obstacle on this screen by tapping a safe control.
     Returns the handler name if it acted (the caller should re-read the screen),
     else None. Ordered most- to least-specific so a consent banner isn't mistaken
-    for a generic nag."""
+    for a generic nag. ``blocked`` is the crawler's tap guard; a control it rejects
+    is never tapped, whatever the obstacle."""
     blob = _blob(screen)
 
     if any(w in blob for w in _CONSENT_WORDS):
-        target = _find(screen, _CONSENT_DECLINE) or _find(screen, _CONSENT_ACCEPT)
+        target = _find(screen, _CONSENT_DECLINE, blocked) or _find(screen, _CONSENT_ACCEPT, blocked)
         if target is not None:
             driver.tap(*target.center)
             return "consent"
 
     if any(w in blob for w in _ONBOARD_WORDS):
-        target = _find(screen, _ONBOARD_SKIP)
+        target = _find(screen, _ONBOARD_SKIP, blocked)
         if target is not None:
             driver.tap(*target.center)
             return "onboarding"
 
     if any(w in blob for w in _NAG_WORDS):
-        target = _find(screen, _NAG_DISMISS)
+        target = _find(screen, _NAG_DISMISS, blocked)
         if target is not None:
             driver.tap(*target.center)
             return "nag"
