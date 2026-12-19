@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import keyword
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Set, Tuple
 
 from framework.codegen.emitters._naming import pascal, snake
@@ -259,26 +259,33 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
         pages.append(page)
         by_fp[fp] = page
 
-    # Identity: an element distinctive to this page across ALL pages (never shared chrome
-    # such as a logo or app bar, which is on screen before a tap too — asserting it passes
-    # even when the tap navigated nowhere). Prefer the page title; never rest on a
+    # Identity: an element whose locator resolves on this page and on no other the crawl saw
+    # (never shared chrome such as a logo or app bar, which is on screen before a tap too —
+    # asserting it passes even when the tap navigated nowhere). Chosen by LOCATOR, not label:
+    # a unique title located by a toolbar id every screen reuses is found on the next screen
+    # just as well. Its fallbacks that resolve elsewhere are dropped, so self-healing cannot
+    # bind it to a look-alike on another screen — the guarantee graph._non_advance_anchor
+    # gives a "the form did not advance" check. Prefer the page title; never rest on a
     # positional/fragile locator.
-    labels = {p.name: {e.label for e in p.elements if e.label} for p in pages}
+    values = {p.name: {s.value for e in p.elements for s in [e.selector, *e.selector.fallbacks]} for p in pages}
     for page in pages:
-        others: Set[str] = set().union(*(labels[p.name] for p in pages if p is not page)) if len(pages) > 1 else set()
+        elsewhere: Set[str] = set().union(*(values[p.name] for p in pages if p is not page))
         # Never an error message: it is the bug, and the page must still be recognised once
         # the bug is fixed and the message is gone.
         distinctive = [
             e
             for e in page.elements
             if e.label
-            and e.label not in others
+            and e.selector.value not in elsewhere
             and e.selector.score >= _ASSERTABLE_SCORE
             and not is_generic_error(e.label)
         ]
         titled = [e for e in distinctive if e.label == page.title]
         pool = titled or distinctive
         page.identity = pool[0].key if pool else None
+        if pool:
+            sel = pool[0].selector
+            pool[0].selector = replace(sel, fallbacks=[f for f in sel.fallbacks if f.value not in elsewhere])
     return pages, by_fp
 
 
@@ -394,9 +401,12 @@ def _flow_scenarios(
                 calls.append(Call(page.name, "enter", el.key, step.text or ""))
                 current = page
             elif step.action is ActionType.ASSERT:
+                call = _assert_call(page, el, step)
+                if call is None:
+                    continue
                 asserted = True
                 current = last_asserted = page
-                calls.append(_assert_call(page, el, step))
+                calls.append(call)
         if not ok or not asserted:
             if skipped is not None:
                 reason = (
@@ -422,16 +432,25 @@ def _flow_scenarios(
     return out
 
 
-def _assert_call(page: PageDef, el: ElementDef, step: Step) -> Call:
-    """An ASSERT step as the page call that checks it."""
+def _assert_call(page: PageDef, el: ElementDef, step: Step) -> Optional[Call]:
+    """An ASSERT step as the page call that checks it — None when it cannot be checked soundly.
+
+    A step whose locator the graph stripped of fallbacks (the non-advance / back anchor: unique
+    to its screen) claims "THIS screen is on display". The page element's self-healing chain
+    would weaken that into "something like it is on display", which the next screen can
+    satisfy — so it is proven by the page's identity (unique by locator, see _build_pages),
+    or not at all."""
     if step.assertion is AssertionType.NOT_VISIBLE:
         return Call(page.name, "lacks", el.key)
     if step.assertion is AssertionType.TEXT_EQUALS and step.expected is not None:
         return Call(page.name, "text_is", el.key, step.expected)
     if step.assertion is AssertionType.ENABLED:
         return Call(page.name, "is_enabled", el.key)
-    if el.key == page.identity:
+    exact = step.selector is not None and not step.selector.fallbacks and bool(el.selector.fallbacks)
+    if el.key == page.identity or (exact and page.identity is not None):
         return Call(page.name, "is_displayed")
+    if exact:
+        return None
     return Call(page.name, "has", el.key)
 
 

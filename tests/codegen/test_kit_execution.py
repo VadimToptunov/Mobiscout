@@ -526,6 +526,27 @@ def test_pom_navigation_fails_when_the_tap_navigates_nowhere(tmp_path):
     assert "test_catalog.py" in proc.stdout and "catalog_page.is_displayed()" in proc.stdout, proc.stdout
 
 
+def _wizard_shared_toolbar() -> CrawlResult:
+    """The wizard again, but each step titles itself in a toolbar whose resource-id every
+    step reuses — a title unique by LABEL that is located by an id the next step has too."""
+    res = _wizard()
+    for fp, title in (("step1", "Your phone"), ("step2", "Your name")):
+        res.screens[fp].elements[0] = _el("android.widget.TextView", title, rid="toolbar_title", clk=False)
+    return res
+
+
+def test_pom_negative_case_fails_when_the_next_screen_shares_the_title_id(tmp_path):
+    # The POM "still on the form" check proved the page by its identity — the unique
+    # title, located by the shared toolbar id — so the next step satisfied it and the kit
+    # went green on an app that accepted "abc" and moved on.
+    result = _wizard_shared_toolbar()
+    kit = _emit_pom_kit(result, tmp_path)
+    proc = _run_pytest(kit, _fake_app(result, "com.x"), verbose=True)
+    assert re.search(
+        r"rejects_invalid_input\S*\s+FAILED", proc.stdout
+    ), f"an app that accepts invalid input must fail the POM negative case:\n{proc.stdout}"
+
+
 def test_pom_conftest_reads_the_appium_server_env_var():
     # Every other target honours MOBISCOUT_APPIUM_SERVER and the README written into the
     # same directory documents it; a hard-coded localhost cannot reach the remote hub or
