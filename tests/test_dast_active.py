@@ -236,3 +236,119 @@ def test_rate_limiter_paces_requests():
     # The first request doesn't wait; each subsequent one is asked to sleep up to the interval.
     assert len(calls) == 3
     assert len(slept) >= 1 and all(0 < s <= 0.25 for s in slept)
+
+
+# --------------------------------------------------------------------------- #
+# Scope and safety: probes stay on the authorized host and off state-changing methods
+# --------------------------------------------------------------------------- #
+class _RedirectHandler(_BaseHandler):
+    """Answers every request with a 302 to another server (``target`` is set per test)."""
+
+    target = ""
+
+    def route(self) -> None:
+        self._count()
+        self.send_response(302)
+        self.send_header("Location", f"{type(self).target}{self.path}")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+class _RecordingHandler(_BaseHandler):
+    """Records every request (by method) and answers 200 — including DELETE."""
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        self.route()
+
+    def route(self) -> None:
+        type(self).hits[self.command] = type(self).hits.get(self.command, 0) + 1
+        self._send(200, "ok")
+
+
+class _DeadPathHandler(_VulnerableHandler):
+    """The vulnerable server, plus /dead which drops the connection without answering."""
+
+    def route(self) -> None:
+        if urlsplit(self.path).path == "/dead":
+            self.close_connection = True
+            return
+        super().route()
+
+
+@pytest.fixture()
+def other_server():
+    server, url = _serve(_RecordingHandler)
+    yield url
+    server.shutdown()
+
+
+def _active_analyzer(**config) -> DASTAnalyzer:
+    return DASTAnalyzer(ActiveScanConfig(active=True, authorized=True, rate_limit_rps=0, **config))
+
+
+def test_cross_host_redirect_is_not_followed(other_server):
+    _RedirectHandler.target = other_server
+    server, base = _serve(_RedirectHandler)
+    try:
+        _active_analyzer().test_api(
+            base, {"Authorization": _VALID_TOKEN}, [{"path": "/items", "method": "GET", "params": {"q": "x"}}]
+        )
+    finally:
+        server.shutdown()
+    assert sum(_RedirectHandler.hits.values()) > 0  # the authorized target was probed...
+    assert _RecordingHandler.hits == {}  # ...but nothing (and no token) was forwarded to the redirect host
+
+
+def test_state_changing_method_is_not_probed_by_default(other_server):
+    result = _active_analyzer().test_api(other_server, None, [{"path": "/accounts/42", "method": "DELETE"}])
+    assert _RecordingHandler.hits.get("DELETE", 0) == 0
+    assert [f.severity for f in result.findings] == [DASTSeverity.INFO]
+    assert "state-changing" in result.findings[0].title
+
+
+def test_state_changing_method_is_probed_when_allowed(other_server):
+    result = _active_analyzer(allow_unsafe_methods=True).test_api(
+        other_server, None, [{"path": "/accounts/42", "method": "DELETE"}]
+    )
+    assert _RecordingHandler.hits.get("DELETE", 0) > 0
+    assert "missing_rate_limit" not in _types(result.findings)  # never burst a DELETE
+
+
+def test_out_of_scope_endpoint_is_never_requested(vulnerable_url, other_server):
+    from framework.security.dast.active import urllib_transport
+
+    sent: List[str] = []
+    real = urllib_transport(timeout=5)
+
+    def recording(method, url, headers, data):
+        sent.append(urlsplit(url).netloc)
+        return real(method, url, headers, data)
+
+    escape = f"@{urlsplit(other_server).netloc}/x"  # base_url + this path names another host
+    result = _active_analyzer(transport=recording).test_api(
+        vulnerable_url, None, [{"path": escape, "method": "GET"}, {"path": "/data", "method": "GET"}]
+    )
+    assert sent and set(sent) == {urlsplit(vulnerable_url).netloc}
+    assert _RecordingHandler.hits == {}
+    assert any("outside the authorized host" in f.title for f in result.findings)
+    assert "cors_misconfiguration" in _types(result.findings)  # the in-scope endpoint was still scanned
+
+
+def test_request_outside_scope_is_refused(vulnerable_url, other_server):
+    scanner = ActiveAPIScanner(authorized=True, rate_limit_rps=0)
+    with pytest.raises(ActiveScanNotAuthorizedError):
+        scanner.scan_endpoint(f"{other_server}/x", scope=vulnerable_url)
+    assert _RecordingHandler.hits == {}
+
+
+def test_unreachable_endpoint_does_not_abort_the_scan():
+    server, base = _serve(_DeadPathHandler)
+    try:
+        result = _active_analyzer().test_api(
+            base, None, [{"path": "/dead", "method": "GET"}, {"path": "/data", "method": "GET"}]
+        )
+    finally:
+        server.shutdown()
+    dead = [f for f in result.findings if f.endpoint == "/dead"]
+    assert [f.title for f in dead] == ["Not tested: endpoint unreachable"]
+    assert "cors_misconfiguration" in _types(f for f in result.findings if f.endpoint == "/data")

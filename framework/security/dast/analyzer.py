@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Dict, Any, List, Optional
 
 from framework.security.dast.base import (
+    DASTTestType,
     DASTSeverity,
     NetworkRequest,
     DASTFinding,
@@ -16,7 +17,7 @@ from framework.security.dast.base import (
     APITestResult,
 )
 
-from framework.security.dast.active import ActiveScanConfig
+from framework.security.dast.active import ActiveScanConfig, same_origin
 from framework.security.dast.ssl_tls import SSLTLSAnalyzer
 from framework.security.dast.api import APISecurityTester
 from framework.security.dast.traffic import NetworkTrafficAnalyzer
@@ -182,7 +183,24 @@ class DASTAnalyzer:
             method = endpoint.get("method", "GET")
             params = endpoint.get("params", {})
 
-            endpoint_findings = self.api_tester.test_endpoint(url, method, headers, params)
+            if not same_origin(url, base_url):
+                # A path like "@other.example/x" moves the concatenated URL to another host: never send it.
+                findings.append(
+                    DASTFinding(
+                        test_type=DASTTestType.API,
+                        severity=DASTSeverity.INFO,
+                        title="Not tested: endpoint outside the authorized host",
+                        description=f"The endpoint path resolves to {url}, which is not on the authorized target "
+                        f"{base_url}, so no request was sent to it.",
+                        evidence=f"{method} {url}",
+                        recommendation="Fix the endpoint path, or scan that host separately if you are authorized to.",
+                        endpoint=endpoint.get("path", "/"),
+                        method=method,
+                    )
+                )
+                continue
+
+            endpoint_findings = self.api_tester.test_endpoint(url, method, headers, params, scope=base_url)
 
             # Add endpoint info to findings
             for finding in endpoint_findings:

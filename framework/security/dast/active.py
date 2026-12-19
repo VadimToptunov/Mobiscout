@@ -22,7 +22,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Tuple
+from http.client import HTTPMessage
+from typing import IO, Callable, Dict, List, Optional, Tuple
 
 from framework.security.dast.base import DASTFinding, DASTSeverity, DASTTestType
 
@@ -79,17 +80,50 @@ class ActiveScanNotAuthorizedError(RuntimeError):
 Transport = Callable[[str, str, Dict[str, str], Optional[bytes]], Response]
 
 
+def same_origin(url: str, base_url: str) -> bool:
+    """True when ``url`` has the same scheme, host and port as the authorized ``base_url``.
+
+    Endpoint URLs are built by appending a path to the base, so a path such as
+    ``@other.example/x`` would silently move the request to another host; this is the check
+    that keeps every probe on the target the user authorized."""
+    try:
+        target, base = urllib.parse.urlsplit(url), urllib.parse.urlsplit(base_url)
+        return (target.scheme, target.hostname, target.port) == (base.scheme, base.hostname, base.port)
+    except ValueError:  # an unparsable port is never in scope
+        return False
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: the 3xx response is the result. Following it would re-send the
+    probe (and its Authorization header) to whatever host ``Location`` names, outside the
+    authorized target and past the rate limiter."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: HTTPMessage,
+        newurl: str,
+    ) -> Optional[urllib.request.Request]:
+        """Decline every redirect, so urllib surfaces the 3xx as an ``HTTPError`` response."""
+        return None
+
+
 def urllib_transport(timeout: float = 10.0) -> Transport:
     """The default transport: one real HTTP request via the standard library, no dependency.
 
     A non-2xx status is a normal result here (an error page is evidence), so ``HTTPError`` —
-    which is itself a response — is read like any other instead of raising."""
+    which is itself a response — is read like any other instead of raising. Redirects are not
+    followed (see :class:`_NoRedirect`)."""
+    opener = urllib.request.build_opener(_NoRedirect)
 
     def send(method: str, url: str, headers: Dict[str, str], data: Optional[bytes]) -> Response:
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
         started = time.monotonic()
         try:
-            raw = urllib.request.urlopen(request, timeout=timeout)  # noqa: S310 — caller-authorized target
+            raw = opener.open(request, timeout=timeout)  # noqa: S310 — caller-authorized target
         except urllib.error.HTTPError as http_error:
             raw = http_error  # an HTTPError exposes .status/.read()/.headers like a response
         with raw:
@@ -130,6 +164,7 @@ class ActiveAPIScanner:
         rate_limit_rps: float = 5.0,
         transport: Optional[Transport] = None,
         sleep: Callable[[float], None] = time.sleep,
+        allow_unsafe_methods: bool = False,
     ) -> None:
         if not authorized:
             raise ActiveScanNotAuthorizedError(
@@ -138,11 +173,17 @@ class ActiveAPIScanner:
             )
         self._transport = transport or urllib_transport()
         self._rate = _RateLimiter(rate_limit_rps, sleep=sleep)
+        self._allow_unsafe_methods = allow_unsafe_methods
+        self._scope: Optional[str] = None
         self.requests_made = 0
 
     def _request(
         self, method: str, url: str, headers: Optional[Dict[str, str]] = None, data: Optional[bytes] = None
     ) -> Response:
+        if self._scope is not None and not same_origin(url, self._scope):
+            raise ActiveScanNotAuthorizedError(
+                f"Refusing to send to {url}: outside the authorized target {self._scope}"
+            )
         self._rate.wait()
         self.requests_made += 1
         return self._transport(method, url, dict(headers or {}), data)
@@ -153,15 +194,49 @@ class ActiveAPIScanner:
         method: str = "GET",
         headers: Optional[Dict[str, str]] = None,
         params: Optional[Dict[str, str]] = None,
+        scope: Optional[str] = None,
     ) -> List[DASTFinding]:
-        """Probe one endpoint and return the confirmed findings (empty when it looks clean)."""
+        """Probe one endpoint and return the confirmed findings (empty when it looks clean).
+
+        ``scope`` is the authorized base URL; every request must stay on its scheme/host/port
+        (defaults to the endpoint's own). State-changing methods are skipped unless the scanner
+        was built with ``allow_unsafe_methods``, and an unreachable endpoint is reported as an
+        INFO finding instead of aborting the scan."""
         headers = dict(headers or {})
         params = dict(params or {})
         findings: List[DASTFinding] = []
-        findings.extend(self._injection_checks(url, method, headers, params))
-        findings.extend(self._auth_bypass_check(url, method, headers, params))
-        findings.extend(self._rate_limit_check(url, method, headers, params))
-        findings.extend(self._cors_check(url, method, headers))
+        if method.upper() in _UNSAFE_METHODS and not self._allow_unsafe_methods:
+            findings.append(
+                DASTFinding(
+                    test_type=DASTTestType.API,
+                    severity=DASTSeverity.INFO,
+                    title="Not tested: state-changing method (pass --allow-unsafe-methods to include it)",
+                    description=f"{method.upper()} can modify or delete data on the target, so no probes were sent "
+                    "to this endpoint and it was NOT assessed.",
+                    evidence=f"{method} {url}",
+                    recommendation="Re-run with --allow-unsafe-methods against a disposable/test environment, or "
+                    "treat this endpoint as 'not tested'.",
+                )
+            )
+        else:
+            self._scope = scope or url
+            try:
+                findings.extend(self._injection_checks(url, method, headers, params))
+                findings.extend(self._auth_bypass_check(url, method, headers, params))
+                findings.extend(self._rate_limit_check(url, method, headers, params))
+                findings.extend(self._cors_check(url, method, headers))
+            except OSError as error:  # URLError, TimeoutError and connection errors are all OSError
+                findings.append(
+                    DASTFinding(
+                        test_type=DASTTestType.API,
+                        severity=DASTSeverity.INFO,
+                        title="Not tested: endpoint unreachable",
+                        description="A request to this endpoint failed at the network level, so it was not fully "
+                        "assessed; findings recorded before the failure are kept.",
+                        evidence=f"{method} {url}: {error}",
+                        recommendation="Check the endpoint is up and reachable, then re-run the scan.",
+                    )
+                )
         for finding in findings:
             finding.endpoint = finding.endpoint or urllib.parse.urlsplit(url).path
             finding.method = finding.method or method
@@ -291,7 +366,10 @@ class ActiveAPIScanner:
         self, url: str, method: str, headers: Dict[str, str], params: Dict[str, str]
     ) -> List[DASTFinding]:
         """Fire a short burst; if the server never answers 429, note that no rate limiting is
-        observed. This is informational (absence of evidence), not a confirmed vulnerability."""
+        observed. This is informational (absence of evidence), not a confirmed vulnerability.
+        Only safe methods are burst — repeating a POST/DELETE could create or destroy data."""
+        if method.upper() not in _BURST_METHODS:
+            return []
         statuses = [self._send_with_params(url, method, headers, params).status for _ in range(_RATE_BURST)]
         if any(status == 429 for status in statuses):
             return []
@@ -347,6 +425,10 @@ def _is_success(status: int) -> bool:
 
 #: How many rapid requests the rate-limit check sends before concluding none were throttled.
 _RATE_BURST = 8
+#: Methods that change server state: not probed unless ``allow_unsafe_methods`` is set.
+_UNSAFE_METHODS = ("DELETE", "PUT", "PATCH")
+#: Methods safe to repeat in the rate-limit burst (never a POST/DELETE, which could create or destroy data).
+_BURST_METHODS = ("GET", "HEAD", "OPTIONS")
 
 # (probe value, detector method, how to build the mutated parameter value). Kept as a table so
 # scan_endpoint runs one request per probe with no branching.
@@ -368,3 +450,4 @@ class ActiveScanConfig:
     authorized: bool = False
     rate_limit_rps: float = 5.0
     transport: Optional[Transport] = field(default=None, repr=False)
+    allow_unsafe_methods: bool = False
