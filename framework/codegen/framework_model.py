@@ -27,7 +27,9 @@ from framework.codegen.ir import ActionType, AssertionType, Platform, Selector, 
 from framework.crawler.models import CrawlElement, CrawlResult, is_generic_error
 from framework.crawler.to_codegen import (
     _ASSERTABLE_SCORE,
+    Chrome,
     _chrome,
+    _chrome_key,
     _looks_like_data,
     _looks_verbose,
     _owned,
@@ -219,7 +221,7 @@ def _pascal_ident(text: str) -> str:
     return re.sub(r"[^0-9a-zA-Z]", "", pascal(text.strip()))[:40]
 
 
-def _page_stem(index: int, owned: List[CrawlElement], chrome: frozenset[str] = frozenset()) -> Tuple[str, str]:
+def _page_stem(index: int, owned: List[CrawlElement], chrome: Chrome = frozenset()) -> Tuple[str, str]:
     """(class stem, human title) from the screen's real title — not its first text, which
     is often a description paragraph, nor ``chrome`` most screens share (an app-bar title
     names none of them). Then the screen's root container id (``notifications.root``); a
@@ -229,7 +231,7 @@ def _page_stem(index: int, owned: List[CrawlElement], chrome: frozenset[str] = f
     titles.append(_root_title(owned, chrome))
     for e in owned:
         label = (e.label or "").strip()
-        if e.clickable and label and label not in chrome and not _looks_verbose(label):
+        if e.clickable and label and _chrome_key(e, []) not in chrome and not _looks_verbose(label):
             titles.append(label)
     for title in filter(None, titles):  # pascal("") is a placeholder name, not a title
         stem = _pascal_ident(title)

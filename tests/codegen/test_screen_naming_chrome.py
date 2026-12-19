@@ -154,8 +154,32 @@ def test_chrome_needs_most_of_at_least_three_screens():
     two = _result(("a", [_el("Account"), _tap("a.x", "X")]), ("b", [_el("Account"), _tap("b.y", "Y")]))
     assert _chrome(two, "com.x") == frozenset()  # two screens sharing a title is not chrome
     chrome = _chrome(_flat_crawl(), "com.x")
-    assert {"Home", "sandbox · 1.0 · clean", "build.badge"} <= chrome
-    assert not {"Notifications", "Transactions", "Enter passcode"} & chrome
+    assert {("text", "Home"), ("control", "sandbox · 1.0 · clean")} <= chrome
+    assert not {v for _, v in chrome} & {"Notifications", "Transactions", "Enter passcode"}
+
+
+def test_a_tab_on_every_screen_does_not_unname_the_screen_it_opens():
+    # The tab bar ("Home", "Markets", "Portfolio") is chrome; each screen's heading of the
+    # same name is not — it is a heading on one screen, not a control on all of them.
+    def screen(title):
+        tabs = [_tap(f"tab.{t.lower()}", t, bounds=(i * 360, 2100, i * 360 + 360, 2200)) for i, t in enumerate(_TABS)]
+        return [_el(title, bounds=(55, 121, 561, 219)), _el(f"{title} overview", bounds=(55, 300, 900, 380))] + tabs
+
+    result = _result(*((t.lower(), screen(t)) for t in _TABS))
+    assert _page_names(result) == ["Home", "Markets", "Portfolio"]
+
+
+_TABS = ["Home", "Markets", "Portfolio"]
+
+
+def test_a_button_named_like_the_screen_it_opens_does_not_unname_it():
+    # Home has buttons "Accounts" / "Cards" to the screens titled so: two screens of three
+    # show each word, but as a control on one and a heading on the other — not chrome.
+    home = [_el("Home"), _tap("to_acc", "Accounts"), _tap("to_cards", "Cards")]
+    accounts = [_el("Accounts"), _el("$1,234.00", rid="balance")]
+    cards = [_el("Cards"), _tap("see_acc", "See accounts"), _tap("go_home", "Back home")]
+    result = _result(("home", home), ("accounts", accounts), ("cards", cards))
+    assert _page_names(result) == ["Home", "Accounts", "Cards"]
 
 
 @pytest.mark.parametrize(
