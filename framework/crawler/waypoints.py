@@ -21,7 +21,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-from framework.crawler.app_crawler import CrawlElement, CrawlScreen
+from framework.crawler.app_crawler import CrawlElement, CrawlScreen, _id_words
+from framework.crawler.form_values import _label_has_token
 
 
 @dataclass
@@ -42,7 +43,11 @@ def matches(waypoint: Waypoint, screen: CrawlScreen) -> bool:
     """Does this screen match the waypoint's ``when`` condition?
 
     Supported keys: ``text_contains`` (substring on any element), ``resource_id``
-    (substring on any id), ``has_input`` (screen contains a text field)."""
+    (substring on any id), ``has_input`` (screen contains a text field),
+    ``has_password`` (screen contains a masked field — a sign-in form, not a search box
+    or a chat composer), ``input_hint`` (a text field named by one of these words — e.g.
+    an OTP box: "otp", "code"; see :func:`_hinted_inputs`), ``input_hint_not`` (with
+    ``input_hint``: words that disqualify the field — "zip", "promo")."""
     when = waypoint.when
     els = screen.elements
     if "text_contains" in when:
@@ -56,7 +61,39 @@ def matches(waypoint: Waypoint, screen: CrawlScreen) -> bool:
     if when.get("has_input"):
         if not any(_is_input(e) for e in els):
             return False
+    if when.get("has_password"):
+        if not any(_is_input(e) and (e.password or "password" in _haystack(e)) for e in els):
+            return False
+    if "input_hint" in when:
+        if not _hinted_inputs(els, when["input_hint"], when.get("input_hint_not", ())):
+            return False
     return True
+
+
+def _words(element: CrawlElement) -> str:
+    """The element's text, desc and id as words ("com.x:id/otp_code" -> "otp code")."""
+    return f"{element.text}\n{element.content_desc}\n{_id_words(element.resource_id)}".lower()
+
+
+def _hinted_inputs(els: List[CrawlElement], hints: Any, exclude: Any = ()) -> List[CrawlElement]:
+    """The text fields named by one of ``hints`` and none of ``exclude``, as whole words of
+    their text/desc/id: "code" names "otp_code" and "codeInput" but not "et_postcode", and
+    an ``exclude`` of "zip"/"promo" rules out "zip_code"/"promo_code". A field with no name
+    at all — a segmented digit box — takes its hint from the screen's own text ("Enter the
+    code we sent"); ``exclude`` reads only the field's own name, so an "Example Bank" logo on
+    the screen can't disqualify the box."""
+    hints = [hints] if isinstance(hints, str) else list(hints)
+    exclude = [exclude] if isinstance(exclude, str) else list(exclude)
+    caption = "\n".join(_words(e) for e in els if not _is_input(e))
+    found = []
+    for e in (e for e in els if _is_input(e)):
+        own = _words(e)
+        named = own if own.strip() else caption
+        if any(_label_has_token(h.lower(), named) for h in hints) and not any(
+            _label_has_token(x.lower(), own) for x in exclude
+        ):
+            found.append(e)
+    return found
 
 
 def _is_input(element: CrawlElement) -> bool:
@@ -85,7 +122,8 @@ def _find_affirmative(els: List[CrawlElement], hint: str) -> Optional[CrawlEleme
     button that actually grants ("Allow"), not the deny button ("Don't Allow")."""
     h = hint.lower()
     return next(
-        (e for e in els if h in (hay := _haystack(e)) and not any(n in hay for n in _NEGATIONS)),
+        # "Don’t allow" (typographic apostrophe, as iOS writes it) is still a negation.
+        (e for e in els if h in (hay := _haystack(e).replace("\u2019", "'")) and not any(n in hay for n in _NEGATIONS)),
         None,
     )
 
@@ -152,8 +190,13 @@ def _fill(driver: Any, els: List[CrawlElement], data: Dict[str, Any]) -> bool:
     did = False
     for hint, value in fields.items():
         target = _find(inputs, hint, used_ids)
-        if target is None:  # no hint match -> consume the next unused input positionally
-            target = next((e for e in inputs if id(e) not in used_ids), None)
+        # No hint match -> the masked field for a password, else the next unused input
+        # positionally — but never a masked one: a username must not land in the password box.
+        secret = "pass" in hint.lower()
+        if target is None:
+            target = next((e for e in inputs if id(e) not in used_ids and e.password == secret), None)
+        if target is None:
+            target = next((e for e in inputs if id(e) not in used_ids and (secret or not e.password)), None)
         if target is None:
             continue
         used_ids.add(id(target))
@@ -190,7 +233,11 @@ def _totp(driver: Any, els: List[CrawlElement], data: Dict[str, Any]) -> bool:
     secret = data.get("secret")
     if not secret:
         return False  # a misconfigured TOTP waypoint must skip, not KeyError out of the crawl
-    field_el = _find(els, data.get("field", "otp")) or _find(els, "code")
+    # Only a text field takes the code — a "Enter the OTP we sent" caption mentions it too.
+    # A field named otherwise ("pin_view", "mfa_input") or not at all is still the one box
+    # the gate matched, so fall back to the first one.
+    inputs = [e for e in els if _is_input(e)]
+    field_el = _find(inputs, data.get("field", "otp")) or _find(inputs, "code") or next(iter(inputs), None)
     if field_el is None or not hasattr(driver, "type_text"):
         return False
     _tap(driver, field_el)

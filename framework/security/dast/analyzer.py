@@ -2,12 +2,14 @@
 
 import json
 import socket
+from html import escape
 import ssl
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 
 from framework.security.dast.base import (
+    DASTTestType,
     DASTSeverity,
     NetworkRequest,
     DASTFinding,
@@ -16,11 +18,27 @@ from framework.security.dast.base import (
     APITestResult,
 )
 
-from framework.security.dast.active import ActiveScanConfig
+from framework.security.dast.active import ActiveScanConfig, same_origin
 from framework.security.dast.ssl_tls import SSLTLSAnalyzer
 from framework.security.dast.api import APISecurityTester
 from framework.security.dast.traffic import NetworkTrafficAnalyzer
 from framework.security.dast.session import SessionAnalyzer
+
+
+def _out_of_scope_finding(url: str, base_url: str, method: str, path: str) -> DASTFinding:
+    """The INFO finding for an endpoint whose URL left the authorized host. A path like
+    "@other.example/x" or ":8080/x" moves the concatenated URL to another host: it is never sent."""
+    return DASTFinding(
+        test_type=DASTTestType.API,
+        severity=DASTSeverity.INFO,
+        title="Not tested: endpoint outside the authorized host",
+        description=f"The endpoint path resolves to {url}, which is not on the authorized target "
+        f"{base_url}, so no request was sent to it.",
+        evidence=f"{method} {url}",
+        recommendation="Fix the endpoint path, or scan that host separately if you are authorized to.",
+        endpoint=path,
+        method=method,
+    )
 
 
 class DASTAnalyzer:
@@ -57,7 +75,11 @@ class DASTAnalyzer:
             method = endpoint.get("method", "GET")
             params = endpoint.get("params", {})
 
-            findings.extend(self.api_tester.test_endpoint(url, method, headers, params))
+            if not same_origin(url, base_url):
+                findings.append(_out_of_scope_finding(url, base_url, method, endpoint.get("path", "")))
+                continue
+
+            findings.extend(self.api_tester.test_endpoint(url, method, headers, params, scope=base_url))
 
         return findings
 
@@ -182,7 +204,11 @@ class DASTAnalyzer:
             method = endpoint.get("method", "GET")
             params = endpoint.get("params", {})
 
-            endpoint_findings = self.api_tester.test_endpoint(url, method, headers, params)
+            if not same_origin(url, base_url):
+                findings.append(_out_of_scope_finding(url, base_url, method, endpoint.get("path", "/")))
+                continue
+
+            endpoint_findings = self.api_tester.test_endpoint(url, method, headers, params, scope=base_url)
 
             # Add endpoint info to findings
             for finding in endpoint_findings:
@@ -204,7 +230,7 @@ class DASTAnalyzer:
         html_content = f"""<!DOCTYPE html>
 <html>
 <head>
-    <title>DAST Security Report - {result.target}</title>
+    <title>DAST Security Report - {escape(str(result.target))}</title>
     <style>
         body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; margin: 40px; background: #f5f5f5; }}
         .container {{ max-width: 1200px; margin: 0 auto; background: white; padding: 30px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }}
@@ -232,8 +258,8 @@ class DASTAnalyzer:
 <body>
     <div class="container">
         <h1>DAST Security Report</h1>
-        <p><strong>Target:</strong> {result.target}:{result.port}</p>
-        <p><strong>Scan Time:</strong> {result.scan_time}</p>
+        <p><strong>Target:</strong> {escape(str(result.target))}:{escape(str(result.port))}</p>
+        <p><strong>Scan Time:</strong> {escape(str(result.scan_time))}</p>
 
         <h2>Summary</h2>
         <div class="summary">
@@ -263,15 +289,15 @@ class DASTAnalyzer:
             html_content += f"""
         <div class="finding">
             <div class="finding-header {severity_class}">
-                [{finding.severity.value.upper()}] {finding.title}
+                [{finding.severity.value.upper()}] {escape(finding.title)}
             </div>
             <div class="finding-body">
-                <p>{finding.description}</p>
-                <p class="finding-meta"><strong>Category:</strong> {finding.category}</p>
-                <p class="finding-meta"><strong>Evidence:</strong> {finding.evidence}</p>
-                {f'<p class="finding-meta"><strong>CWE:</strong> {finding.cwe_id}</p>' if finding.cwe_id else ''}
+                <p>{escape(finding.description)}</p>
+                <p class="finding-meta"><strong>Category:</strong> {escape(str(finding.category))}</p>
+                <p class="finding-meta"><strong>Evidence:</strong> {escape(str(finding.evidence))}</p>
+                {f'<p class="finding-meta"><strong>CWE:</strong> {escape(str(finding.cwe_id))}</p>' if finding.cwe_id else ''}
                 <div class="recommendation">
-                    <strong>Recommendation:</strong> {finding.recommendation}
+                    <strong>Recommendation:</strong> {escape(finding.recommendation)}
                 </div>
             </div>
         </div>

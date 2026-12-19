@@ -29,6 +29,7 @@ class APISecurityTester:
                 authorized=self._config.authorized,
                 rate_limit_rps=self._config.rate_limit_rps,
                 transport=self._config.transport,
+                allow_unsafe_methods=self._config.allow_unsafe_methods,
             )
             if self._config.active
             else None
@@ -41,15 +42,17 @@ class APISecurityTester:
         headers: Optional[Dict[str, str]] = None,
         params: Optional[Dict[str, str]] = None,
         body: Optional[str] = None,
+        scope: Optional[str] = None,
     ) -> List[DASTFinding]:
         """Test an API endpoint for vulnerabilities.
 
         Active mode (an authorized :class:`ActiveScanConfig`) runs the real injection / auth /
-        rate-limit / CORS probes. Otherwise this returns one explicit INFO finding — never an
-        empty list, which a caller would read as "endpoint is secure".
+        rate-limit / CORS probes, confined to ``scope`` (the authorized base URL). Otherwise this
+        returns one explicit INFO finding — never an empty list, which a caller would read as
+        "endpoint is secure".
         """
         if self._scanner is not None:
-            return self._scanner.scan_endpoint(url, method, headers, params)
+            return self._scanner.scan_endpoint(url, method, headers, params, scope=scope)
         return [
             DASTFinding(
                 test_type=DASTTestType.API,

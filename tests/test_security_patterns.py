@@ -12,6 +12,7 @@ resolve through ``framework.security.patterns``. Coverage:
 """
 
 import re
+import time
 
 from framework.security import patterns
 from framework.security.dast.traffic import NetworkTrafficAnalyzer
@@ -36,6 +37,19 @@ class TestEmailPattern:
         # The two callers that had the bug now share the single fixed constant.
         assert patterns.DAST_SENSITIVE_PATTERNS["email"] is patterns.EMAIL
         assert patterns.EXTRACT_STRING_PATTERNS["email"] is patterns.EMAIL
+
+    def test_matches_are_unchanged_for_valid_addresses_at_the_rfc_length_limits(self):
+        # Local part up to 64 chars, domain labels up to the 253-char total (RFC 5321).
+        local, domain = "l" * 64, ".".join(["d" * 60] * 4) + ".com"
+        addr = f"{local}@{domain}"
+        assert re.search(patterns.EMAIL, f"to {addr}, cc").group(0) == addr
+
+    def test_is_linear_on_adversarial_dotted_input(self):
+        # "a.a.a..." (as in extracted binary strings) has a word boundary at every other
+        # char; an unbounded local part re-scanned to the end from each one (~6 s on 40 KB).
+        start = time.perf_counter()
+        assert not re.findall(patterns.EMAIL, "a." * 20_000, re.IGNORECASE)
+        assert time.perf_counter() - start < 1.0
 
     def test_formerly_missed_email_now_detected_by_dast(self):
         # A body containing only an email (the previously buggy-classed pattern)

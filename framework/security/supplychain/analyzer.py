@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime
+from html import escape
 from pathlib import Path
 from typing import Dict, Any, List, Tuple
 
@@ -417,14 +418,14 @@ class SupplyChainAnalyzer:
 """
 
         for vuln in result.vulnerabilities:
-            severity_class = f"severity-{vuln.severity}"
+            severity_class = escape(f"severity-{vuln.severity}")
             html += f"""
             <tr>
-                <td>{vuln.package_name}</td>
-                <td>{vuln.installed_version}</td>
-                <td>{vuln.cve_id or 'N/A'}</td>
-                <td class="{severity_class}">{vuln.severity.upper()}</td>
-                <td>{vuln.fixed_version or 'Unknown'}</td>
+                <td>{escape(vuln.package_name)}</td>
+                <td>{escape(vuln.installed_version)}</td>
+                <td>{escape(vuln.cve_id or 'N/A')}</td>
+                <td class="{severity_class}">{escape(vuln.severity.upper())}</td>
+                <td>{escape(vuln.fixed_version or 'Unknown')}</td>
             </tr>
 """
 
@@ -447,7 +448,7 @@ class SupplyChainAnalyzer:
         for eco, count in sorted(by_ecosystem.items()):
             html += f"""
             <tr>
-                <td>{eco}</td>
+                <td>{escape(eco)}</td>
                 <td>{count}</td>
             </tr>
 """

@@ -22,7 +22,7 @@ def _login_screen() -> CrawlScreen:
         "fp",
         [
             CrawlElement("id/user", "", "", "android.widget.EditText", True, (0, 0, 200, 40)),
-            CrawlElement("id/pass", "", "", "android.widget.EditText", True, (0, 50, 200, 90)),
+            CrawlElement("id/pass", "", "", "android.widget.EditText", True, (0, 50, 200, 90), password=True),
             CrawlElement("id/go", "Log in", "", "android.widget.Button", True, (0, 100, 200, 140)),
         ],
         platform="android",
@@ -37,7 +37,11 @@ def test_waypoints_are_objects_the_crawler_can_read():
     # The whole point: AppCrawler reads attributes, so dicts would end the crawl at once.
     gates = _gate_waypoints("demo", "pw", "Log in", None, "verify")
     assert [type(w) for w in gates] == [Waypoint]
-    assert matches(gates[0], _login_screen()), "the login waypoint must fire on a screen with inputs"
+    assert matches(gates[0], _login_screen()), "the login waypoint must fire on a sign-in form"
+    composer = CrawlScreen(
+        "chat", [CrawlElement("id/composer", "", "", "android.widget.EditText", True, (0, 0, 200, 40))]
+    )
+    assert not matches(gates[0], composer), "credentials must not be typed into an ordinary text field"
 
 
 def test_a_one_time_code_is_a_second_gate_after_the_password():

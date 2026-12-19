@@ -103,6 +103,56 @@ class JsonRpcClient(
      * its stream closes).
      */
     fun call(method: String, params: Map<String, Any> = emptyMap(), timeoutMs: Long = DEFAULT_TIMEOUT_MS): JsonRpcResponse {
+        val (id, future) = send(method, params)
+        return try {
+            future.get(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (e: TimeoutException) {
+            pending.remove(id)
+            throw IOException("No response from daemon for '$method' within ${timeoutMs}ms")
+        } catch (e: java.util.concurrent.ExecutionException) {
+            throw (e.cause as? Exception) ?: IOException("RPC '$method' failed: ${e.message}")
+        }
+    }
+
+    /**
+     * [call] for a long-running engine job the user can stop (a crawl). Waits the same way, but
+     * polls [isCancelled] and runs [onCancel] once when it turns true — then keeps waiting: the
+     * engine still answers this request after a cancel (with the kit built from what the crawl
+     * explored), and the reader keeps serving other calls meanwhile, so [onCancel] may itself
+     * call the daemon.
+     */
+    fun callCancellable(
+        method: String,
+        params: Map<String, Any>,
+        timeoutMs: Long,
+        isCancelled: () -> Boolean,
+        onCancel: () -> Unit,
+    ): JsonRpcResponse {
+        val (id, future) = send(method, params)
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        var cancelSent = false
+        while (true) {
+            if (!cancelSent && isCancelled()) {
+                cancelSent = true
+                onCancel()
+            }
+            val left = deadline - System.nanoTime()
+            if (left <= 0) {
+                pending.remove(id)
+                throw IOException("No response from daemon for '$method' within ${timeoutMs}ms")
+            }
+            try {
+                return future.get(minOf(left, CANCEL_POLL_NANOS), TimeUnit.NANOSECONDS)
+            } catch (e: TimeoutException) {
+                // Not answered yet — loop to re-check the cancel flag and the deadline.
+            } catch (e: java.util.concurrent.ExecutionException) {
+                throw (e.cause as? Exception) ?: IOException("RPC '$method' failed: ${e.message}")
+            }
+        }
+    }
+
+    /** Register a pending response slot for a new request and write the request. */
+    private fun send(method: String, params: Map<String, Any>): Pair<Int, CompletableFuture<JsonRpcResponse>> {
         val id = requestId.incrementAndGet()
         val future = CompletableFuture<JsonRpcResponse>()
         pending[id] = future
@@ -115,14 +165,7 @@ class JsonRpcClient(
         }
         val request = JsonRpcRequest(jsonrpc = "2.0", id = id, method = method, params = params)
         synchronized(writeLock) { writer.println(gson.toJson(request)) }
-        return try {
-            future.get(timeoutMs, TimeUnit.MILLISECONDS)
-        } catch (e: TimeoutException) {
-            pending.remove(id)
-            throw IOException("No response from daemon for '$method' within ${timeoutMs}ms")
-        } catch (e: java.util.concurrent.ExecutionException) {
-            throw (e.cause as? Exception) ?: IOException("RPC '$method' failed: ${e.message}")
-        }
+        return id to future
     }
 
     /**
@@ -172,6 +215,10 @@ class JsonRpcClient(
     companion object {
         // Backstop for a hung-but-alive daemon; long enough not to abort a real crawl.
         private const val DEFAULT_TIMEOUT_MS = 600_000L
+
+        // How often a cancellable call re-checks its cancel flag: short enough that Cancel
+        // feels immediate, long enough to be free.
+        private val CANCEL_POLL_NANOS = TimeUnit.MILLISECONDS.toNanos(250)
     }
 }
 
