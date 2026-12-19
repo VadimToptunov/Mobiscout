@@ -289,13 +289,21 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
     return pages, by_fp
 
 
+def _defect_screens(result: CrawlResult) -> Set[str]:
+    """Fingerprints of the generic error screens the crawl's findings landed on — the bug,
+    not a destination: once it is fixed, the tap goes somewhere else."""
+    return {f.dst for f in result.findings if f.kind == "error_screen" and f.dst}
+
+
 def _wire_navigation(result: CrawlResult, app_package: str, by_fp: Dict[str, PageDef]) -> None:
     """Record, per tappable element, the page its tap opens — so ``tap_x()`` can return the
     next page object, the way a hand-written POM chains pages. Only real taps: a ``probe``
     (a form submitted invalid to reach its error state) and a ``gate`` (the synthetic auth
-    crossing) are not what tapping the control does."""
+    crossing) are not what tapping the control does, and a tap into a defect's error screen
+    is the bug (its ``defect`` test), not navigation."""
+    defect_fps = _defect_screens(result)
     for transition in result.transitions:
-        if getattr(transition, "kind", "tap") != "tap":
+        if getattr(transition, "kind", "tap") != "tap" or transition[2] in defect_fps:
             continue
         from_fp, element, to_fp = transition
         src, dst = by_fp.get(from_fp), by_fp.get(to_fp)
@@ -493,7 +501,11 @@ def build_framework_model(result: CrawlResult, model: TestModel, app_package: st
             sc.defect = evidence
             defects.append(sc)
     navigation = _navigation_scenarios(pages, skipped)
+    # Only a defect test may visit a defect's error screen: any other test there asserts the bug.
+    defect_pages = {by_fp[fp].name for fp in _defect_screens(result) if fp in by_fp}
     for sc in navigation + _flow_scenarios(model.cases, pages, skipped) + robustness + defects:
+        if sc.defect is None and any(c.page in defect_pages for c in sc.calls):
+            continue
         sig = tuple((c.page, c.op, c.element, c.value) for c in sc.calls)
         if sig in seen_sigs:  # the same test reached two ways — keep one
             continue

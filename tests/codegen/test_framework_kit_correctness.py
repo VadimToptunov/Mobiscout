@@ -181,3 +181,26 @@ def test_a_probe_edge_is_not_wired_as_navigation():
     fm = _fm(res)
     assert fm.pages[0].element("continue_").navigates_to == "AllSet"
     assert not [sc.name for sc in fm.scenarios if "check_your_email" in sc.name and "_opens_" in sc.name]
+
+
+# --- a crawl defect -------------------------------------------------------------------
+
+
+def test_a_defect_is_tested_as_a_defect_only():
+    from framework.crawler.models import Finding, Transition
+
+    load = _el(BT, "Load statements", rid="load", y=100)
+    home = CrawlScreen("home", [_el(TV, "Accounts", clk=False), load, _el(BT, "Settings", rid="settings", y=200)])
+    err = CrawlScreen("err", [_el(TV, "Something went wrong", clk=False), _el(BT, "Retry", rid="retry", y=100)])
+    res = CrawlResult(screens={"home": home, "err": err})
+    res.transitions = [Transition("home", load, "err")]
+    res.findings = [Finding("error_screen", "home", load, "err", "Something went wrong")]
+    fm = _fm(res)
+    error_page = fm.pages[1].name
+    defects = [sc for sc in fm.scenarios if sc.defect]
+    assert defects, "the defect test stays"
+    # No ordinary test asserts the bug: not "Load statements opens the error screen", not
+    # "the error screen shows its controls" — both pass only while the bug is there.
+    enshrined = [sc.name for sc in fm.scenarios if not sc.defect and any(c.page == error_page for c in sc.calls)]
+    assert not enshrined, enshrined
+    assert fm.pages[0].element("load_statements").navigates_to is None
