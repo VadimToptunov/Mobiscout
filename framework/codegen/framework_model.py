@@ -25,7 +25,16 @@ from typing import Dict, List, Optional, Set, Tuple
 from framework.codegen.emitters._naming import pascal, snake
 from framework.codegen.ir import ActionType, AssertionType, Platform, Selector, Step, TestCase, TestModel
 from framework.crawler.models import CrawlElement, CrawlResult, is_generic_error
-from framework.crawler.to_codegen import _ASSERTABLE_SCORE, _looks_verbose, _owned, _title_element, selector_for
+from framework.crawler.to_codegen import (
+    _ASSERTABLE_SCORE,
+    _chrome,
+    _looks_like_data,
+    _looks_verbose,
+    _owned,
+    _root_title,
+    _title_element,
+    selector_for,
+)
 
 # Page stems a renderer already uses for its own classes (BasePage / base_page).
 _RESERVED_STEMS = {"Base"}
@@ -175,9 +184,12 @@ def _label(e: CrawlElement) -> str:
 
 def _element_key(e: CrawlElement) -> str:
     """A readable, valid identifier stem for an element's methods (``sign_in`` ->
-    ``tap_sign_in``). A paragraph is never a name — it becomes ``description``."""
+    ``tap_sign_in``). A paragraph is never a name — it becomes ``description`` — and nor is a
+    value (an amount, a count, an emoji): an element that has an id is named by it."""
     rid = e.resource_id.split("/")[-1] if e.resource_id else ""
     raw = (e.content_desc or e.text or rid or e.class_name.split(".")[-1] or "").strip()
+    if rid and raw != rid and _looks_like_data(raw):
+        raw = rid  # an amount or count names nothing: "home.totalBalance", not "e_17_379_28"
     if _looks_verbose(raw):
         raw = rid or ("description" if not e.clickable else e.class_name.split(".")[-1])
     name = re.sub(r"_+", "_", re.sub(r"[^0-9a-zA-Z_]", "_", snake(raw))).strip("_")[:30].strip("_")
@@ -207,22 +219,22 @@ def _pascal_ident(text: str) -> str:
     return re.sub(r"[^0-9a-zA-Z]", "", pascal(text.strip()))[:40]
 
 
-def _page_stem(index: int, owned: List[CrawlElement]) -> Tuple[str, str]:
+def _page_stem(index: int, owned: List[CrawlElement], chrome: frozenset[str] = frozenset()) -> Tuple[str, str]:
     """(class stem, human title) from the screen's real title — not its first text, which
-    is often a description paragraph. A control-only screen is named after its salient
-    control; failing everything, ``Screen{N}``."""
-    title_el = _title_element(owned)
-    if title_el is not None:
-        title = title_el.text.strip()
+    is often a description paragraph, nor ``chrome`` most screens share (an app-bar title
+    names none of them). Then the screen's root container id (``notifications.root``); a
+    control-only screen is named after its salient control; failing everything, ``Screen{N}``."""
+    title_el = _title_element(owned, chrome)
+    titles = [title_el.text.strip()] if title_el is not None else []
+    titles.append(_root_title(owned, chrome))
+    for e in owned:
+        label = (e.label or "").strip()
+        if e.clickable and label and label not in chrome and not _looks_verbose(label):
+            titles.append(label)
+    for title in filter(None, titles):  # pascal("") is a placeholder name, not a title
         stem = _pascal_ident(title)
         if stem and not stem[0].isdigit():
             return stem, title
-    for e in owned:
-        label = (e.label or "").strip()
-        if e.clickable and label and not _looks_verbose(label):
-            stem = _pascal_ident(label)
-            if stem and not stem[0].isdigit():
-                return stem, label
     return f"Screen{index}", f"Screen {index}"
 
 
@@ -231,6 +243,7 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
     pages: List[PageDef] = []
     by_fp: Dict[str, PageDef] = {}
     stems: List[str] = []
+    chrome = _chrome(result, app_package)  # what most screens share names none of them
     for i, (fp, screen) in enumerate(result.screens.items(), 1):
         owned = _owned(screen, app_package)
         elements: List[ElementDef] = []
@@ -249,7 +262,7 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
             elements.append(ElementDef(key=key, selector=sel, role=_role(e), label=_label(e)))
         if not elements:
             continue
-        stem, title = _page_stem(i, owned)
+        stem, title = _page_stem(i, owned, chrome)
         if stem in _RESERVED_STEMS:  # a screen titled "Base" must not shadow BasePage
             stem = f"{stem}Screen"
         if stem in stems:  # two screens titled the same -> AccountPage / Account2Page
