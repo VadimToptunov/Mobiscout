@@ -35,6 +35,10 @@ def _stop_managed_appium(crawl_driver: object) -> None:
             pass
 
 
+# Words that mark a text field as the one-time-code box (what waypoints._totp types into).
+_OTP_FIELD_HINTS = ("otp", "code", "one-time", "verification")
+
+
 def _gate_waypoints(
     login_user: Optional[str],
     login_password: Optional[str],
@@ -63,8 +67,10 @@ def _gate_waypoints(
         return []
     password = login_password or os.environ.get("MOBISCOUT_LOGIN_PASSWORD", "")
     gates = [
+        # A sign-in form has a masked field; matching any text field typed the username
+        # and password into OTP boxes, search bars and chat composers.
         Waypoint(
-            when={"has_input": True},
+            when={"has_password": True},
             action="fill",
             data={"fields": {"user": user, "password": password}, "submit": login_submit or "log in"},
         )
@@ -73,7 +79,7 @@ def _gate_waypoints(
     if secret:
         gates.append(
             Waypoint(
-                when={"has_input": True},
+                when={"input_hint": _OTP_FIELD_HINTS},
                 action="totp",
                 data={"secret": secret, "submit": otp_submit or "verify"},
             )

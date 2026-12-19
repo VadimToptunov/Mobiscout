@@ -42,7 +42,10 @@ def matches(waypoint: Waypoint, screen: CrawlScreen) -> bool:
     """Does this screen match the waypoint's ``when`` condition?
 
     Supported keys: ``text_contains`` (substring on any element), ``resource_id``
-    (substring on any id), ``has_input`` (screen contains a text field)."""
+    (substring on any id), ``has_input`` (screen contains a text field),
+    ``has_password`` (screen contains a masked field — a sign-in form, not a search box
+    or a chat composer), ``input_hint`` (a text field whose text/desc/id mentions one of
+    these words — e.g. an OTP box: "otp", "code")."""
     when = waypoint.when
     els = screen.elements
     if "text_contains" in when:
@@ -55,6 +58,14 @@ def matches(waypoint: Waypoint, screen: CrawlScreen) -> bool:
             return False
     if when.get("has_input"):
         if not any(_is_input(e) for e in els):
+            return False
+    if when.get("has_password"):
+        if not any(_is_input(e) and (e.password or "password" in _haystack(e)) for e in els):
+            return False
+    if "input_hint" in when:
+        hints = when["input_hint"]
+        hints = [hints] if isinstance(hints, str) else list(hints)
+        if not any(_is_input(e) and any(h.lower() in _haystack(e) for h in hints) for e in els):
             return False
     return True
 
@@ -85,7 +96,8 @@ def _find_affirmative(els: List[CrawlElement], hint: str) -> Optional[CrawlEleme
     button that actually grants ("Allow"), not the deny button ("Don't Allow")."""
     h = hint.lower()
     return next(
-        (e for e in els if h in (hay := _haystack(e)) and not any(n in hay for n in _NEGATIONS)),
+        # "Don’t allow" (typographic apostrophe, as iOS writes it) is still a negation.
+        (e for e in els if h in (hay := _haystack(e).replace("\u2019", "'")) and not any(n in hay for n in _NEGATIONS)),
         None,
     )
 
@@ -152,7 +164,12 @@ def _fill(driver: Any, els: List[CrawlElement], data: Dict[str, Any]) -> bool:
     did = False
     for hint, value in fields.items():
         target = _find(inputs, hint, used_ids)
-        if target is None:  # no hint match -> consume the next unused input positionally
+        # No hint match -> the masked field for a password, else the next unused input
+        # positionally — but never a masked one: a username must not land in the password box.
+        secret = "pass" in hint.lower()
+        if target is None:
+            target = next((e for e in inputs if id(e) not in used_ids and e.password == secret), None)
+        if target is None:
             target = next((e for e in inputs if id(e) not in used_ids), None)
         if target is None:
             continue
@@ -190,7 +207,9 @@ def _totp(driver: Any, els: List[CrawlElement], data: Dict[str, Any]) -> bool:
     secret = data.get("secret")
     if not secret:
         return False  # a misconfigured TOTP waypoint must skip, not KeyError out of the crawl
-    field_el = _find(els, data.get("field", "otp")) or _find(els, "code")
+    # Only a text field takes the code — a "Enter the OTP we sent" caption mentions it too.
+    inputs = [e for e in els if _is_input(e)]
+    field_el = _find(inputs, data.get("field", "otp")) or _find(inputs, "code")
     if field_el is None or not hasattr(driver, "type_text"):
         return False
     _tap(driver, field_el)
