@@ -252,8 +252,12 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
         stem, title = _page_stem(i, owned)
         if stem in _RESERVED_STEMS:  # a screen titled "Base" must not shadow BasePage
             stem = f"{stem}Screen"
-        if stem in stems:  # two screens titled the same -> AccountPage / Account2Page
-            stem = f"{stem}{i}"
+        # Two screens titled the same -> AccountPage / Account2Page; re-checked, since the
+        # numbered stem can itself be taken ("Step 3", "Step", "Step" -> Step3, Step, Step4).
+        candidate, n = stem, i
+        while candidate in stems:
+            candidate, n = f"{stem}{n}", n + 1
+        stem = candidate
         stems.append(stem)
         page = PageDef(name=stem, title=title, elements=elements, fingerprint=fp)
         pages.append(page)

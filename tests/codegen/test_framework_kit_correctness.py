@@ -338,3 +338,23 @@ def test_bdd_feature_carries_the_pom_value_unaltered(target):
     fm = build_framework_model(res, model, "com.x")
     feature = "\n".join(c for p, c in RENDERERS[target](fm).items() if p.endswith(".feature"))
     assert 'shows "Fees:  \\"Standard\\"  <5 EUR>"' in feature, feature
+
+
+# --- names --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "titles", [["Step 3", "Step", "Step"], ["Account", "Account", "Account 2"], ["Base", "Base Screen"]]
+)
+def test_page_names_stay_unique_and_every_target_renders(titles):
+    screens = {
+        f"s{i}": CrawlScreen(f"s{i}", [_el(TV, title, clk=False), _el(BT, f"Go {i}", rid=f"go{i}", y=100)])
+        for i, title in enumerate(titles)
+    }
+    res = CrawlResult(screens=screens)
+    res.transitions = [(f"s{i}", _el(BT, f"Go {i}", rid=f"go{i}", y=100), f"s{i + 1}") for i in range(len(titles) - 1)]
+    fm = _fm(res)
+    names = [p.name for p in fm.pages]
+    assert len(names) == len(set(names)), names
+    for target, render in RENDERERS.items():
+        assert render(fm), target
