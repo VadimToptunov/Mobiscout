@@ -2,6 +2,7 @@
 
 import json
 import socket
+from html import escape
 import ssl
 from datetime import datetime
 from pathlib import Path
@@ -229,7 +230,7 @@ class DASTAnalyzer:
         html_content = f"""<!DOCTYPE html>
 <html>
 <head>
-    <title>DAST Security Report - {result.target}</title>
+    <title>DAST Security Report - {escape(str(result.target))}</title>
     <style>
         body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; margin: 40px; background: #f5f5f5; }}
         .container {{ max-width: 1200px; margin: 0 auto; background: white; padding: 30px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }}
@@ -257,8 +258,8 @@ class DASTAnalyzer:
 <body>
     <div class="container">
         <h1>DAST Security Report</h1>
-        <p><strong>Target:</strong> {result.target}:{result.port}</p>
-        <p><strong>Scan Time:</strong> {result.scan_time}</p>
+        <p><strong>Target:</strong> {escape(str(result.target))}:{escape(str(result.port))}</p>
+        <p><strong>Scan Time:</strong> {escape(str(result.scan_time))}</p>
 
         <h2>Summary</h2>
         <div class="summary">
@@ -288,15 +289,15 @@ class DASTAnalyzer:
             html_content += f"""
         <div class="finding">
             <div class="finding-header {severity_class}">
-                [{finding.severity.value.upper()}] {finding.title}
+                [{finding.severity.value.upper()}] {escape(finding.title)}
             </div>
             <div class="finding-body">
-                <p>{finding.description}</p>
-                <p class="finding-meta"><strong>Category:</strong> {finding.category}</p>
-                <p class="finding-meta"><strong>Evidence:</strong> {finding.evidence}</p>
-                {f'<p class="finding-meta"><strong>CWE:</strong> {finding.cwe_id}</p>' if finding.cwe_id else ''}
+                <p>{escape(finding.description)}</p>
+                <p class="finding-meta"><strong>Category:</strong> {escape(str(finding.category))}</p>
+                <p class="finding-meta"><strong>Evidence:</strong> {escape(str(finding.evidence))}</p>
+                {f'<p class="finding-meta"><strong>CWE:</strong> {escape(str(finding.cwe_id))}</p>' if finding.cwe_id else ''}
                 <div class="recommendation">
-                    <strong>Recommendation:</strong> {finding.recommendation}
+                    <strong>Recommendation:</strong> {escape(finding.recommendation)}
                 </div>
             </div>
         </div>

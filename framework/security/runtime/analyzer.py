@@ -1,5 +1,6 @@
 """Analyzer extracted from runtime_protection (mechanical split; see runtime/base.py)."""
 
+from html import escape
 from pathlib import Path
 
 from framework.security.runtime.base import (
@@ -12,6 +13,30 @@ from framework.security.runtime.base import (
 
 from framework.security.runtime.android import AndroidProtectionAnalyzer
 from framework.security.runtime.ios import IOSProtectionAnalyzer
+
+
+def _not_analysed(app_path: Path) -> RuntimeProtectionResult:
+    """The result for an app binary: nothing detected, every status marked "Not analysed".
+
+    The protection patterns are source-code patterns (``frida``, ``which su``, ``CRC32``…);
+    grepped over an APK/IPA's strings they match license texts, UI resources and library
+    code, so a plain app would score as protected. No bypass methods are listed either —
+    "App can run on rooted devices" would be a claim about code that was never read.
+    """
+    note = (
+        f"Not analysed: {app_path.name} is an app binary — runtime protections are detected from "
+        "source. Decompile it (jadx / apktool / class-dump) and pass the source directory."
+    )
+    return RuntimeProtectionResult(
+        root_detection=ProtectionStatus(details=note),
+        emulator_detection=ProtectionStatus(details=note),
+        debug_detection=ProtectionStatus(details=note),
+        tamper_detection=ProtectionStatus(details=note),
+        hook_detection=ProtectionStatus(details=note),
+        ssl_pinning=ProtectionStatus(details=note),
+        obfuscation=ProtectionStatus(details=note),
+        recommendations=[note],
+    )
 
 
 class RuntimeProtectionAnalyzer:
@@ -31,12 +56,12 @@ class RuntimeProtectionAnalyzer:
 
         This method returns a RuntimeProtectionResult for CLI compatibility.
         """
-        # Use the source analysis and convert to CLI-compatible result
-        analyses = []
-        if platform == "android":
-            analyses = self.android_analyzer.analyze_source(app_path.parent if app_path.is_file() else app_path)
-        else:
-            analyses = self.ios_analyzer.analyze_source(app_path.parent if app_path.is_file() else app_path)
+        # A directory is analyzed as source. A file (APK/IPA/binary) is reported as not
+        # analysed — never via its parent folder, whose unrelated files are not the app.
+        if app_path.is_file():
+            return _not_analysed(app_path)
+        platform_analyzer = self.android_analyzer if platform == "android" else self.ios_analyzer
+        analyses = platform_analyzer.analyze_source(app_path)
 
         result = RuntimeProtectionResult()
         all_recommendations = []
@@ -183,7 +208,7 @@ class RuntimeProtectionAnalyzer:
         <div class="protection {status_class}">
             <div>
                 <strong>{name}</strong>
-                <div class="strength">Strength: {prot.strength.upper()}</div>
+                <div class="strength">Strength: {escape(prot.strength.upper())}</div>
             </div>
             <div class="status {status_class}">{status_text}</div>
         </div>
@@ -196,7 +221,7 @@ class RuntimeProtectionAnalyzer:
             <ul>
 """
             for rec in result.recommendations:
-                html += f"            <li>{rec}</li>\n"
+                html += f"            <li>{escape(rec)}</li>\n"
             html += """
             </ul>
         </div>
@@ -209,8 +234,8 @@ class RuntimeProtectionAnalyzer:
             for bypass in result.bypass_methods:
                 html += f"""
         <div class="bypass">
-            <strong>{bypass.method}</strong> ({bypass.difficulty})
-            <p>{bypass.description}</p>
+            <strong>{escape(bypass.method)}</strong> ({escape(bypass.difficulty)})
+            <p>{escape(bypass.description)}</p>
         </div>
 """
 

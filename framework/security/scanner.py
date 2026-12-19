@@ -13,15 +13,19 @@ Features:
 """
 
 import json
+import plistlib
 import re
 import shutil
 import subprocess
 import tempfile
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from enum import Enum
+from html import escape
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Any, Callable, Dict, List, Optional
+from xml.parsers.expat import ExpatError
 
 from framework.security import patterns
 from framework.security.types import Severity
@@ -48,8 +52,8 @@ def _zip_strings(archive: Path, want: Callable[[str], bool]) -> str:
                     continue
                 try:
                     data = zf.read(name)
-                except (OSError, zipfile.BadZipFile, RuntimeError):
-                    continue
+                except (OSError, zipfile.BadZipFile, RuntimeError, zlib.error, EOFError):
+                    continue  # damaged / encrypted / unsupported-compression entry
                 out.append(b"\n".join(_PRINTABLE.findall(data)).decode("ascii", "ignore"))
             return "\n".join(out)
     except (zipfile.BadZipFile, OSError):
@@ -333,38 +337,40 @@ class IOSSecurityScanner:
     def scan(self, ipa_path: Path) -> List[SecurityFinding]:
         """Run iOS security scans over an IPA.
 
-        Info.plist / ATS / binary (PIE, encryption) inspection needs a plist parser
-        and macOS binary tools (otool); until those are wired the scan is honest
-        about it rather than returning an empty, falsely-reassuring result."""
+        Info.plist is read for real (stdlib zip + plistlib), so ATS / cleartext-URL
+        issues are reported from the app's actual configuration. Binary protections
+        (PIE, stack canaries, encryption) need Mach-O inspection (otool) that is not
+        performed — so no claim is made about them, and the coverage finding says so
+        rather than the result reading as a clean bill of health."""
+        plist = self._extract_plist(ipa_path)
         findings: List[SecurityFinding] = []
 
-        findings.extend(self._check_info_plist(ipa_path))
-        findings.extend(self._check_ats(ipa_path))
-        findings.extend(self._check_binary_protection(ipa_path))
+        findings.extend(self._check_info_plist(plist))
+        findings.extend(self._check_ats(plist))
+
+        gaps = ["binary protections (PIE, stack canaries, encryption — needs otool)"]
+        if not plist:
+            gaps.insert(0, "Info.plist / ATS (no readable Payload/*.app/Info.plist)")
         findings.append(
             SecurityFinding(
                 category=SecurityCheckCategory.CLIENT_CODE_QUALITY,
                 severity=SeverityLevel.INFO,
                 title="Partial analysis — not a clean bill of health",
                 description=(
-                    "iOS deep inspection (Info.plist attributes, ATS exceptions, PIE / "
-                    "binary encryption) is not yet performed. Absence of findings does "
-                    "NOT mean the app is secure."
+                    "Not analysed: " + "; ".join(gaps) + ". Absence of findings does NOT mean the app is secure."
                 ),
                 location=str(ipa_path),
-                recommendation="Run a full iOS analyzer (e.g. MobSF, otool) for binary/plist checks.",
+                recommendation="Run a full iOS analyzer (e.g. MobSF, otool) for binary checks.",
             )
         )
         return findings
 
-    def _check_info_plist(self, ipa_path: Path) -> List[SecurityFinding]:
+    def _check_info_plist(self, plist: Dict[str, Any]) -> List[SecurityFinding]:
         """Check Info.plist for security issues"""
         findings = []
 
-        plist_content = self._extract_plist(ipa_path)
-
-        # Check for insecure URL schemes
-        if "http://" in plist_content:
+        # Check for insecure URLs anywhere in the plist's values
+        if "http://" in str(plist):
             findings.append(
                 SecurityFinding(
                     category=SecurityCheckCategory.INSECURE_COMMUNICATION,
@@ -378,13 +384,12 @@ class IOSSecurityScanner:
 
         return findings
 
-    def _check_ats(self, ipa_path: Path) -> List[SecurityFinding]:
+    def _check_ats(self, plist: Dict[str, Any]) -> List[SecurityFinding]:
         """Check App Transport Security configuration"""
         findings = []
 
-        plist_content = self._extract_plist(ipa_path)
-
-        if "NSAllowsArbitraryLoads" in plist_content:
+        ats = plist.get("NSAppTransportSecurity")
+        if isinstance(ats, dict) and ats.get("NSAllowsArbitraryLoads") is True:
             findings.append(
                 SecurityFinding(
                     category=SecurityCheckCategory.INSECURE_COMMUNICATION,
@@ -398,36 +403,28 @@ class IOSSecurityScanner:
 
         return findings
 
-    def _check_binary_protection(self, ipa_path: Path) -> List[SecurityFinding]:
-        """Check binary protections (PIE, Stack Canaries)"""
-        findings = []
-
-        # In production: use otool or similar
-        has_pie = self._check_pie(ipa_path)
-
-        if not has_pie:
-            findings.append(
-                SecurityFinding(
-                    category=SecurityCheckCategory.CODE_TAMPERING,
-                    severity=SeverityLevel.MEDIUM,
-                    title="PIE Not Enabled",
-                    description="Position Independent Executable (PIE) not enabled",
-                    location="Binary",
-                    recommendation="Enable PIE in build settings",
-                )
-            )
-
-        return findings
-
     @staticmethod
-    def _extract_plist(ipa_path: Path) -> str:
-        """Extract Info.plist (placeholder)"""
-        return ""
-
-    @staticmethod
-    def _check_pie(ipa_path: Path) -> bool:
-        """Check if PIE is enabled (placeholder)"""
-        return False
+    def _extract_plist(ipa_path: Path) -> Dict[str, Any]:
+        """The app bundle's Info.plist (``Payload/<App>.app/Info.plist``) parsed with
+        plistlib — XML or binary. Empty when the IPA or the plist cannot be read; the
+        scan then reports that gap instead of a pass."""
+        try:
+            with zipfile.ZipFile(ipa_path) as zf:
+                for name in zf.namelist():
+                    parts = name.split("/")
+                    if (
+                        len(parts) == 3
+                        and parts[0] == "Payload"
+                        and parts[1].endswith(".app")
+                        and parts[2] == "Info.plist"
+                    ):
+                        plist = plistlib.loads(zf.read(name))
+                        return plist if isinstance(plist, dict) else {}
+        # Unreadable zip, damaged/encrypted/unsupported entry (zlib.error, RuntimeError, EOFError),
+        # malformed plist (ValueError, ExpatError).
+        except (zipfile.BadZipFile, zlib.error, RuntimeError, EOFError, OSError, ValueError, ExpatError):
+            pass
+        return {}
 
 
 class SecurityScanner:
@@ -517,7 +514,7 @@ class SecurityScanner:
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Security Scan Report - {result.app_name}</title>
+    <title>Security Scan Report - {escape(result.app_name)}</title>
     <style>
         body {{ font-family: sans-serif; margin: 40px; }}
         h1 {{ color: #c00; }}
@@ -529,8 +526,8 @@ class SecurityScanner:
     </style>
 </head>
 <body>
-    <h1>Security Scan: {result.app_name} v{result.app_version}</h1>
-    <p>Platform: {result.platform} | Scan Time: {result.scan_time}</p>
+    <h1>Security Scan: {escape(result.app_name)} v{escape(result.app_version)}</h1>
+    <p>Platform: {escape(result.platform)} | Scan Time: {escape(result.scan_time)}</p>
     <h2>Summary</h2>
     <p>Critical: {result.critical_count} | High: {result.high_count} |
        Medium: {result.medium_count} | Low: {result.low_count}</p>
@@ -549,11 +546,11 @@ class SecurityScanner:
         """Format single finding as HTML"""
         return f"""
 <div class="finding {finding.severity.value}">
-    <h3>{finding.title}</h3>
+    <h3>{escape(finding.title)}</h3>
     <p><strong>Category:</strong> {finding.category.value}</p>
     <p><strong>Severity:</strong> {finding.severity.value.upper()}</p>
-    <p><strong>Location:</strong> {finding.location}</p>
-    <p><strong>Description:</strong> {finding.description}</p>
-    <p><strong>Recommendation:</strong> {finding.recommendation}</p>
+    <p><strong>Location:</strong> {escape(finding.location)}</p>
+    <p><strong>Description:</strong> {escape(finding.description)}</p>
+    <p><strong>Recommendation:</strong> {escape(finding.recommendation)}</p>
 </div>
 """
