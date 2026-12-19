@@ -1,13 +1,9 @@
 """Analyzer extracted from runtime_protection (mechanical split; see runtime/base.py)."""
 
-import tempfile
-import zipfile
 from html import escape
 from pathlib import Path
-from typing import List
 
 from framework.security.runtime.base import (
-    ProtectionAnalysis,
     ProtectionCategory,
     ProtectionStatus,
     BypassMethod,
@@ -17,15 +13,30 @@ from framework.security.runtime.base import (
 
 from framework.security.runtime.android import AndroidProtectionAnalyzer
 from framework.security.runtime.ios import IOSProtectionAnalyzer
-from framework.security.scanner import _PRINTABLE, _zip_strings
 
 
-def _app_strings(app_path: Path) -> str:
-    """Printable strings of an app binary: every entry of an APK/IPA (a zip — dex, native
-    libs, the Mach-O executable, resources), or the file's own bytes when it is not a zip."""
-    if zipfile.is_zipfile(app_path):
-        return _zip_strings(app_path, lambda _name: True)
-    return b"\n".join(_PRINTABLE.findall(app_path.read_bytes())).decode("ascii", "ignore")
+def _not_analysed(app_path: Path) -> RuntimeProtectionResult:
+    """The result for an app binary: nothing detected, every status marked "Not analysed".
+
+    The protection patterns are source-code patterns (``frida``, ``which su``, ``CRC32``…);
+    grepped over an APK/IPA's strings they match license texts, UI resources and library
+    code, so a plain app would score as protected. No bypass methods are listed either —
+    "App can run on rooted devices" would be a claim about code that was never read.
+    """
+    note = (
+        f"Not analysed: {app_path.name} is an app binary — runtime protections are detected from "
+        "source. Decompile it (jadx / apktool / class-dump) and pass the source directory."
+    )
+    return RuntimeProtectionResult(
+        root_detection=ProtectionStatus(details=note),
+        emulator_detection=ProtectionStatus(details=note),
+        debug_detection=ProtectionStatus(details=note),
+        tamper_detection=ProtectionStatus(details=note),
+        hook_detection=ProtectionStatus(details=note),
+        ssl_pinning=ProtectionStatus(details=note),
+        obfuscation=ProtectionStatus(details=note),
+        recommendations=[note],
+    )
 
 
 class RuntimeProtectionAnalyzer:
@@ -45,18 +56,12 @@ class RuntimeProtectionAnalyzer:
 
         This method returns a RuntimeProtectionResult for CLI compatibility.
         """
-        # A directory is analyzed as source. A file (APK/IPA/binary) is analyzed through the
-        # strings inside it — never its parent folder, whose unrelated files are not the app.
-        platform_analyzer = self.android_analyzer if platform == "android" else self.ios_analyzer
-        analyses: List[ProtectionAnalysis]
+        # A directory is analyzed as source. A file (APK/IPA/binary) is reported as not
+        # analysed — never via its parent folder, whose unrelated files are not the app.
         if app_path.is_file():
-            with tempfile.TemporaryDirectory() as tmp:
-                # One file the platform analyzer scans (its first source extension).
-                dump = Path(tmp) / f"{app_path.name}{platform_analyzer.EXTENSIONS[0]}"
-                dump.write_text(_app_strings(app_path), encoding="utf-8")
-                analyses = platform_analyzer.analyze_source(Path(tmp))
-        else:
-            analyses = platform_analyzer.analyze_source(app_path)
+            return _not_analysed(app_path)
+        platform_analyzer = self.android_analyzer if platform == "android" else self.ios_analyzer
+        analyses = platform_analyzer.analyze_source(app_path)
 
         result = RuntimeProtectionResult()
         all_recommendations = []

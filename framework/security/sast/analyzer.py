@@ -21,15 +21,34 @@ from framework.security.sast.insecure_api import InsecureAPIAnalyzer
 from framework.security.sast.android_manifest import AndroidManifestAnalyzer
 from framework.security.sast.ios_plist import IOSPlistAnalyzer
 
-_DEFAULT_EXCLUDES = ["node_modules", "venv", ".git", "__pycache__", "build", "dist"]
+# Dependency / build-output folders (third-party or generated code), matched as whole path
+# components — plus the ``cmake-build-*`` prefix (CLion build dirs) for the default set.
+_DEFAULT_EXCLUDES = [
+    "node_modules",
+    "venv",
+    ".venv",
+    ".git",
+    "__pycache__",
+    "build",
+    ".build",
+    "dist",
+    "site-packages",
+    "dist-packages",
+    "Pods",
+    "Carthage",
+    ".gradle",
+    "DerivedData",
+]
+_DEFAULT_EXCLUDE_PREFIXES = ("cmake-build-",)
 _SOURCE_EXTENSIONS = {".py", ".java", ".kt", ".swift", ".m", ".h", ".js", ".ts", ".xml", ".plist"}
 _SPECIAL_FILES = ("AndroidManifest.xml", "Info.plist")
-# ``language`` -> the source extensions it selects ("auto" = every analyzable file).
+# ``language`` -> the source extensions it selects ("auto" = every analyzable file). The
+# platform's config files come with it: Android XML for java/kotlin, ObjC + plists for swift.
 _LANGUAGE_EXTENSIONS = {
     "python": {".py"},
-    "java": {".java"},
-    "kotlin": {".kt"},
-    "swift": {".swift"},
+    "java": {".java", ".xml"},
+    "kotlin": {".kt", ".xml"},
+    "swift": {".swift", ".m", ".h", ".plist"},
     "javascript": {".js", ".ts"},
 }
 # App binaries are zip archives of compiled code: SAST over them as text analyzes nothing.
@@ -42,9 +61,12 @@ def _is_app_binary(path: Path) -> bool:
 
 
 def _language_accepts(path: Path, language: str) -> bool:
-    """Whether ``path`` is a file the selected ``language`` covers."""
+    """Whether ``path`` is a file the selected ``language`` covers. AndroidManifest.xml and
+    Info.plist are always analyzed — a language filter must not drop the manifest checks."""
+    if path.name in _SPECIAL_FILES:
+        return True
     if language == "auto":
-        return path.suffix.lower() in _SOURCE_EXTENSIONS or path.name in _SPECIAL_FILES
+        return path.suffix.lower() in _SOURCE_EXTENSIONS
     return path.suffix.lower() in _LANGUAGE_EXTENSIONS[language]
 
 
@@ -125,12 +147,15 @@ class SASTAnalyzer:
         or ``rebuild-2026/`` is still scanned, and ``.git`` does not swallow ``.github``.
         """
         exclude = set(exclude_patterns or _DEFAULT_EXCLUDES)
+        prefixes: tuple[str, ...] = () if exclude_patterns else _DEFAULT_EXCLUDE_PREFIXES
+
+        def excluded(parts: tuple[str, ...]) -> bool:
+            return bool(exclude.intersection(parts)) or any(part.startswith(prefixes) for part in parts)
+
         return [
             p
             for p in directory.glob("**/*" if recursive else "*")
-            if p.is_file()
-            and not exclude.intersection(p.relative_to(directory).parts)
-            and _language_accepts(p, language)
+            if p.is_file() and not excluded(p.relative_to(directory).parts) and _language_accepts(p, language)
         ]
 
     def analyze_directory(

@@ -7,6 +7,7 @@ an empty result is never mistaken for a clean bill of health. These pin both.
 """
 
 import plistlib
+import struct
 import zipfile
 
 from framework.security.scanner import AndroidSecurityScanner, IOSSecurityScanner
@@ -103,3 +104,32 @@ def test_ios_scan_survives_a_malformed_info_plist(tmp_path):
         z.writestr("Payload/Fake.app/Info.plist", b"<plist><dict><key>truncated")
     findings = IOSSecurityScanner().scan(ipa)
     assert [f.severity.value for f in findings] == ["info"], _titles(findings)
+
+
+def _corrupt_deflated_entry(archive, name, data):
+    """Write ``name`` deflated, then make its stream invalid (block type 0b11 is reserved),
+    so reading it raises ``zlib.error`` — what a damaged download / bad copy produces."""
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr(name, data)
+    with zipfile.ZipFile(archive) as z:
+        info = z.getinfo(name)
+    raw = bytearray(archive.read_bytes())
+    # Local file header: 30 fixed bytes, then the name and extra field, then the data.
+    name_len, extra_len = struct.unpack_from("<HH", raw, info.header_offset + 26)
+    raw[info.header_offset + 30 + name_len + extra_len] = 0xFF
+    archive.write_bytes(bytes(raw))
+    return archive
+
+
+def test_ios_scan_survives_a_corrupt_deflate_stream(tmp_path):
+    ipa = _corrupt_deflated_entry(
+        tmp_path / "app.ipa", "Payload/Fake.app/Info.plist", plistlib.dumps({"CFBundleIdentifier": "x" * 200})
+    )
+    findings = IOSSecurityScanner().scan(ipa)
+    assert [f.severity.value for f in findings] == ["info"], _titles(findings)
+    assert "Info.plist" in findings[0].description
+
+
+def test_android_scan_survives_a_corrupt_deflate_stream(tmp_path):
+    apk = _corrupt_deflated_entry(tmp_path / "app.apk", "classes.dex", b"dex\n035\x00" + b"Lcom/example/A;" * 50)
+    assert any("Partial analysis" in f.title for f in AndroidSecurityScanner().scan(apk))

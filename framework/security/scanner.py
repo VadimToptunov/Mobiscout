@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import tempfile
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from enum import Enum
 from html import escape
@@ -51,8 +52,8 @@ def _zip_strings(archive: Path, want: Callable[[str], bool]) -> str:
                     continue
                 try:
                     data = zf.read(name)
-                except (OSError, zipfile.BadZipFile, RuntimeError):
-                    continue
+                except (OSError, zipfile.BadZipFile, RuntimeError, zlib.error, EOFError):
+                    continue  # damaged / encrypted / unsupported-compression entry
                 out.append(b"\n".join(_PRINTABLE.findall(data)).decode("ascii", "ignore"))
             return "\n".join(out)
     except (zipfile.BadZipFile, OSError):
@@ -419,7 +420,9 @@ class IOSSecurityScanner:
                     ):
                         plist = plistlib.loads(zf.read(name))
                         return plist if isinstance(plist, dict) else {}
-        except (zipfile.BadZipFile, OSError, ValueError, ExpatError):  # unreadable zip / malformed plist
+        # Unreadable zip, damaged/encrypted/unsupported entry (zlib.error, RuntimeError, EOFError),
+        # malformed plist (ValueError, ExpatError).
+        except (zipfile.BadZipFile, zlib.error, RuntimeError, EOFError, OSError, ValueError, ExpatError):
             pass
         return {}
 

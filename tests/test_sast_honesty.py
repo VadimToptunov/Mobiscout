@@ -57,6 +57,25 @@ def test_excluded_folders_are_matched_as_whole_path_components(tmp_path):
     assert {f.file_path for f in result.findings} == {str(tmp_path / "src" / "A.java")}
 
 
+@pytest.mark.parametrize(
+    "dep",
+    [
+        ".venv/lib/python3.12/site-packages/pkg/m.py",
+        "env/lib/python3/dist-packages/pkg/m.py",
+        ".build/checkouts/Dep/Sources/x.py",
+        "cmake-build-debug/c.py",
+        "ios/Pods/Lib/l.py",
+        "DerivedData/App/gen.py",
+    ],
+)
+def test_dependency_and_build_folders_stay_excluded_by_default(tmp_path, dep):
+    _write(tmp_path / "src" / "a.py", "import hashlib\nhashlib.md5(b'x')\n")
+    _write(tmp_path / dep, "import hashlib\nhashlib.md5(b'x')\n")
+    result = SASTAnalyzer().analyze(tmp_path)
+    assert result.files_scanned == 1
+    assert {f.file_path for f in result.findings} == {str(tmp_path / "src" / "a.py")}
+
+
 def test_empty_scan_is_not_reported_as_a_clean_pass(runner, tmp_path):
     (tmp_path / "README.md").write_text("nothing to analyze\n", encoding="utf-8")
     result = runner.invoke(security, ["sast", str(tmp_path)])
@@ -163,3 +182,36 @@ def test_commoncrypto_weak_primitives_are_detected(tmp_path, line, algo):
 def test_commoncrypto_strong_primitives_are_not_flagged(tmp_path):
     path = _write(tmp_path / "A.swift", "CC_SHA256(ptr, CC_LONG(data.count), &digest)\n")
     assert CryptoAnalyzer().analyze(path) == []
+
+
+_DEBUGGABLE_MANIFEST = (
+    '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example">\n'
+    '  <application android:debuggable="true" android:usesCleartextTraffic="true">\n'
+    '    <activity android:name=".Main" android:exported="true"/>\n'
+    "  </application>\n"
+    "</manifest>\n"
+)
+
+
+@pytest.mark.parametrize("language", ["java", "kotlin"])
+def test_language_filter_keeps_the_android_manifest_checks(runner, tmp_path, language):
+    _write(tmp_path / "app" / "src" / "main" / "AndroidManifest.xml", _DEBUGGABLE_MANIFEST)
+    _write(tmp_path / "app" / "src" / "main" / "Main.kt", "class Main\n")
+    every = SASTAnalyzer().analyze(tmp_path)
+    filtered = SASTAnalyzer().analyze(tmp_path, language=language)
+    manifest = str(tmp_path / "app" / "src" / "main" / "AndroidManifest.xml")
+    assert {f.title for f in every.findings if f.file_path == manifest}
+    assert {f.title for f in filtered.findings if f.file_path == manifest} == {
+        f.title for f in every.findings if f.file_path == manifest
+    }
+    result = runner.invoke(security, ["sast", str(tmp_path), "-l", language])
+    assert result.exit_code != 0
+    assert "No vulnerabilities found" not in result.output
+
+
+def test_swift_filter_keeps_info_plist_and_objc_files(tmp_path):
+    _write(tmp_path / "App" / "Info.plist", "<plist><dict></dict></plist>\n")
+    _write(tmp_path / "App" / "Legacy.m", "CC_MD5(ptr, len, digest);\n")
+    _write(tmp_path / "App" / "App.swift", "let x = 1\n")
+    _write(tmp_path / "tool.py", "x = 1\n")
+    assert SASTAnalyzer().analyze(tmp_path, language="swift").files_scanned == 3
