@@ -110,6 +110,16 @@ DESTRUCTIVE_BLOCKLIST = (
 DEFAULT_BLOCKLIST = SESSION_BLOCKLIST + DESTRUCTIVE_BLOCKLIST
 
 
+def _stopped(result: CrawlResult, reason: str) -> bool:
+    """Record why the crawl stopped (see CrawlResult.stop_reason). The first reason wins:
+    every exit re-checks the budgets on its way out, and a step cap that ended the crawl
+    stays the reason even though the loops it unwinds also see it. Returns False, so a
+    budget check can ``return _stopped(...)``."""
+    if result.stop_reason is None:
+        result.stop_reason = reason
+    return False
+
+
 def _id_words(resource_id: str) -> str:
     """A resource id / accessibility identifier as the words it spells, so the blocklist
     can read it: "com.app:id/btn_delete" -> "btn delete", "deleteAccountButton" ->
@@ -640,6 +650,7 @@ class AppCrawler:
                 exc,
             )
             result.ended_early = f"device error after {len(result.screens)} screen(s): {exc}"
+            _stopped(result, "device_error")
         except Exception as exc:  # noqa: BLE001 — device flakiness must never lose work
             # An unexpected driver hiccup (a dropped WDA/Appium session, a socket
             # reset, a malformed dump) must not crash the run and throw away every
@@ -648,6 +659,8 @@ class AppCrawler:
                 "crawl ended early on an unexpected driver error (%s); returning partial map", type(exc).__name__
             )
             result.ended_early = f"unexpected device error after {len(result.screens)} screen(s): {type(exc).__name__}"
+            _stopped(result, "device_error")
+        _stopped(result, "explored")  # no budget, cancel or device error ended it first
         result.auth_sequence = list(self._fired_waypoints)  # gates in the order passed, for codegen
         return result
 
@@ -985,6 +998,7 @@ class AppCrawler:
             # we got", not as the app's real shape (see CrawlResult.ended_early).
             if not result.ended_early:
                 result.ended_early = f"cancelled by the user after {len(result.screens)} screen(s)"
+            _stopped(result, "cancelled")
             return True
         return False
 
@@ -994,14 +1008,16 @@ class AppCrawler:
         caps total run time and a saturated crawl stops instead of re-treading."""
         if self._cancelled(result):
             return False
-        if result.steps >= self.max_steps or time.monotonic() >= self._deadline:
-            return False
+        if result.steps >= self.max_steps:
+            return _stopped(result, "step_budget")
+        if time.monotonic() >= self._deadline:
+            return _stopped(result, "time_budget")
         # Re-anchor the plateau counter whenever the map grew a new screen template.
         if len(result.screens) > self._screens_high:
             self._screens_high = len(result.screens)
             self._step_at_last_new = result.steps
         if self.max_novelty_gap > 0 and result.steps - self._step_at_last_new >= self.max_novelty_gap:
-            return False
+            return _stopped(result, "novelty_plateau")
         return True
 
     def _resync(

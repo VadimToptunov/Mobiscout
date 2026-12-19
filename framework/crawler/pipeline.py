@@ -187,6 +187,7 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
     if config.get("tests") is False:  # reports only (a cross-platform kit writes its tests merged)
         targets = []
     written: List[str] = []
+    rendered: Dict[str, Dict[str, str]] = {}  # what each written target consists of, for the README
 
     # Page-object layout (``style: "pom"``, the default; the CLI's --style): each target is
     # its own framework project (page objects, base test/fixtures, tests, build file). A
@@ -211,10 +212,12 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
         if is_framework:
             framework_targets.add(target)
         written.append(target)
+        rendered[target] = files
     fm = _framework_model(result, model, package) if pom and model.cases else None
     _write(out / "generation-report.md", generation_report(fm, errors))
 
     scaffolded: Optional[str] = None
+    scaffold_readme: Optional[str] = None
     if config.get("scaffold") and model.cases:
         try:
             from framework.codegen.scaffold import scaffold_files
@@ -228,6 +231,7 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
                     for rel, content in files.items():
                         _write(out / rel, content)
                     scaffolded = target
+                    scaffold_readme = files.get("README.md")  # folded into the kit's README below
                     break
         except ImportError:
             pass
@@ -251,6 +255,26 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
     deeplinks = extract_deeplinks(config)
     _write(out / "deeplinks.md", deeplinks_markdown(deeplinks, package))
 
+    # The kit explains itself: defects.json (each defect with the test reproducing it) and a
+    # README with what was found, how to run each target, and the graph. Written last, so it
+    # can list every report and fold in a scaffold's own README.
+    from framework.crawler.kit_readme import absolute_records, write_kit_docs
+
+    defects, first_test = write_kit_docs(
+        out,
+        package=package,
+        platform=model.platform.value,
+        result=result,
+        graph=graph,
+        coverage=coverage,
+        fm=fm,
+        rendered=rendered,
+        framework_targets=sorted(framework_targets),
+        errors=errors,
+        scaffold_readme=scaffold_readme,
+        tests_elsewhere=config.get("tests") is False,
+    )
+
     return {
         "package": package,
         "platform": model.platform.value,
@@ -267,7 +291,13 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
         "scaffolded": scaffolded,
         "gap": gap,
         "invariants": invariant_count,
-        "defects": len(result.findings),
+        # Each defect with the test that reproduces it (absolute ``test_file``); defects.json
+        # holds the same list, kit-relative.
+        "defects": absolute_records(defects, out),
+        "defects_file": str((out / "defects.json").absolute()),
+        "readme": str((out / "README.md").absolute()),
+        # The test to open first (the entry screen's), or None when no test was written.
+        "primary_test": str((out / first_test).absolute()) if first_test else None,
         # Scenarios that could not be built (each a skipped test with its reason) and
         # targets whose generation failed — see generation-report.md.
         "not_generated": len(fm.skipped) if fm is not None else 0,
@@ -277,6 +307,9 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
         # kit built from a truncated map as partial — its screen/case counts are how far
         # we got, not the app's real shape.
         **({"ended_early": result.ended_early} if getattr(result, "ended_early", None) else {}),
+        # Why the crawl stopped (explored | step_budget | time_budget | novelty_plateau |
+        # device_error | cancelled); absent for a result no crawl produced.
+        **({"stop_reason": result.stop_reason} if getattr(result, "stop_reason", None) else {}),
     }
 
 
@@ -425,6 +458,8 @@ def _merge_results(into: CrawlResult, extra: CrawlResult) -> CrawlResult:
     CrawlElement isn't hashable), sum steps, and carry over the gates it passed."""
     if getattr(extra, "ended_early", None) and not getattr(into, "ended_early", None):
         into.ended_early = extra.ended_early  # a seed that died early truncates the whole map
+    if into.stop_reason == "explored" and extra.stop_reason not in (None, "explored"):
+        into.stop_reason = extra.stop_reason  # a seed crawl cut short leaves the app part-explored too
     for fingerprint, screen in extra.screens.items():
         into.screens.setdefault(fingerprint, screen)
     seen = {(src, el.label, dst) for src, el, dst in into.transitions}
@@ -469,6 +504,10 @@ def _seed_deeplinks(
     seconds = float(config.get("seed_max_seconds", 60) or 0)
     for uri in seeds:
         if cancel is not None and cancel.is_set():
+            # Cancelled between seeds: the seeds left untried are unexplored, so the kit is
+            # partial — flagged the way a cancel inside a crawl flags it (AppCrawler._cancelled).
+            result.stop_reason = "cancelled"
+            result.ended_early = result.ended_early or f"cancelled by the user after {len(result.screens)} screen(s)"
             break
         try:
             if not driver.open_url(uri, package=package):
@@ -659,8 +698,30 @@ def run_kit(config: Dict[str, Any], driver: Any = None, cancel: Optional[threadi
                 (dest / name).write_bytes(data)
             except OSError:
                 pass
+        _attach_crash_file(summary, crashes, dest)
     summary["crashes"] = len(crashes)
     return summary
+
+
+def _attach_crash_file(summary: Dict[str, Any], crashes: "List[tuple[str, bytes]]", dest: Path) -> None:
+    """Point each crash defect at the crash log the app left, in the summary and defects.json.
+
+    Only when the crawl left exactly one: a crash report carries no tap, so with several
+    there is no telling which defect left which — a wrong log is worse than none."""
+    if len(crashes) != 1 or not summary.get("defects"):
+        return
+    import json
+
+    from framework.crawler.kit_readme import defects_json
+
+    crash_file = dest / crashes[0][0]
+    path = Path(summary["defects_file"])
+    on_disk = json.loads(path.read_text(encoding="utf-8"))  # kit-relative, unlike the summary's
+    for stored, record in zip(on_disk, summary["defects"]):
+        if record["kind"] == "crash":
+            stored["crash_file"] = f"crashes/{crash_file.name}"
+            record["crash_file"] = str(crash_file.absolute())
+    _write(path, defects_json(on_disk))
 
 
 def run_kits(
@@ -793,8 +854,19 @@ def build_cross_platform_kit(
 
     out = Path(output)
     out.mkdir(parents=True, exist_ok=True)
+    from framework.crawler.graph import defect_reports
+    from framework.crawler.kit_readme import (
+        absolute_records,
+        cross_platform_readme,
+        defect_records,
+        defect_tests,
+        defects_json,
+        primary_test,
+    )
+
     reports: Dict[str, Dict[str, Any]] = {}
     models = {}
+    findings: Dict[str, List[Dict[str, Optional[str]]]] = {}
     for platform, (result, config) in results.items():
         reports[platform] = build_kit(result, {**config, "output": str(out / "platforms" / platform), "tests": False})
         capped = _cap_screens(result, cap_screens(len(result.screens)))
@@ -808,9 +880,11 @@ def build_cross_platform_kit(
         )
         model.cases = model.cases[: cap_tests(len(model.cases))]
         models[platform] = build_framework_model(capped, model, config["package"])
+        findings[platform] = defect_reports(capped, config["package"])
     fm = merge_platform_models(models)
 
     written: List[str] = []
+    rendered: Dict[str, Dict[str, str]] = {}
     errors: Dict[str, str] = {}
     for target in allow_targets([t for t in targets if t] or _DEFAULT_TARGETS):
         render = cross_platform_renderer(target)
@@ -826,7 +900,26 @@ def build_cross_platform_kit(
         for rel, content in files.items():
             _write(out / target / rel, content)
         written.append(target)
+        rendered[target] = files
     _write(out / "generation-report.md", generation_report(fm, errors))
+
+    # The tests are merged here, so this is where each platform's defects meet their tests.
+    defects = [d for p, found in findings.items() for d in defect_records(found, fm, rendered, platform=p)]
+    _write(out / "defects.json", defects_json(defects))
+    _write(
+        out / "README.md",
+        cross_platform_readme(
+            platforms=reports,
+            cases=len(fm.scenarios),
+            targets=written,
+            defects=defects,
+            defect_tests=defect_tests(rendered, fm),
+            not_generated=len(fm.skipped),
+            errors=errors,
+            out=out,
+        ),
+    )
+    first_test = primary_test(rendered, fm)
 
     return {
         "cross_platform": True,
@@ -834,7 +927,10 @@ def build_cross_platform_kit(
         "screens": sum(r["screens"] for r in reports.values()),
         "transitions": sum(r["transitions"] for r in reports.values()),
         "cases": len(fm.scenarios),
-        "defects": sum(r.get("defects", 0) for r in reports.values()),
+        "defects": absolute_records(defects, out),  # each with its ``platform``
+        "defects_file": str((out / "defects.json").absolute()),
+        "readme": str((out / "README.md").absolute()),
+        "primary_test": str((out / first_test).absolute()) if first_test else None,
         "not_generated": len(fm.skipped),
         "errors": errors,
         "targets": written,
