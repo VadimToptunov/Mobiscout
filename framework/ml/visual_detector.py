@@ -158,11 +158,15 @@ class VisualDetector:
             hist1 = cv2.calcHist([img1], [0, 1, 2], None, [256, 256, 256], [0, 256, 0, 256, 0, 256])
             hist2 = cv2.calcHist([img2], [0, 1, 2], None, [256, 256, 256], [0, 256, 0, 256, 0, 256])
 
-            cv2.normalize(hist1, hist1)
-            cv2.normalize(hist2, hist2)
-
-            similarity = cv2.compareHist(hist1, hist2, cv2.HISTCMP_CORREL)
-            return float(similarity)
+            # Pearson correlation, i.e. what cv2.compareHist(..., HISTCMP_CORREL) returns. Done in
+            # numpy because OpenCV 5 no longer wraps a 256x256x256 array for normalize/compareHist
+            # ("unable to wrap channels"); correlation ignores scale, so no normalize step is needed.
+            a = hist1.ravel().astype(np.float64)
+            b = hist2.ravel().astype(np.float64)
+            a -= a.mean()
+            b -= b.mean()
+            denom = float(np.sqrt(np.dot(a, a) * np.dot(b, b)))
+            return float(np.dot(a, b) / denom) if denom > 0 else 1.0
 
         elif method == "ssim":
             # Structural Similarity Index
