@@ -6,7 +6,7 @@ import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
-import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.text.StringUtil
@@ -108,7 +108,7 @@ object Notifier {
     fun openInEditor(project: Project, file: File, focus: Boolean = true): Boolean {
         val vf = LocalFileSystem.getInstance().refreshAndFindFileByIoFile(file) ?: return false
         if (vf.isDirectory) return false
-        FileEditorManager.getInstance(project).openFile(vf, focus)
+        OpenFileDescriptor(project, vf).navigate(focus)
         return true
     }
 }
