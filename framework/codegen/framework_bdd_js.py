@@ -23,6 +23,7 @@ from framework.codegen.bdd_model import BddModel, StepDef, build_bdd_model, rend
 from framework.codegen.emitters._js_common import js_str
 from framework.codegen.emitters._naming import camel, pascal, snake
 from framework.codegen.framework_js import (
+    _jsdoc,
     _kebab,
     _module,
     _var,
@@ -88,7 +89,7 @@ def _step_file(bm: BddModel, page_name: str) -> str:
     )
     title = bm.fm.page(page_name).title
     return (
-        f"/**\n * Steps on the {title} screen — each one a call on a page object.\n *\n * {_HEADER}\n */\n\n"
+        f"/**\n * Steps on the {_jsdoc(title)} screen — each one a call on a page object.\n *\n * {_HEADER}\n */\n\n"
         f"import {{ {', '.join(keywords)} }} from '@wdio/cucumber-framework';\n\n"
         + pages
         + (_JS_TEXT if any(d.has_param for d in defs) else "")

@@ -154,3 +154,99 @@ def test_smoke_case_names_are_unique():
     py_src = next(iter(get_emitter("python_pytest").emit(model).values()))
     defs = [n.name for n in ast.parse(py_src).body if isinstance(n, ast.FunctionDef)]
     assert len(defs) == len(set(defs)), defs
+
+
+# --- the framework kits (the CLI's default --style pom, and every BDD suite) ---------------
+
+_JAVAC_DEPENDENCY = re.compile(r"does not exist|cannot find symbol|static import only from classes|cannot access")
+
+
+def _hostile_crawl():
+    """Screens whose real text holds what has broken a framework kit: a title with ``\\u``
+    (a Java unicode escape, even in a comment) and a nested-comment opener ``/*`` (Kotlin
+    comments nest), quotes, backslashes, ``${}`` templates, a leading digit, keywords, and a
+    title with ``*/`` that ends a comment early."""
+    from framework.crawler.app_crawler import CrawlElement, CrawlResult, CrawlScreen
+
+    def el(cls, text="", rid="", desc="", clk=True, y=0):
+        return CrawlElement(
+            resource_id=f"com.x:id/{rid}" if rid else "",
+            text=text,
+            content_desc=desc,
+            class_name=cls,
+            clickable=clk,
+            bounds=(0, y, 300, y + 60),
+            package="com.x",
+        )
+
+    tv, et, bt = "android.widget.TextView", "android.widget.EditText", "android.widget.Button"
+    login = CrawlScreen(
+        "login",
+        [
+            el(tv, r"Files C:\users /* tmp", clk=False),
+            el(et, rid="email", desc="Email ${user} $name", y=100),
+            el(bt, 'Say "hi" \\ now', rid="say", y=200),
+            el(bt, "new", rid="newbtn", y=300),
+            el(bt, "2FA Setup", y=500),
+            el(bt, "Pay 💳 | <now>", y=600),
+            el(bt, "Sign in", rid="signin", y=700),
+        ],
+    )
+    home = CrawlScreen(
+        "home", [el(tv, "Glob *.txt */ files", clk=False), el(bt, "default", rid="def", y=100), el(bt, "delete", y=200)]
+    )
+    res = CrawlResult(screens={"login": login, "home": home})
+    res.transitions = [("login", el(bt, "Sign in", rid="signin", y=700), "home")]
+    return res
+
+
+def _framework_targets():
+    from framework.crawler.page_kit import _TARGET_FRAMEWORKS, FRAMEWORK_ONLY_TARGETS
+
+    return {**_TARGET_FRAMEWORKS, **FRAMEWORK_ONLY_TARGETS}
+
+
+@pytest.mark.parametrize("target_id", sorted(_framework_targets()))
+def test_hostile_labels_do_not_break_any_framework_target(target_id, tmp_path, monkeypatch):
+    """The framework kits put screen titles and labels into docstrings, Javadoc/KDoc/JSDoc and
+    step-file headers — every file must still parse/compile for its own language."""
+    from framework.codegen.framework_model import build_framework_model
+    from framework.crawler.to_codegen import build_test_model
+
+    monkeypatch.setenv("MOBISCOUT_ML_AUTOTRAIN", "0")
+    monkeypatch.setenv("MOBISCOUT_ML_MODEL", "/nonexistent.pkl")
+    res = _hostile_crawl()
+    fm = build_framework_model(res, build_test_model(res, app_package="com.x", app_activity=".Main"), "com.x")
+    files = _framework_targets()[target_id](fm)
+    assert files
+    java = []
+    for path, content in files.items():
+        f = tmp_path / path
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(content, encoding="utf-8", newline="\n")
+        if path.endswith(".py"):
+            ast.parse(content, path)
+        elif path.endswith(".feature"):
+            assert Parser().parse(TokenScanner(content))["feature"] is not None
+        elif path.endswith(".js") and shutil.which("node"):
+            proc = subprocess.run([shutil.which("node"), "--check", str(f)], capture_output=True, text=True)
+            assert proc.returncode == 0, f"{path}: {proc.stderr}"
+        elif path.endswith(".java"):
+            java.append(str(f))
+        if path.endswith((".java", ".kt", ".js", ".cs")):
+            # A doc comment's text must stay inside it: no terminator mid-line, and in Kotlin,
+            # whose comments nest, no opener (a stray /* swallows the rest of the file).
+            closers = ("*/", "/*") if path.endswith(".kt") else ("*/",)
+            for line in content.splitlines():
+                body = line.strip()
+                if body.startswith(("/**", "* ", "*/")) or body == "*":
+                    text = body.removeprefix("/**").removesuffix("*/")
+                    assert not any(c in text for c in closers), f"{path}: comment text escapes: {line!r}"
+    if java and shutil.which("javac"):
+        proc = subprocess.run(
+            ["javac", "-proc:none", "-encoding", "UTF-8", "-d", str(tmp_path / "_classes"), *java],
+            capture_output=True,
+            text=True,
+        )
+        errors = [ln for ln in proc.stderr.splitlines() if ": error:" in ln and not _JAVAC_DEPENDENCY.search(ln)]
+        assert not errors, "\n".join(errors)

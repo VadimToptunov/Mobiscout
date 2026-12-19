@@ -54,8 +54,9 @@ def java_value(value: Optional[str]) -> str:
 
 
 def _javadoc(text: Optional[str]) -> str:
-    """Text safe inside a Javadoc comment (no comment terminator, no HTML/braces)."""
-    cleaned = (text or "").replace("*/", "* /").replace("<", "&lt;").replace(">", "&gt;")
+    """Text safe inside a Javadoc comment (no comment terminator, no HTML/braces, no backslash —
+    ``\\u`` starts a unicode escape even in a comment)."""
+    cleaned = (text or "").replace("\\", "/").replace("*/", "* /").replace("<", "&lt;").replace(">", "&gt;")
     return " ".join(cleaned.replace("{", "(").replace("}", ")").split())
 
 

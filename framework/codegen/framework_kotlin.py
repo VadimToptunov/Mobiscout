@@ -51,8 +51,9 @@ def kotlin_value(value: Optional[str]) -> str:
 
 
 def _kdoc(text: Optional[str]) -> str:
-    """Text safe inside a KDoc comment (no comment terminator, no link brackets)."""
-    cleaned = (text or "").replace("*/", "* /").replace("[", "(").replace("]", ")")
+    """Text safe inside a KDoc comment (no comment terminator, no nested opener — Kotlin
+    comments nest — no link brackets)."""
+    cleaned = (text or "").replace("*/", "* /").replace("/*", "/ *").replace("[", "(").replace("]", ")")
     return " ".join(cleaned.split())
 
 

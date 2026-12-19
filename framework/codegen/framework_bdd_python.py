@@ -28,6 +28,7 @@ from framework.codegen.emitters._python_common import py_str
 from framework.codegen.framework_model import FrameworkModel
 from framework.codegen.framework_python import (
     PYTHON_REQUIREMENTS,
+    _doc,
     page_module,
     py_value,
     render_behave_environment,
@@ -144,7 +145,7 @@ def _step_module(bm: BddModel, page_name: str, flavour: str) -> str:
         imports = "import re\n\n" + imports
         text_type = "\n\n" + _TEXT_TYPE + ("\n\nregister_type(Text=text)\n" if behave else "")
     return (
-        f'"""\nSteps on the {title} screen — each one a call on a page object.\n\n{_HEADER}\n"""\n\n'
+        f'"""\nSteps on the {_doc(title)} screen — each one a call on a page object.\n\n{_HEADER}\n"""\n\n'
         f"{imports}\n{pages}{text_type}\n\n" + "\n\n".join(blocks)
     )
 
