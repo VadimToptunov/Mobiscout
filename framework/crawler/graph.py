@@ -1131,8 +1131,9 @@ def defect_reports(
     """One record per defect the crawl ran into, in the order it met them — the rows of the
     kit's ``defects.json``: ``kind``, ``screen`` (its title), ``control`` (the tapped
     label), ``evidence``, and ``case`` — the description of the test :func:`defect_cases`
-    built for it, or None when it could not build one. A repeat of an earlier finding
-    names that finding's test."""
+    built for it, or None when it could not build one; plus ``fingerprint``, the screen's, which
+    tells apart two same-titled screens' tests. A repeat of an earlier finding names that
+    finding's test."""
     from framework.crawler.to_codegen import _screen_title
 
     out: List[Dict[str, Optional[str]]] = []
@@ -1145,6 +1146,7 @@ def defect_reports(
                 "control": f.element.label or None,
                 "evidence": f.evidence,
                 "case": case.description if case is not None else None,
+                "fingerprint": f.src,
             }
         )
     return out

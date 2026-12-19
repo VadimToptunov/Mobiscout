@@ -121,6 +121,22 @@ def is_generic_error(text: str) -> bool:
 # cancelled.
 STOP_REASONS = ("explored", "step_budget", "time_budget", "novelty_plateau", "device_error", "cancelled")
 
+# Which reason tells the story when several apply: a cancel, then a device error (each also
+# sets ended_early), then a budget, then "explored".
+_STOP_RANK = {
+    "explored": 0,
+    "step_budget": 1,
+    "time_budget": 1,
+    "novelty_plateau": 1,
+    "device_error": 2,
+    "cancelled": 3,
+}
+
+
+def outranks(reason: Optional[str], current: Optional[str]) -> bool:
+    """Whether stop reason ``reason`` replaces ``current`` (None: no reason yet)."""
+    return _STOP_RANK.get(reason or "", -1) > _STOP_RANK.get(current or "", -1)
+
 
 @dataclass
 class Finding:

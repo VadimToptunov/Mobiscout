@@ -125,6 +125,26 @@ _REPORTS = (
     ("CHANGES.md", "What changed since the baseline kit"),
 )
 
+# Targets whose tests connect to an Appium server you start, found by MOBISCOUT_APPIUM_SERVER
+# (default localhost:4723) — in their framework and their flat form alike.
+_READS_APPIUM_SERVER = frozenset(
+    {
+        "python_pytest",
+        "python_pytest_bdd",
+        "python_behave",
+        "java_testng",
+        "java_cucumber",
+        "kotlin_appium",
+        "kotlin_cucumber",
+        "csharp_nunit",
+        "csharp_reqnroll",
+    }
+)
+# Framework targets whose wdio.conf.js starts Appium itself (the `appium` service, on 4723), with
+# Appium and its driver from their package.json. Their flat form (copied into your own wdio
+# project), Maestro and Espresso say nothing of an Appium server here.
+_WDIO_STARTS_APPIUM = frozenset({"js_webdriverio", "js_cucumber"})
+
 _TEST_NAME_TAIL = r"(?![A-Za-z0-9_])"
 
 
@@ -139,19 +159,33 @@ def locate_test(files: Dict[str, str], scenario: Any) -> Optional[str]:
 
     Every renderer names a test after the scenario: its snake_case ``name`` (pytest's
     ``test_<name>``), or its title — the description's first sentence, which is the test name
-    of the Kotlin, JS and BDD kits and the doc comment of the Java and C# ones. The title is
+    of the Kotlin, JS and BDD kits and the doc comment of the Java and C# ones. The name is
+    exact (two scenarios never share one), so it is tried in every file first. The title is
     matched word by word, whatever separates the words, since a language may replace characters
-    its test names can't hold ("1.0" -> "1 0"). Either must end there, so ``x_2`` or "... opens
-    Home2" is not mistaken for ``x`` or "... opens Home"."""
-    forms = [re.escape(scenario.name)]
-    words = re.findall(r"\w+", scenario.title or "")
-    if words:
-        forms.append(r"\W+".join(re.escape(word) for word in words))
-    pattern = re.compile("(?:" + "|".join(forms) + ")" + _TEST_NAME_TAIL)
+    its test names can't hold ("1.0" -> "1 0"); two screens with the same title give two tests
+    with the same title, in their own pages' files (``home``/``home2``), so the scenario's
+    ``group`` picks between them. Either must end there, so ``x_2`` or "... opens Home2" is not
+    mistaken for ``x`` or "... opens Home"."""
+    by_name = re.compile(r"(?:(?<![A-Za-z0-9_])|(?<=test_))" + re.escape(scenario.name) + _TEST_NAME_TAIL)
     for rel, content in files.items():
-        if pattern.search(content):
+        if by_name.search(content):
             return rel
-    return None
+    words = re.findall(r"\w+", scenario.title or "")
+    if not words:
+        return None
+    by_title = re.compile(r"\W+".join(re.escape(word) for word in words) + _TEST_NAME_TAIL)
+    hits = [rel for rel, content in files.items() if by_title.search(content)]
+    if len(hits) > 1:
+        hits = [rel for rel in hits if _names_group(rel, getattr(scenario, "group", ""))] or hits
+    return hits[0] if hits else None
+
+
+def _names_group(rel: str, group: str) -> bool:
+    """Whether the file ``rel`` is named after the page ``group`` ("Home2" -> test_home2.py,
+    Home2Test.kt, home2.e2e.js), and not after a same-titled page's ``Home<n>``."""
+    stem = re.sub(r"[^a-z0-9]", "", group.lower())
+    name = re.sub(r"[^a-z0-9]", "", Path(rel).name.lower())
+    return bool(stem) and re.search(re.escape(stem) + r"(?![0-9])", name) is not None
 
 
 def primary_test(rendered: Rendered, fm: Any) -> Optional[str]:
@@ -170,15 +204,28 @@ def primary_test(rendered: Rendered, fm: Any) -> Optional[str]:
 
 
 def defect_records(
-    reports: List[Dict[str, Optional[str]]], fm: Any, rendered: Rendered, platform: Optional[str] = None
+    reports: List[Dict[str, Optional[str]]],
+    fm: Any,
+    rendered: Rendered,
+    platform: Optional[str] = None,
+    pages: Optional[Sequence[Any]] = None,
 ) -> List[Dict[str, Optional[str]]]:
     """The rows of ``defects.json``: each finding (see ``graph.defect_reports``) with the test
     that reproduces it — ``test_file`` (kit-relative) and ``test_name`` (the scenario name every
-    target derives its test name from), both None when no test could be built for it."""
-    by_description = {sc.description: sc for sc in (fm.scenarios if fm is not None else []) if sc.defect}
+    target derives its test name from), both None when no test could be built for it.
+
+    ``platform`` (a cross-platform kit) keeps to the scenarios that run there; ``pages`` are the
+    pages the findings' screens became — ``fm``'s own by default, the platform's own model's in
+    a cross-platform kit (its merged pages keep one platform's fingerprints)."""
+    scenarios = [
+        sc
+        for sc in (fm.scenarios if fm is not None else [])
+        if sc.defect and (platform is None or not sc.platforms or platform in sc.platforms)
+    ]
+    page_of = {p.fingerprint: p.name for p in (pages if pages is not None else fm.pages if fm is not None else [])}
     out: List[Dict[str, Optional[str]]] = []
     for report in reports:
-        scenario = by_description.get(report["case"] or "")
+        scenario = _defect_scenario(report, scenarios, page_of)
         test_file = None
         if scenario is not None:
             for target, files in rendered.items():
@@ -199,6 +246,22 @@ def defect_records(
         )
         out.append(record)
     return out
+
+
+def _defect_scenario(report: Dict[str, Optional[str]], scenarios: List[Any], page_of: Dict[str, str]) -> Any:
+    """The defect scenario built for ``report``'s finding, or None. Two screens with the same
+    title give two defect tests with the same description; the finding's is the one that taps
+    its control on the page its own screen became."""
+    same = [sc for sc in scenarios if sc.description == report["case"]]
+    if len(same) <= 1:
+        return same[0] if same else None
+    page = page_of.get(report.get("fingerprint") or "")
+    return next((sc for sc in same if _tapped_page(sc) == page), None)
+
+
+def _tapped_page(scenario: Any) -> Optional[str]:
+    """The page of a defect scenario's last tap — the control that broke the app."""
+    return next((c.page for c in reversed(scenario.calls) if c.op == "tap"), None)
 
 
 def defect_tests(rendered: Rendered, fm: Any) -> Dict[str, int]:
@@ -351,7 +414,11 @@ def cross_platform_readme(
         *[f"- {line}" for line in found],
         "",
     ]
-    lines += _defects_section(defects)
+    # Each platform's defects.md is with its reports; the root has only the merged defects.json.
+    lines += _defects_section(
+        defects,
+        defects_md=[f"platforms/{p}/defects.md" for p in platforms if any(d.get("platform") == p for d in defects)],
+    )
     lines += ["## Run the tests", ""]
     lines += _run_section(list(platforms), targets, targets, defect_tests, errors, None)
     if not_generated:
@@ -385,8 +452,11 @@ def _defects_line(count: int) -> str:
     return f"**{count}** defect(s) — see below."
 
 
-def _defects_section(defects: List[Dict[str, Optional[str]]], tests_elsewhere: bool = False) -> List[str]:
-    """Each defect with the test that reproduces it; nothing when there are none."""
+def _defects_section(
+    defects: List[Dict[str, Optional[str]]], tests_elsewhere: bool = False, defects_md: Sequence[str] = ("defects.md",)
+) -> List[str]:
+    """Each defect with the test that reproduces it; nothing when there are none. ``defects_md``:
+    the kit-relative ``defects.md`` file(s) that list them too."""
     if not defects:
         return []
     lines = [
@@ -406,7 +476,8 @@ def _defects_section(defects: List[Dict[str, Optional[str]]], tests_elsewhere: b
         elif not tests_elsewhere:
             line += " No test in this kit reproduces it."
         lines.append(line)
-    lines += ["", "Also in [`defects.md`](defects.md) and, machine-readable, [`defects.json`](defects.json).", ""]
+    also = " and ".join(f"[`{md}`]({md})" for md in defects_md)
+    lines += ["", f"Also in {also} and, machine-readable, [`defects.json`](defects.json).", ""]
     return lines
 
 
@@ -426,18 +497,7 @@ def _run_section(
         lines.append("- Android: a booted emulator or device with the app installed (`adb devices` lists it).")
     if "ios" in platforms:
         lines.append("- iOS: a booted simulator (or device) with the app installed.")
-    drivers = " / ".join(
-        f"`appium driver install {'xcuitest' if p == 'ios' else 'uiautomator2'}`" for p in platforms if p
-    )
-    lines.append(
-        f"- An Appium 2 server with its driver ({drivers}), started with `appium`. The tests connect to "
-        "`http://localhost:4723`; set `MOBISCOUT_APPIUM_SERVER` to use another server or a cloud grid."
-    )
-    if "android" in platforms:
-        lines.append(
-            "- `ANDROID_HOME` (or `ANDROID_SDK_ROOT`) set to your Android SDK in the shell that starts "
-            "Appium: UiAutomator2 cannot reach the device without it."
-        )
+    lines += _appium_lines(platforms, targets, framework_targets)
     if len(platforms) > 1:
         lines.append("- `MOBISCOUT_PLATFORM=android` or `MOBISCOUT_PLATFORM=ios` picks the platform the suite runs on.")
     lines.append("")
@@ -454,6 +514,41 @@ def _run_section(
         ]
         lines.append("")
     return lines
+
+
+def _appium_lines(platforms: Sequence[str], targets: Sequence[str], framework_targets: Sequence[str]) -> List[str]:
+    """The Appium prerequisite, as each written target needs it: most connect to a server you
+    start (and read ``MOBISCOUT_APPIUM_SERVER``); the JS projects start their own."""
+    wdio = [t for t in targets if t in _WDIO_STARTS_APPIUM and t in framework_targets]
+    external = [t for t in targets if t in _READS_APPIUM_SERVER]
+    lines = []
+    if external:
+        drivers = " / ".join(
+            f"`appium driver install {'xcuitest' if p == 'ios' else 'uiautomator2'}`" for p in platforms if p
+        )
+        whose = f"For {_folders(external)}: an" if wdio else "An"
+        lines.append(
+            f"- {whose} Appium 2 server with its driver ({drivers}), started with `appium`. The tests "
+            "connect to `http://localhost:4723`; set `MOBISCOUT_APPIUM_SERVER` to use another server or a cloud grid."
+        )
+    if wdio:
+        lines.append(
+            f"- For {_folders(wdio)}: nothing to start. `npm install` brings Appium and its driver, and "
+            "WebdriverIO's `appium` service starts it on port 4723 for the run — so no other `appium` may be "
+            "running on 4723 then."
+        )
+    if "android" in platforms and (external or wdio):
+        shell = " (for the JS projects, the one that runs `npm test`)" if wdio else ""
+        lines.append(
+            f"- `ANDROID_HOME` (or `ANDROID_SDK_ROOT`) set to your Android SDK in the shell that starts "
+            f"Appium{shell}: UiAutomator2 cannot reach the device without it."
+        )
+    return lines
+
+
+def _folders(targets: Sequence[str]) -> str:
+    """Targets as their folders: "`a/`, `b/`"."""
+    return ", ".join(f"`{t}/`" for t in targets)
 
 
 def _target_commands(target: str, framework: bool, defect_count: int) -> List[str]:

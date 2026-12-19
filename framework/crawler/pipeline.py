@@ -36,6 +36,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from framework.codegen import available_targets
 from framework.crawler.app_crawler import AppCrawler, CrawlResult
 from framework.crawler.graph import build_graph, findings_markdown, to_dot, to_json, to_mermaid
+from framework.crawler.models import outranks
 from framework.crawler.report import inventory_json_str, inventory_markdown
 from framework.crawler.to_codegen import build_test_model
 
@@ -456,10 +457,14 @@ def _merge_results(into: CrawlResult, extra: CrawlResult) -> CrawlResult:
     """Fold a seed crawl's screens/transitions into the main result — union screens
     by fingerprint, append not-yet-seen transitions (keyed by src/label/dst since a
     CrawlElement isn't hashable), sum steps, and carry over the gates it passed."""
-    if getattr(extra, "ended_early", None) and not getattr(into, "ended_early", None):
-        into.ended_early = extra.ended_early  # a seed that died early truncates the whole map
-    if into.stop_reason == "explored" and extra.stop_reason not in (None, "explored"):
-        into.stop_reason = extra.stop_reason  # a seed crawl cut short leaves the app part-explored too
+    # A seed cancelled or cut off by a device error truncates the whole map, and outranks a
+    # main crawl's budget stop (see ``outranks``). A seed's own budget stop does not count: it
+    # is the seed budget (seed_max_steps / seed_max_seconds), not the max_steps / max_seconds
+    # the stop_reason tells the user to raise.
+    if extra.stop_reason in ("cancelled", "device_error"):
+        _escalate(into, extra.stop_reason, extra.ended_early)
+    elif getattr(extra, "ended_early", None) and not getattr(into, "ended_early", None):
+        into.ended_early = extra.ended_early
     for fingerprint, screen in extra.screens.items():
         into.screens.setdefault(fingerprint, screen)
     seen = {(src, el.label, dst) for src, el, dst in into.transitions}
@@ -480,6 +485,14 @@ def _merge_results(into: CrawlResult, extra: CrawlResult) -> CrawlResult:
         if waypoint not in into.auth_sequence:
             into.auth_sequence.append(waypoint)
     return into
+
+
+def _escalate(result: CrawlResult, reason: str, ended_early: Optional[str]) -> None:
+    """Make ``reason`` the crawl's stop_reason when it outranks the current one, its
+    ended_early along with it — so the two never tell different stories."""
+    if outranks(reason, result.stop_reason):
+        result.stop_reason = reason
+        result.ended_early = ended_early or result.ended_early
 
 
 def _seed_deeplinks(
@@ -506,8 +519,7 @@ def _seed_deeplinks(
         if cancel is not None and cancel.is_set():
             # Cancelled between seeds: the seeds left untried are unexplored, so the kit is
             # partial — flagged the way a cancel inside a crawl flags it (AppCrawler._cancelled).
-            result.stop_reason = "cancelled"
-            result.ended_early = result.ended_early or f"cancelled by the user after {len(result.screens)} screen(s)"
+            _escalate(result, "cancelled", f"cancelled by the user after {len(result.screens)} screen(s)")
             break
         try:
             if not driver.open_url(uri, package=package):
@@ -904,7 +916,11 @@ def build_cross_platform_kit(
     _write(out / "generation-report.md", generation_report(fm, errors))
 
     # The tests are merged here, so this is where each platform's defects meet their tests.
-    defects = [d for p, found in findings.items() for d in defect_records(found, fm, rendered, platform=p)]
+    defects = [
+        d
+        for p, found in findings.items()
+        for d in defect_records(found, fm, rendered, platform=p, pages=models[p].pages)
+    ]
     _write(out / "defects.json", defects_json(defects))
     _write(
         out / "README.md",

@@ -42,6 +42,7 @@ from framework.crawler.models import (
     Finding,
     Transition,
     is_generic_error,
+    outranks,
 )
 from framework.crawler.obstacles import clear_obstacle, error_retry, terminal_obstacle
 from framework.crawler.parse import parse_screen
@@ -111,11 +112,12 @@ DEFAULT_BLOCKLIST = SESSION_BLOCKLIST + DESTRUCTIVE_BLOCKLIST
 
 
 def _stopped(result: CrawlResult, reason: str) -> bool:
-    """Record why the crawl stopped (see CrawlResult.stop_reason). The first reason wins:
-    every exit re-checks the budgets on its way out, and a step cap that ended the crawl
-    stays the reason even though the loops it unwinds also see it. Returns False, so a
+    """Record why the crawl stopped (see CrawlResult.stop_reason). Among equals the first
+    wins: every exit re-checks the budgets on its way out, and a step cap that ended the crawl
+    stays the reason even though the loops it unwinds also see it. A cancel or a device error
+    (each with its ended_early) replaces a budget (see ``outranks``). Returns False, so a
     budget check can ``return _stopped(...)``."""
-    if result.stop_reason is None:
+    if outranks(reason, result.stop_reason):
         result.stop_reason = reason
     return False
 
@@ -674,7 +676,7 @@ class AppCrawler:
         if not self._on_app():
             self._recover()
             if not self._on_app():
-                return
+                return self._never_reached(result, "the app never came to the foreground")
         # Read through a blank/loading launch, then clear a blocking dialog (ANR /
         # permission) sitting over the app with none of its own content on screen.
         screen = self._read_content_screen()
@@ -683,7 +685,7 @@ class AppCrawler:
                 break
             screen = self._read_content_screen()
         if not screen.fingerprint:
-            return
+            return self._never_reached(result, "the app showed no screen the crawl could read")
         result.screens[screen.fingerprint] = screen
         # Learn the persistent bottom bar here, from the app's own entry screen, before any
         # exploration: every later screen is judged against it.
@@ -734,6 +736,13 @@ class AppCrawler:
             self._explore_tabs(result, screen, nav)
         else:
             self._dfs(result, screen.fingerprint, self._own_interactive(screen), root_money=self._money_screen(screen))
+
+    @staticmethod
+    def _never_reached(result: CrawlResult, why: str) -> None:
+        """The crawl ends before reading a single screen of the app: say so, rather than let
+        an empty map read as an app explored to the end."""
+        result.ended_early = f"{why}, so no screen of it was mapped"
+        _stopped(result, "device_error")
 
     def _reanchor(self, tab: CrawlElement, target_fp: str, result: CrawlResult, tries: int = 3) -> bool:
         """Return to a tab's root screen by tapping its (persistent) bar entry.
