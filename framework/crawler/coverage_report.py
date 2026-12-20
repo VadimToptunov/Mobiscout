@@ -523,9 +523,32 @@ _LEDGER_TEXT = {
         "A web page inside the app (WebView) needs the Appium driver; Flutter and game screens are not "
         "readable yet. Otherwise it was still loading: crawl again.",
     ),
+    "unreadable_screen": (
+        "**{what}**{on} opens a screen the device returned nothing for, so nothing on it or behind it " "was explored.",
+        "Crawl again; if it repeats, the screen likely never stops moving (a live chart, a video, an "
+        "animation), and the device cannot read it while it does.",
+    ),
     "depth_limit": (
         "**{what}**{on} opens a screen deeper than the crawl's depth limit, which was not explored.",
         "Crawl again with a larger depth limit (max_depth).",
+    ),
+    "paywall": (
+        "**{what}**{on} opens a paywall: the crawl never buys or starts a trial, so nothing on it or "
+        "behind it was explored.",
+        "To cover what is behind it, crawl with a test account that already has the subscription.",
+    ),
+    "captcha": (
+        "**{what}**{on} opens a CAPTCHA or anti-bot check, which the crawl never solves, so nothing "
+        "behind it was explored.",
+        "To cover what is behind it, crawl a test build or test account with the check turned off.",
+    ),
+    "update_wall": (
+        "**{what}**{on} opens a screen that demands an app update, so nothing behind it was explored.",
+        "Crawl the current version of the app, or a test build without the update check.",
+    ),
+    "integrity_block": (
+        "**{what}**{on} opens a root or emulator block, so nothing behind it was explored.",
+        "Crawl on a device the app accepts, or a test build without the integrity check.",
     ),
     "step_budget": (
         "{count} control(s){on} were never tapped: the step budget ran out.",

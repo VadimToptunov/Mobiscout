@@ -517,9 +517,11 @@ def _merge_results(into: CrawlResult, extra: CrawlResult) -> CrawlResult:
     for gap in extra.not_explored:
         if gap.reason in BUDGET_STOPS:
             continue
-        into.note_gap(gap.reason, gap.what)
+        into.note_gap(gap.reason, gap.what, leads_to=gap.leads_to)
         for where, count in gap.where.items():
-            into.note_gap(gap.reason, gap.what, where, count)
+            into.note_gap(gap.reason, gap.what, where, count, gap.leads_to)
+    # A seed exists to reach what the tap walk could not: what it mapped is no longer a gap.
+    into.forget_reached()
     if into.stop_reason == "explored" and into.not_explored:
         into.stop_reason = "explored_with_gaps"
     return into

@@ -753,6 +753,7 @@ class AppCrawler:
         if result.stop_reason == "device_error":
             result.note_gap("device_error")  # the rest of the app, past the screens mapped so far
         note_empty_screens(result, self.app_package)
+        result.forget_reached()
         # No budget, cancel or device error ended it first: it ran out of things to try. That
         # reads "explored" only when it left nothing behind.
         _stopped(result, "explored_with_gaps" if result.not_explored else "explored")
@@ -884,6 +885,7 @@ class AppCrawler:
                 continue
             section = parse_screen(self.driver.page_source())
             if not section.fingerprint:
+                result.note_gap("unreadable_screen", _control_name(tab), home.fingerprint)
                 continue
             result.transitions.append(Transition(home.fingerprint, tab, section.fingerprint))
             if section.fingerprint in seen_fps:
@@ -1288,6 +1290,9 @@ class AppCrawler:
             # screen on the first empty read.
             new_screen = self._read_content_screen()
             if not new_screen.fingerprint:
+                # The device returned nothing for the screen this opened: nothing on it, or
+                # behind it, was explored.
+                result.note_gap("unreadable_screen", _control_name(element), current_fp)
                 continue
             self._relaunched = False  # the crawl stands on a screen it has just read
 
@@ -1345,7 +1350,9 @@ class AppCrawler:
                 # but never explored — don't tap Subscribe/Update (spends money /
                 # leaves the app) or loop on a challenge we must not solve; record
                 # it and back out to the parent.
-                if terminal_obstacle(new_screen) is not None:
+                obstacle = terminal_obstacle(new_screen)
+                if obstacle is not None:
+                    result.note_gap(obstacle, _control_name(element), current_fp)
                     result.steps += 1
                     frame.synced = self._go_back(current_fp)
                     continue
@@ -1365,7 +1372,7 @@ class AppCrawler:
             else:
                 if new_screen.fingerprint not in result.screens:
                     # A new screen past the depth limit: neither recorded nor explored.
-                    result.note_gap("depth_limit", _control_name(element), current_fp)
+                    result.note_gap("depth_limit", _control_name(element), current_fp, leads_to=new_screen.fingerprint)
                 # Already seen — but if an earlier visit was cut short here, we are standing
                 # on that screen again, which is the one moment its parked work is reachable.
                 # Take it now instead of backing out and losing it a second time.

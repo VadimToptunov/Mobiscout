@@ -171,16 +171,22 @@ BUDGET_STOPS = ("step_budget", "time_budget", "novelty_plateau")
 
 # Why something is in CrawlResult.not_explored: a control the safety blocklist kept the crawl
 # from tapping (it may move money, it may delete data, it is on the caller's own blocklist), a
-# screen the crawl lost its way back to, a screen it could read nothing on, a control leading
-# past the depth limit, controls a budget left untried, or the rest of the app after the
-# device stopped answering.
+# screen the crawl lost its way back to, a screen it could read nothing on, a control opening
+# a screen the device returned nothing for, a control leading past the depth limit, a control
+# opening a terminal obstacle the crawl never goes past (see obstacles.terminal_obstacle),
+# controls a budget left untried, or the rest of the app after the device stopped answering.
 NOT_EXPLORED_REASONS = (
     "moves_money",
     "destructive",
     "blocklisted",
     "lost_navigation",
     "empty_screen",
+    "unreadable_screen",
     "depth_limit",
+    "paywall",
+    "captcha",
+    "update_wall",
+    "integrity_block",
     *BUDGET_STOPS,
     "device_error",
 )
@@ -193,12 +199,15 @@ class NotExplored:
     ``what``: the control's label (a blocked control, a tab, a control past the depth limit),
     or "" when the line is about whole screens. ``where``: the fingerprint of each screen it was
     on, in the order met, with how many controls it left there (those a budget left untried,
-    those on a screen the crawl lost its way back to; 1 for a single control).
+    those on a screen the crawl lost its way back to; 1 for a single control). ``leads_to``:
+    the screen the control opens, when the crawl saw it but did not map it (past the depth
+    limit) — the line is dropped once that screen is mapped another way.
     """
 
     reason: str  # one of NOT_EXPLORED_REASONS
     what: str = ""
     where: Dict[str, int] = field(default_factory=dict)
+    leads_to: str = ""
 
     @property
     def count(self) -> int:
@@ -270,15 +279,24 @@ class CrawlResult:
     # structural invariants must count before calling a screen one-way.
     returns_by_dismiss: List[Tuple[str, str]] = field(default_factory=list)
 
-    def note_gap(self, reason: str, what: str = "", where: str = "", count: int = 1) -> None:
+    def note_gap(self, reason: str, what: str = "", where: str = "", count: int = 1, leads_to: str = "") -> None:
         """Add to the "not reached" ledger: ``count`` controls left on screen ``where`` ("" for
-        none in particular). One line per (reason, what): the same blocked control met on another
-        screen adds that screen to its line, and controls a budget left untried on several
-        screens add up on one line. A screen the line already names keeps its first count, so a
-        control met twice on one screen counts once."""
-        gap = next((g for g in self.not_explored if (g.reason, g.what) == (reason, what)), None)
+        none in particular). One line per (reason, what, leads_to): the same blocked control met
+        on another screen adds that screen to its line, and controls a budget left untried on
+        several screens add up on one line. A screen the line already names keeps its first
+        count, so a control met twice on one screen counts once."""
+        key = (reason, what, leads_to)
+        gap = next((g for g in self.not_explored if (g.reason, g.what, g.leads_to) == key), None)
         if gap is None:
-            gap = NotExplored(reason, what)
+            gap = NotExplored(reason, what, leads_to=leads_to)
             self.not_explored.append(gap)
         if where:
             gap.where.setdefault(where, count)
+
+    def forget_reached(self) -> None:
+        """Drop the ledger lines about a screen the crawl went on to map another way (a screen
+        past the depth limit on one path, reached by a shorter one or a deep-link seed), and
+        read "explored" again if that leaves nothing behind."""
+        self.not_explored = [g for g in self.not_explored if not (g.leads_to and g.leads_to in self.screens)]
+        if self.stop_reason == "explored_with_gaps" and not self.not_explored:
+            self.stop_reason = "explored"

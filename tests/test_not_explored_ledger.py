@@ -293,3 +293,133 @@ def test_coverage_tells_tapped_elements_from_ones_only_checked_on_screen():
         "the other **1** are only checked on screen"
     ) in md
     assert report.to_dict()["elements_tapped"] == 1
+
+
+# ---- a gap the crawl filled later is not a gap; a screen it never read or never went past is ----
+
+
+class _TwoPathsApp(_CleanApp):
+    """Settings is reachable twice: Home > Profile > Settings (past a depth limit of 2) and
+    Home > Settings. The depth-first walk meets the deep path first."""
+
+    SCREENS = {
+        "home": _screen(
+            _title("Home", "home_title"),
+            _node("Profile", "profile", (0, 100, 300, 200)),
+            _node("Settings", "home_settings", (0, 300, 300, 400)),
+        ),
+        "profile": _screen(
+            _title("Profile", "profile_title"), _node("Settings", "profile_settings", (0, 100, 300, 200))
+        ),
+        "settings": _screen(_title("Settings", "settings_title"), _node("Dark mode", "dark", (0, 100, 300, 200))),
+    }
+    GOES = {("home", 150): "profile", ("home", 350): "settings", ("profile", 150): "settings"}
+
+    def tap(self, x, y):
+        nxt = self.GOES.get((self.cur, y))
+        if nxt:
+            self.nav.append(self.cur)
+            self.cur = nxt
+
+
+def test_a_screen_past_the_depth_limit_on_one_path_but_explored_by_a_shorter_one_is_no_gap():
+    result = AppCrawler(_TwoPathsApp(), APP, max_steps=60, max_depth=2).crawl()
+    assert _fp(_TwoPathsApp.SCREENS["settings"]) in result.screens
+    assert result.not_explored == []
+    assert result.stop_reason == "explored"
+
+
+def test_a_deeplink_seed_that_maps_the_screen_past_the_depth_limit_clears_its_gap(tmp_path):
+    from framework.crawler.pipeline import _crawl
+
+    class _Linked(_CleanApp):
+        def open_url(self, uri, package=None):
+            self.cur, self.nav = "details", []
+            return True
+
+    config = {"package": APP, "max_steps": 40, "max_depth": 1, "deeplinks": ["bank://details"], "platform": "none"}
+    result = _crawl(config, driver=_Linked())
+    assert _fp(_CleanApp.SCREENS["details"]) in result.screens
+    assert result.not_explored == []
+    assert result.stop_reason == "explored"
+
+
+def test_merging_a_seed_drops_only_the_gaps_whose_screen_it_mapped():
+    into = CrawlResult(stop_reason="explored_with_gaps")
+    into.note_gap("depth_limit", "Details", "home", leads_to="details")
+    into.note_gap("depth_limit", "Limits", "home", leads_to="limits")
+    seed = CrawlResult(stop_reason="explored")
+    seed.screens["details"] = CrawlScreen(fingerprint="details", elements=[])
+    merged = _merge_results(into, seed)
+    assert [(g.what, g.leads_to) for g in merged.not_explored] == [("Limits", "limits")]
+    assert merged.stop_reason == "explored_with_gaps"
+    seed.screens["limits"] = CrawlScreen(fingerprint="limits", elements=[])
+    assert _merge_results(merged, seed).stop_reason == "explored"
+
+
+class _LiveChartApp(_CleanApp):
+    """Live chart opens a screen that never stops moving: every dump of it comes back empty."""
+
+    SCREENS = {
+        "home": _screen(_title("Home", "home_title"), _node("Live chart", "chart", (0, 100, 300, 200))),
+        "chart": "",
+    }
+
+    def refresh(self, wait=1.0):
+        return self.SCREENS[self.cur]
+
+    def tap(self, x, y):
+        if self.cur == "home" and y == 150:
+            self.nav.append("home")
+            self.cur = "chart"
+
+
+def test_a_screen_the_device_returns_nothing_for_is_a_gap_not_dropped(tmp_path):
+    result = AppCrawler(_LiveChartApp(), APP, max_steps=40).crawl()
+    assert [(g.reason, g.what, list(g.where)) for g in result.not_explored] == [
+        ("unreadable_screen", "Live chart", [_fp(_LiveChartApp.SCREENS["home"])])
+    ]
+    assert result.stop_reason == "explored_with_gaps"
+
+    build_kit(result, {"package": APP, "output": str(tmp_path), "targets": ["python_pytest"]})
+    readme = (tmp_path / "README.md").read_text(encoding="utf-8")
+    assert "explored everything" not in readme
+    assert "**Live chart** on **Home** (#1) opens a screen the device returned nothing for" in readme
+
+
+def test_a_tab_whose_section_the_device_returns_nothing_for_is_a_gap():
+    class _BlankProfile(_BankApp):
+        SCREENS = {**_BankApp.SCREENS, "profile": ""}
+
+    result = AppCrawler(_BlankProfile(), APP, max_steps=60).crawl()
+    assert ("unreadable_screen", "Profile") in {(g.reason, g.what) for g in result.not_explored}
+
+
+class _PaywallApp(_CleanApp):
+    SCREENS = {
+        "home": _screen(_title("Home", "home_title"), _node("Premium", "premium", (0, 100, 300, 200))),
+        "paywall": _screen(
+            _title("Subscribe to unlock premium", "pw_title"),
+            _node("Start free trial", "trial", (0, 100, 300, 200)),
+            _node("Restore purchases", "restore", (0, 300, 300, 400)),
+        ),
+    }
+
+    def tap(self, x, y):
+        if self.cur == "home" and y == 150:
+            self.nav.append("home")
+            self.cur = "paywall"
+
+
+def test_a_paywall_the_crawl_never_goes_past_is_a_gap(tmp_path):
+    result = AppCrawler(_PaywallApp(), APP, max_steps=40).crawl()
+    assert len(result.screens) == 2
+    assert [(g.reason, g.what, list(g.where)) for g in result.not_explored] == [
+        ("paywall", "Premium", [_fp(_PaywallApp.SCREENS["home"])])
+    ]
+    assert result.stop_reason == "explored_with_gaps"
+
+    build_kit(result, {"package": APP, "output": str(tmp_path), "targets": ["python_pytest"]})
+    readme = (tmp_path / "README.md").read_text(encoding="utf-8")
+    assert "explored everything" not in readme
+    assert "**Premium** on **Home** (#1) opens a paywall" in readme
