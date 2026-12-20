@@ -193,16 +193,56 @@ class IOSCrawlerDriver:
             pass
         self._settle_wait()
 
-    def hide_keyboard(self) -> None:
-        # Dismiss the keyboard after form-filling so it doesn't cover the control the
-        # crawler taps next — submit sits under the keyboard on most forms, and the
-        # crawler taps it at coordinates read before the keyboard came up. Best-effort:
-        # XCUITest raises when it can't find a dismissal key (no keyboard showing).
+    def is_keyboard_shown(self) -> bool:
+        """Whether a software keyboard is up. Asks XCUITest; if that call fails, looks
+        for the keyboard element in the source instead."""
+        try:
+            return bool(self._driver.is_keyboard_shown())
+        except Exception:
+            try:
+                return "XCUIElementTypeKeyboard" in self._driver.page_source
+            except Exception:
+                return False
+
+    def hide_keyboard(self) -> bool:
+        """Dismiss the keyboard after form-filling so it doesn't cover the control the
+        crawler taps next — submit sits under the keyboard on most forms, and the tab
+        bar always does. Returns whether the keyboard is gone.
+
+        `mobile: hideKeyboard` taps a Return/Done key, and a number pad has none: it
+        returns without error and the pad stays up. So the result is checked, and the
+        other standard dismissals are tried in turn: the keyboard toolbar's Done, then
+        a tap on the navigation bar's title area (a non-input area)."""
         try:
             self._driver.hide_keyboard()
         except Exception:
             pass
         self._settle_wait()
+        for dismiss in (self._tap_keyboard_done, self._tap_title_area):
+            if not self.is_keyboard_shown():
+                return True
+            try:
+                dismiss()
+            except Exception:
+                pass  # no such control on this screen
+            self._settle_wait()
+        return not self.is_keyboard_shown()
+
+    def _tap_keyboard_done(self) -> None:
+        # Only a toolbar's Done (the keyboard accessory bar): a navigation bar's Done
+        # commits or closes the screen.
+        from appium.webdriver.common.appiumby import AppiumBy
+
+        chain = '**/XCUIElementTypeToolbar/**/XCUIElementTypeButton[`name == "Done"`]'
+        self._driver.find_element(AppiumBy.IOS_CLASS_CHAIN, chain).click()
+
+    def _tap_title_area(self) -> None:
+        # The middle of the navigation bar is its title; its buttons sit at the edges.
+        from appium.webdriver.common.appiumby import AppiumBy
+
+        rect = self._driver.find_element(AppiumBy.IOS_CLASS_CHAIN, "**/XCUIElementTypeNavigationBar").rect
+        x, y = int(rect["x"] + rect["width"] / 2), int(rect["y"] + rect["height"] / 2)
+        self._driver.execute_script("mobile: tap", {"x": x, "y": y})
 
     def back(self) -> None:
         # iOS has no hardware Back; the near-universal gesture is an edge swipe

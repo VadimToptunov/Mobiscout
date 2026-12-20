@@ -858,6 +858,42 @@ class AppCrawler:
         result.ended_early = f"{why}, so no screen of it was mapped"
         _stopped(result, "device_error")
 
+    # Extra reads to wait for a screen reached by a tab switch to stop changing, and the pause
+    # between two reads that disagree.
+    _SETTLE_READS = 4
+    _SETTLE_POLL = 0.3
+
+    def _settled_screen(self) -> CrawlScreen:
+        """Read the screen until two reads in a row agree (bounded). Right after a tab switch
+        iOS can serve a passing tree — the new section without its tab bar — that turns into the
+        settled one a beat later. Recorded as the section root, that frame is one no re-anchor
+        tap ever matches again; compared against, it fails a re-anchor that did land."""
+        screen = parse_screen(self.driver.page_source())
+        for _ in range(self._SETTLE_READS):
+            again = parse_screen(self.driver.page_source())
+            if again.fingerprint == screen.fingerprint:
+                return again
+            screen = again
+            time.sleep(self._SETTLE_POLL)
+        return screen
+
+    def _keyboard_stuck(self) -> bool:
+        """Whether a software keyboard is up and stays up after a dismissal attempt. It covers
+        the bottom of the screen, tab bar included, so a tap there lands on its keys. A driver
+        that can't tell whether a keyboard is up reads as no keyboard."""
+        shown = getattr(self.driver, "is_keyboard_shown", None)
+        if not callable(shown):
+            return False
+        try:
+            if not shown():
+                return False
+            hide = getattr(self.driver, "hide_keyboard", None)
+            if callable(hide):
+                hide()
+            return bool(shown())
+        except Exception:
+            return False
+
     def _reanchor(self, tab: CrawlElement, target_fp: str, result: CrawlResult, tries: int = 3) -> bool:
         """Return to a tab's root screen by tapping its (persistent) bar entry.
 
@@ -865,11 +901,13 @@ class AppCrawler:
         screen or modal where the bar is hidden, so we Back out and retry until the
         tap lands us back on the section root (or we give up)."""
         for _ in range(tries):
+            if self._keyboard_stuck():
+                return False  # it covers the bar: the tap would land on its keys, not on the tab
             self.driver.tap(*tab.center)
             result.steps += 1
             if not self._on_app():
                 self._recover()
-            if parse_screen(self.driver.page_source()).fingerprint == target_fp:
+            if self._settled_screen().fingerprint == target_fp:
                 return True
             self.driver.back()  # dismiss whatever is covering the bar, then retry
             result.steps += 1
@@ -894,12 +932,17 @@ class AppCrawler:
                 break
             if self._note_blocked(result, tab, home.fingerprint, money):
                 continue
+            if self._keyboard_stuck():
+                # A section's form left up a keyboard nothing dismisses, over the bar.
+                for untapped in nav[index:]:
+                    result.note_gap("lost_navigation", _control_name(untapped), home.fingerprint)
+                break
             self.driver.tap(*tab.center)
             result.steps += 1
             if not self._on_app():
                 self._recover()
                 continue
-            section = parse_screen(self.driver.page_source())
+            section = self._settled_screen()
             if not self._read_the_app(section):
                 result.note_gap("unreadable_screen", _control_name(tab), home.fingerprint)
                 continue

@@ -100,3 +100,42 @@ def test_clear_field_clears_the_focused_element(driver):
     driver.clear_field()
     driver._driver.switch_to.active_element.clear.assert_called_once_with()
     driver._driver.switch_to.active_element.send_keys.assert_not_called()
+
+
+def test_hide_keyboard_reports_the_keyboard_gone(driver):
+    driver._driver.is_keyboard_shown.return_value = False
+    assert driver.hide_keyboard() is True
+    driver._driver.hide_keyboard.assert_called_once_with()
+    driver._driver.find_element.assert_not_called()  # no other dismissal needed
+
+
+def test_hide_keyboard_taps_the_toolbar_done_when_a_number_pad_stays_up(driver):
+    # A number pad has no Return key: `mobile: hideKeyboard` returns without error and
+    # leaves it up. The keyboard toolbar's Done is the next standard dismissal.
+    driver._driver.is_keyboard_shown.side_effect = [True, False]
+    assert driver.hide_keyboard() is True
+    chain = driver._driver.find_element.call_args.args[1]
+    assert "XCUIElementTypeToolbar" in chain and "Done" in chain
+    driver._driver.find_element.return_value.click.assert_called_once_with()
+
+
+def test_hide_keyboard_then_taps_the_navigation_bar_title(driver):
+    driver._driver.is_keyboard_shown.side_effect = [True, True, False]
+    bar = mock.Mock(rect={"x": 0, "y": 50, "width": 390, "height": 44})
+    driver._driver.find_element.side_effect = [Exception("no toolbar Done"), bar]
+    assert driver.hide_keyboard() is True
+    assert ("mobile: tap", {"x": 195, "y": 72}) in _scripts(driver)
+
+
+def test_hide_keyboard_reports_a_keyboard_it_cannot_dismiss(driver):
+    # Seen live: the call returned, the number pad stayed up over the tab bar, and the
+    # crawler tapped the bar under it. The failure must reach the caller.
+    driver._driver.is_keyboard_shown.return_value = True
+    driver._driver.find_element.side_effect = Exception("no such control")
+    assert driver.hide_keyboard() is False
+
+
+def test_is_keyboard_shown_falls_back_to_the_source(driver):
+    driver._driver.is_keyboard_shown.side_effect = Exception("unsupported")
+    driver._driver.page_source = '<XCUIElementTypeKeyboard type="XCUIElementTypeKeyboard"/>'
+    assert driver.is_keyboard_shown() is True
