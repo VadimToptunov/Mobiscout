@@ -79,3 +79,22 @@ def collect_locators(model: TestModel) -> List[Tuple[str, str]]:
     chain is Python-specific."""
     platform = model.platform.value
     return [(key, locator_chain(sel, platform)) for key, sel in collect_targets(model)]
+
+
+# The one-time code a kit types for an authenticator gate (Step.otp): RFC 6238 — HMAC-SHA1 over
+# the 30-second counter, 6 digits — from the base32 secret the test reads at run time. Rendered
+# into the test module (standard library only), so the kit needs no TOTP package.
+TOTP_CODE = '''\
+def _totp(secret, epoch_seconds):
+    """The current one-time code (RFC 6238: HMAC-SHA1, 30 s, 6 digits) for a base32 secret."""
+    import base64
+    import hashlib
+    import hmac
+    import struct
+
+    key = "".join(c for c in secret.upper() if not c.isspace() and c not in "=-")
+    key = base64.b32decode(key + "=" * (-len(key) % 8))
+    digest = hmac.new(key, struct.pack(">Q", int(epoch_seconds) // 30), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    return "%06d" % ((struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF) % 1000000)
+'''

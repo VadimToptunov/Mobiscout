@@ -263,6 +263,32 @@ public class {{ class_name }} {
 {% endif %}
     }
 
+{% if credentials(model) %}
+    /**
+     * A sign-in value, read from the environment when the test runs: the kit never stores it.
+     * Not set, the test fails here and names the variable to set.
+     */
+    private static String credential(String name) {
+        String value = System.getenv(name);
+        if (value == null) {
+            throw new IllegalStateException(
+                "Set " + name + " to the test account's value (see the kit README); the kit does not store it.");
+        }
+        return value;
+    }
+
+{% if otp(model) %}
+    /**
+     * The current one-time code for the authenticator secret in the environment variable
+     * {@code name}: the kit stores neither the secret nor a code.
+     */
+    private static String oneTimeCode(String name) {
+        return totp(credential(name), System.currentTimeMillis() / 1000L);
+    }
+
+{{ totp_code | indent(4, true) }}
+{% endif %}
+{% endif %}
 {% for case in model.cases %}
     @Test
     public void {{ case.name | camel }}() {
@@ -279,7 +305,7 @@ public class {{ class_name }} {
         });
 {% elif step.action.value == "type" %}
         onElement({{ step.selector | by_expr }}, {{ step.selector | by_array }}, e -> {
-            e.sendKeys({{ step.text | java_str }});
+            e.sendKeys({% if step.otp %}oneTimeCode({{ step.env | java_str }}){% elif step.env %}credential({{ step.env | java_str }}){% else %}{{ step.text | java_str }}{% endif %});
             return null;
         });
 {% elif step.action.value == "swipe" %}

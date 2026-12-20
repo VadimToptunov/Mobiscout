@@ -88,6 +88,11 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
     from framework.licensing import cap_screens, cap_tests
 
     result = _cap_screens(result, cap_screens(len(result.screens)))
+    # Kits are committed: a credential the app showed back ("Signed in as <user>") must not
+    # reach a report or a test, so every screen text holding one is blanked first.
+    from framework.crawler.credentials import credential_free_har, without_credentials
+
+    result = without_credentials(result, config.get("waypoints"))
 
     # Build the interaction graph once and thread it through every consumer
     # (inventory, graph writers, and the test model, which would otherwise rebuild
@@ -241,14 +246,17 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
     # HAR — mitmproxy/Charles). The crawl produces the UI tests; the capture adds
     # contract tests for the endpoints the app actually called, in one kit. A premium
     # feature — gated by ``has_feature`` (no-op on the unlimited open-core tier).
-    api_tests = emit_api_tests_from_har(config.get("har"), out) if has_feature("api_contract_tests") else 0
-    # Opt-in negative-security API tests (missing-token / BOLA-IDOR / missing-field) from
-    # the same capture — the user chooses via `fuzz`.
-    if config.get("fuzz"):
-        emit_api_negative_from_har(config.get("har"), out)
-    # Mock layer: replay the same captured traffic deterministically, so the
-    # generated tests (and a re-crawl) don't depend on a live/flaky backend.
-    mocks = emit_mock_from_har(config.get("har"), out)
+    # The sign-in request carries the password: the HAR is read (and the kit's own capture kept)
+    # with every credential replaced by the variable's name.
+    with credential_free_har(config.get("har"), out, config.get("waypoints")) as har:
+        api_tests = emit_api_tests_from_har(har, out) if has_feature("api_contract_tests") else 0
+        # Opt-in negative-security API tests (missing-token / BOLA-IDOR / missing-field) from
+        # the same capture — the user chooses via `fuzz`.
+        if config.get("fuzz"):
+            emit_api_negative_from_har(har, out)
+        # Mock layer: replay the same captured traffic deterministically, so the
+        # generated tests (and a re-crawl) don't depend on a live/flaky backend.
+        mocks = emit_mock_from_har(har, out)
     # Deeplinks the app declares — listed in the kit so a tester knows the
     # shortcuts into deep screens (the crawl also seeds from them, see _seed_deeplinks).
     from framework.crawler.deeplinks import deeplinks_markdown, extract_deeplinks
@@ -862,6 +870,7 @@ def build_cross_platform_kit(
     ``generation-report.md`` and the summary's ``errors``, never silently dropped."""
     from framework.codegen.cross_platform import merge_platform_models
     from framework.codegen.framework_model import build_framework_model
+    from framework.crawler.credentials import without_credentials
     from framework.crawler.page_kit import cross_platform_renderer, generation_error_note, generation_report
     from framework.licensing import allow_targets, cap_screens, cap_tests
 
@@ -874,6 +883,7 @@ def build_cross_platform_kit(
         defect_records,
         defect_tests,
         defects_json,
+        kit_credentials,
         primary_test,
     )
 
@@ -881,6 +891,7 @@ def build_cross_platform_kit(
     models = {}
     findings: Dict[str, List[Dict[str, Optional[str]]]] = {}
     for platform, (result, config) in results.items():
+        result = without_credentials(result, config.get("waypoints"))  # as build_kit does, for the merged tests
         reports[platform] = build_kit(result, {**config, "output": str(out / "platforms" / platform), "tests": False})
         capped = _cap_screens(result, cap_screens(len(result.screens)))
         model = build_test_model(
@@ -934,6 +945,7 @@ def build_cross_platform_kit(
             not_generated=len(fm.skipped),
             errors=errors,
             out=out,
+            credentials=kit_credentials(rendered),
         ),
     )
     first_test = primary_test(rendered, fm)

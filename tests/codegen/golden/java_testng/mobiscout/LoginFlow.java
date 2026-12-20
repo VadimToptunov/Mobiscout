@@ -183,6 +183,59 @@ public class LoginFlow {
         }
     }
 
+    /**
+     * A sign-in value, read from the environment when the test runs: the kit never stores it.
+     * Not set, the test fails here and names the variable to set.
+     */
+    private static String credential(String name) {
+        String value = System.getenv(name);
+        if (value == null) {
+            throw new IllegalStateException(
+                "Set " + name + " to the test account's value (see the kit README); the kit does not store it.");
+        }
+        return value;
+    }
+
+    /**
+     * The current one-time code for the authenticator secret in the environment variable
+     * {@code name}: the kit stores neither the secret nor a code.
+     */
+    private static String oneTimeCode(String name) {
+        return totp(credential(name), System.currentTimeMillis() / 1000L);
+    }
+
+    /** The current one-time code (RFC 6238: HMAC-SHA1, 30 s, 6 digits) for a base32 secret. */
+    private static String totp(String base32Secret, long epochSeconds) {
+        java.io.ByteArrayOutputStream key = new java.io.ByteArrayOutputStream();
+        int buffer = 0;
+        int bits = 0;
+        for (char c : base32Secret.toUpperCase(java.util.Locale.ROOT).toCharArray()) {
+            if (Character.isWhitespace(c) || c == '=' || c == '-') {
+                continue;
+            }
+            int v = ("ABCDEFGHIJKLMNOPQRSTUVWXYZ" + "234567").indexOf(c);
+            if (v < 0) {
+                throw new IllegalArgumentException("The one-time-code secret is not base32.");
+            }
+            buffer = ((buffer << 5) | v) & 0xFFFF;
+            bits += 5;
+            if (bits >= 8) {
+                key.write((buffer >> (bits - 8)) & 0xFF);
+                bits -= 8;
+            }
+        }
+        try {
+            javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA1");
+            mac.init(new javax.crypto.spec.SecretKeySpec(key.toByteArray(), "HmacSHA1"));
+            byte[] h = mac.doFinal(java.nio.ByteBuffer.allocate(8).putLong(epochSeconds / 30).array());
+            int o = h[h.length - 1] & 0x0F;
+            int code = ((h[o] & 0x7F) << 24) | ((h[o + 1] & 0xFF) << 16) | ((h[o + 2] & 0xFF) << 8) | (h[o + 3] & 0xFF);
+            return String.format(java.util.Locale.ROOT, "%06d", code % 1_000_000);
+        } catch (java.security.GeneralSecurityException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     @Test
     public void login() {
         // Open app
@@ -190,6 +243,18 @@ public class LoginFlow {
         // Enter email
         onElement(AppiumBy.id("user_field"), new By[]{AppiumBy.xpath("//input[1]")}, e -> {
             e.sendKeys("alice@example.com");
+            return null;
+        });
+        settle();
+        // Enter password
+        onElement(AppiumBy.id("password_field"), new By[]{}, e -> {
+            e.sendKeys(credential("MOBISCOUT_LOGIN_PASSWORD"));
+            return null;
+        });
+        settle();
+        // Enter the one-time code
+        onElement(AppiumBy.id("otp_field"), new By[]{}, e -> {
+            e.sendKeys(oneTimeCode("MOBISCOUT_OTP_SECRET"));
             return null;
         });
         settle();

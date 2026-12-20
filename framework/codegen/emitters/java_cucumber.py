@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import Dict
 
 from framework.codegen.emitters._bdd_common import collect_targets, render_feature
-from framework.codegen.emitters._java_common import by_list, java_str
+from framework.codegen.emitters._java_common import TOTP_CODE, by_list, java_str
 from framework.codegen.emitters._naming import pascal
 from framework.codegen.emitters.base import Emitter
 from framework.codegen.ir import TestModel
@@ -25,6 +25,7 @@ class JavaCucumberEmitter(Emitter):
 
     def _register_filters(self) -> None:
         self.env.filters["java_str"] = java_str
+        self.env.globals["totp_code"] = TOTP_CODE
 
     def emit(self, model: TestModel) -> Dict[str, str]:
         base = pascal(model.name)

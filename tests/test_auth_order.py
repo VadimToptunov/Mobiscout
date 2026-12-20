@@ -24,10 +24,11 @@ def test_auth_sequence_records_fire_order_not_config_order():
 def test_generated_auth_prefix_logs_in_before_otp():
     result = AppCrawler(_ChainDriver(), APP, waypoints=[_OTP, _LOGIN]).crawl()
     model = build_test_model(result, APP, waypoints=[_OTP, _LOGIN])
-    typed = [s.text for c in model.cases for s in c.steps if s.action == ActionType.TYPE]
-    # "demo" (login) is entered before "424242" (OTP) in the generated steps.
-    assert "demo" in typed and "424242" in typed
-    assert typed.index("demo") < typed.index("424242")
+    typed = [s.env for c in model.cases for s in c.steps if s.action == ActionType.TYPE]
+    # The login's field is entered before the OTP's in the generated steps.
+    user, code = "MOBISCOUT_LOGIN_USER", "MOBISCOUT_LOGIN_CODE"
+    assert user in typed and code in typed
+    assert typed.index(user) < typed.index(code)
 
 
 def test_no_waypoints_no_auth_sequence():

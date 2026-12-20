@@ -213,6 +213,25 @@ class {{ class_name }} {
 {% endif %}
     }
 
+{% if credentials(model) %}
+    /**
+     * A sign-in value, read from the environment when the test runs: the kit never stores it.
+     * Not set, the test fails here and names the variable to set.
+     */
+    private fun credential(name: String): String =
+        System.getenv(name)
+            ?: error("Set $name to the test account's value (see the kit README); the kit does not store it.")
+
+{% if otp(model) %}
+    /**
+     * The current one-time code for the authenticator secret in the environment variable
+     * [name]: the kit stores neither the secret nor a code.
+     */
+    private fun oneTimeCode(name: String): String = totp(credential(name), System.currentTimeMillis() / 1000L)
+
+{{ totp_code | indent(4, true) }}
+{% endif %}
+{% endif %}
 {% for case in model.cases %}
     @Test
     fun {{ case.name | camel }}() {
@@ -225,7 +244,7 @@ class {{ class_name }} {
 {% elif step.action.value == "tap" %}
         onElement({{ step.selector | by_expr }}, {{ step.selector | by_array }}) { it.click() }
 {% elif step.action.value == "type" %}
-        onElement({{ step.selector | by_expr }}, {{ step.selector | by_array }}) { it.sendKeys({{ step.text | kotlin_str }}) }
+        onElement({{ step.selector | by_expr }}, {{ step.selector | by_array }}) { it.sendKeys({% if step.otp %}oneTimeCode({{ step.env | kotlin_str }}){% elif step.env %}credential({{ step.env | kotlin_str }}){% else %}{{ step.text | kotlin_str }}{% endif %}) }
 {% elif step.action.value == "swipe" %}
 {% if model.platform.value == "ios" %}
         driver.executeScript("mobile: swipe", mapOf<String, Any>("direction" to {{ (step.direction or "up") | kotlin_str }}))

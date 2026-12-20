@@ -57,3 +57,34 @@ def by_list(sel: Selector, platform: str = "android") -> str:
     """Render primary + fallbacks as one ``arrayOf(...)``. For a BDD LOCATORS map."""
     items = ", ".join(by_expr(s, platform) for s in [sel, *sel.fallbacks])
     return f"arrayOf({items})"
+
+
+# The one-time code a kit types for an authenticator gate (Step.otp): RFC 6238 — HMAC-SHA1 over
+# the 30-second counter, 6 digits — from the base32 secret the test reads at run time. Rendered
+# into the test class, so the kit needs no TOTP library (javax.crypto is on the JVM and Android).
+TOTP_CODE = """\
+/** The current one-time code (RFC 6238: HMAC-SHA1, 30 s, 6 digits) for a base32 secret. */
+private fun totp(base32Secret: String, epochSeconds: Long): String {
+    val key = java.io.ByteArrayOutputStream()
+    var buffer = 0
+    var bits = 0
+    for (c in base32Secret.uppercase(java.util.Locale.ROOT)) {
+        if (c.isWhitespace() || c == '=' || c == '-') continue
+        val v = ("ABCDEFGHIJKLMNOPQRSTUVWXYZ" + "234567").indexOf(c)
+        require(v >= 0) { "The one-time-code secret is not base32." }
+        buffer = ((buffer shl 5) or v) and 0xFFFF
+        bits += 5
+        if (bits >= 8) {
+            key.write((buffer shr (bits - 8)) and 0xFF)
+            bits -= 8
+        }
+    }
+    val mac = javax.crypto.Mac.getInstance("HmacSHA1")
+    mac.init(javax.crypto.spec.SecretKeySpec(key.toByteArray(), "HmacSHA1"))
+    val h = mac.doFinal(java.nio.ByteBuffer.allocate(8).putLong(epochSeconds / 30).array())
+    val o = h[h.size - 1].toInt() and 0x0F
+    val code = ((h[o].toInt() and 0x7F) shl 24) or ((h[o + 1].toInt() and 0xFF) shl 16) or
+        ((h[o + 2].toInt() and 0xFF) shl 8) or (h[o + 3].toInt() and 0xFF)
+    return String.format(java.util.Locale.ROOT, "%06d", code % 1_000_000)
+}
+"""

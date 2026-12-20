@@ -146,6 +146,37 @@ TEST_DATA = {
 }
 
 
+def _credential(name):
+    """A sign-in value, read from the environment when the test runs: the kit never stores it.
+    Not set, the test fails here and names the variable to set."""
+    value = os.environ.get(name)
+    if value is None:
+        pytest.fail(
+            f"Set {name} to the test account's value (see the kit README); the kit does not store it.", pytrace=False
+        )
+    return value
+
+
+def _totp(secret, epoch_seconds):
+    """The current one-time code (RFC 6238: HMAC-SHA1, 30 s, 6 digits) for a base32 secret."""
+    import base64
+    import hashlib
+    import hmac
+    import struct
+
+    key = "".join(c for c in secret.upper() if not c.isspace() and c not in "=-")
+    key = base64.b32decode(key + "=" * (-len(key) % 8))
+    digest = hmac.new(key, struct.pack(">Q", int(epoch_seconds) // 30), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    return "%06d" % ((struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF) % 1000000)
+
+
+def _one_time_code(name):
+    """The current one-time code for the authenticator secret in the environment variable ``name``:
+    the kit stores neither the secret nor a code."""
+    return _totp(_credential(name), time.time())
+
+
 # Which device to drive: each of these, when set, becomes the capability it names.
 _DEVICE_ENV = {
     "appium:udid": "MOBISCOUT_UDID",
@@ -242,6 +273,12 @@ def test_login(driver):
     driver.activate_app("com.example.app")
     # Enter email
     _on_element(driver, (AppiumBy.ID, "user_field"), [(AppiumBy.XPATH, "//input[1]")], lambda e: e.send_keys(TEST_DATA["user_field"]))
+    _settle(driver)
+    # Enter password
+    _on_element(driver, (AppiumBy.ID, "password_field"), [], lambda e: e.send_keys(_credential("MOBISCOUT_LOGIN_PASSWORD")))
+    _settle(driver)
+    # Enter the one-time code
+    _on_element(driver, (AppiumBy.ID, "otp_field"), [], lambda e: e.send_keys(_one_time_code("MOBISCOUT_OTP_SECRET")))
     _settle(driver)
     # Tap login
     _on_element(driver, (AppiumBy.ACCESSIBILITY_ID, "login_btn"), [], lambda e: e.click())

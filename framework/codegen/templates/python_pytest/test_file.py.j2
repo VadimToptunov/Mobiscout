@@ -182,6 +182,29 @@ TEST_DATA = {
 
 
 {% endif %}
+{% if credentials(model) %}
+def _credential(name):
+    """A sign-in value, read from the environment when the test runs: the kit never stores it.
+    Not set, the test fails here and names the variable to set."""
+    value = os.environ.get(name)
+    if value is None:
+        pytest.fail(
+            f"Set {name} to the test account's value (see the kit README); the kit does not store it.", pytrace=False
+        )
+    return value
+
+
+{% if otp(model) %}
+{{ totp_code }}
+
+def _one_time_code(name):
+    """The current one-time code for the authenticator secret in the environment variable ``name``:
+    the kit stores neither the secret nor a code."""
+    return _totp(_credential(name), time.time())
+
+
+{% endif %}
+{% endif %}
 # Which device to drive: each of these, when set, becomes the capability it names.
 _DEVICE_ENV = {
     "appium:udid": "MOBISCOUT_UDID",
@@ -337,7 +360,7 @@ def test_{{ case.name }}(driver):
 {% elif step.action.value == "tap" %}
     _on_element(driver, {{ step.selector | by_value }}, [{% for fb in step.selector.fallbacks %}{{ fb | by_value }}{% if not loop.last %}, {% endif %}{% endfor %}], lambda e: e.click())
 {% elif step.action.value == "type" %}
-    _on_element(driver, {{ step.selector | by_value }}, [{% for fb in step.selector.fallbacks %}{{ fb | by_value }}{% if not loop.last %}, {% endif %}{% endfor %}], lambda e: e.send_keys(TEST_DATA[{{ step | data_key | py_str }}]))
+    _on_element(driver, {{ step.selector | by_value }}, [{% for fb in step.selector.fallbacks %}{{ fb | by_value }}{% if not loop.last %}, {% endif %}{% endfor %}], lambda e: e.send_keys({% if step.otp %}_one_time_code({{ step.env | py_str }}){% elif step.env %}_credential({{ step.env | py_str }}){% else %}TEST_DATA[{{ step | data_key | py_str }}]{% endif %}))
 {% elif step.action.value == "swipe" %}
 {% if model.platform.value == "ios" %}
     driver.execute_script("mobile: swipe", {"direction": {{ (step.direction or "up") | py_str }}})

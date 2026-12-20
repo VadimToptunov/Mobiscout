@@ -9,6 +9,7 @@
  */
 package mobiscout
 
+import android.widget.EditText
 import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.Espresso.pressBack
 import androidx.test.espresso.action.ViewActions.click
@@ -30,6 +31,13 @@ import androidx.test.espresso.matcher.ViewMatchers.withId
 import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.ext.junit.rules.ActivityScenarioRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.espresso.matcher.ViewMatchers.isAssignableFrom
+import androidx.test.espresso.matcher.ViewMatchers.withHint
+import androidx.test.espresso.matcher.ViewMatchers.withResourceName
+import androidx.test.platform.app.InstrumentationRegistry
+import org.hamcrest.Matchers.allOf
+import org.hamcrest.Matchers.anyOf
+import org.hamcrest.Matchers.containsString
 import org.hamcrest.Matchers.equalTo
 import org.junit.Rule
 import org.junit.Test
@@ -43,12 +51,55 @@ class LoginFlowTest {
     @get:Rule
     val scenarioRule = ActivityScenarioRule(MainActivity::class.java)
 
+    /**
+     * A sign-in value, passed when the tests run (an instrumentation argument): the kit never
+     * stores it. Not passed, the test fails here and names the argument to pass.
+     */
+    private fun credential(name: String): String =
+        InstrumentationRegistry.getArguments().getString(name)
+            ?: error("Pass $name: -Pandroid.testInstrumentationRunnerArguments.$name=... (the kit does not store it)")
+
+    /**
+     * The current one-time code for the authenticator secret passed as the argument [name]:
+     * the kit stores neither the secret nor a code.
+     */
+    private fun oneTimeCode(name: String): String = totp(credential(name), System.currentTimeMillis() / 1000L)
+
+    /** The current one-time code (RFC 6238: HMAC-SHA1, 30 s, 6 digits) for a base32 secret. */
+    private fun totp(base32Secret: String, epochSeconds: Long): String {
+        val key = java.io.ByteArrayOutputStream()
+        var buffer = 0
+        var bits = 0
+        for (c in base32Secret.uppercase(java.util.Locale.ROOT)) {
+            if (c.isWhitespace() || c == '=' || c == '-') continue
+            val v = ("ABCDEFGHIJKLMNOPQRSTUVWXYZ" + "234567").indexOf(c)
+            require(v >= 0) { "The one-time-code secret is not base32." }
+            buffer = ((buffer shl 5) or v) and 0xFFFF
+            bits += 5
+            if (bits >= 8) {
+                key.write((buffer shr (bits - 8)) and 0xFF)
+                bits -= 8
+            }
+        }
+        val mac = javax.crypto.Mac.getInstance("HmacSHA1")
+        mac.init(javax.crypto.spec.SecretKeySpec(key.toByteArray(), "HmacSHA1"))
+        val h = mac.doFinal(java.nio.ByteBuffer.allocate(8).putLong(epochSeconds / 30).array())
+        val o = h[h.size - 1].toInt() and 0x0F
+        val code = ((h[o].toInt() and 0x7F) shl 24) or ((h[o + 1].toInt() and 0xFF) shl 16) or
+            ((h[o + 2].toInt() and 0xFF) shl 8) or (h[o + 3].toInt() and 0xFF)
+        return String.format(java.util.Locale.ROOT, "%06d", code % 1_000_000)
+    }
+
     @Test
     fun login() {
         // Open app
         // (app launched by ActivityScenarioRule above)
         // Enter email
         onView(withId(R.id.user_field)).perform(typeText("alice@example.com"), closeSoftKeyboard())
+        // Enter password
+        onView(withId(R.id.password_field)).perform(typeText(credential("MOBISCOUT_LOGIN_PASSWORD")), closeSoftKeyboard())
+        // Enter the one-time code
+        onView(withId(R.id.otp_field)).perform(typeText(oneTimeCode("MOBISCOUT_OTP_SECRET")), closeSoftKeyboard())
         // Tap login
         onView(withContentDescription("login_btn")).perform(click())
         // Wait for home

@@ -105,6 +105,13 @@ def phrase(step: Step, type_param: Optional[str] = None) -> str:
     a = step.action
     if a is ActionType.LAUNCH:
         return "the app is launched"
+    if a is ActionType.TYPE and step.otp:
+        # An authenticator gate: the code is computed from the secret's variable when it runs.
+        return f'I enter the one-time code from {step.env} into "{gherkin_quote(target_key(step.selector))}"'
+    if a is ActionType.TYPE and step.env:
+        # A sign-in value the kit reads from the environment at run time — only its name
+        # is written down. (Never an Examples column: a table cell would hold the value.)
+        return f'I enter the value of {step.env} into "{gherkin_quote(target_key(step.selector))}"'
     if a is ActionType.TYPE:
         # A <placeholder> is a Scenario-Outline column reference and must stay
         # literal; only a concrete typed value needs escaping.
@@ -180,7 +187,7 @@ def _param_name(target: str, used: set) -> str:
 def _type_outline(case: TestCase) -> Optional[List[str]]:
     """If the case fills a form, render it as a Scenario Outline whose typed
     values are Examples columns — the tester plugs their own data in the table."""
-    type_steps = [s for s in case.steps if s.action is ActionType.TYPE and s.selector is not None]
+    type_steps = [s for s in case.steps if s.action is ActionType.TYPE and s.selector is not None and not s.env]
     if not type_steps:
         return None
     used: set = set()

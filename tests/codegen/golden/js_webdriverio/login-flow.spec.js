@@ -88,6 +88,47 @@ async function settle() {
     }
 }
 
+// A sign-in value, read from the environment when the test runs: the kit never stores it.
+// Not set, the test fails here and names the variable to set.
+function credential(name) {
+    const value = process.env[name];
+    if (value === undefined) {
+        throw new Error(`Set ${name} to the test account's value (see the kit README); the kit does not store it.`);
+    }
+    return value;
+}
+
+// The current one-time code for the authenticator secret in the environment variable `name`:
+// the kit stores neither the secret nor a code.
+function oneTimeCode(name) {
+    return totp(credential(name), Date.now() / 1000);
+}
+
+// The current one-time code (RFC 6238: HMAC-SHA1, 30 s, 6 digits) for a base32 secret.
+function totp(base32Secret, epochSeconds) {
+    const key = [];
+    let buffer = 0;
+    let bits = 0;
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' + '234567';
+    for (const c of base32Secret.toUpperCase().replace(/[\s=-]/g, '')) {
+        const v = alphabet.indexOf(c);
+        if (v < 0) {
+            throw new Error('The one-time-code secret is not base32.');
+        }
+        buffer = ((buffer << 5) | v) & 0xffff;
+        bits += 5;
+        if (bits >= 8) {
+            key.push((buffer >> (bits - 8)) & 0xff);
+            bits -= 8;
+        }
+    }
+    const counter = Buffer.alloc(8);
+    counter.writeBigUInt64BE(BigInt(Math.floor(epochSeconds / 30)));
+    const h = require('crypto').createHmac('sha1', Buffer.from(key)).update(counter).digest();
+    const code = (h.readUInt32BE(h[h.length - 1] & 0x0f) & 0x7fffffff) % 1000000;
+    return String(code).padStart(6, '0');
+}
+
 // Reset app state before each test so cases stay independent — one WebdriverIO
 // session is shared across the file, so without this a test would inherit whatever
 // data an earlier test created (e.g. "list is empty" fails after a case that added a
@@ -112,6 +153,12 @@ describe('LoginFlow', () => {
         await driver.activateApp(APP_PACKAGE);
         // Enter email
         await (await find(['android=new UiSelector().resourceId("user_field")', '//input[1]'])).setValue('alice@example.com');
+        await settle();
+        // Enter password
+        await (await find(['android=new UiSelector().resourceId("password_field")'])).setValue(credential('MOBISCOUT_LOGIN_PASSWORD'));
+        await settle();
+        // Enter the one-time code
+        await (await find(['android=new UiSelector().resourceId("otp_field")'])).setValue(oneTimeCode('MOBISCOUT_OTP_SECRET'));
         await settle();
         // Tap login
         await (await find(['~login_btn'])).click();

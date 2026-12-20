@@ -62,6 +62,13 @@ mobiscout crawl --package com.example.app --login-user demo
 `--login-submit` sets the button label to tap ("Log in" by default). The crawl fills the
 first screen that has text fields, taps that button, and carries on.
 
+The kit does not store the credentials. A generated test that has to sign in reads
+`MOBISCOUT_LOGIN_USER` and `MOBISCOUT_LOGIN_PASSWORD` from the environment when it runs, and
+fails naming the variable when one is not set. The kit's README lists them under
+*Before you run*. A value the app shows back ("Signed in as demo") is left out of the kit's
+tests and reports, and with network capture on, `network.har` and the mocks built from it hold
+`<MOBISCOUT_LOGIN_PASSWORD>` (and so on) where the traffic held the value.
+
 ### Two-factor
 
 A one-time code is a **second** gate, passed after the password:
@@ -73,7 +80,9 @@ mobiscout crawl --package com.example.app --login-user demo --otp-submit Verify
 ```
 
 The code is computed on your machine from the secret — nothing is sent anywhere, and the
-secret is never written to the kit. Use a **test account**, not a real one.
+secret is never written to the kit. A generated test computes the code the same way, from
+`MOBISCOUT_OTP_SECRET` in its environment (Maestro flows cannot, and stop at the code screen).
+Use a **test account**, not a real one.
 
 The same fields are in the IDE plugin's *Generate Test Kit* dialog (Login username /
 password / 2FA secret), so this works the same way from Android Studio or IntelliJ.

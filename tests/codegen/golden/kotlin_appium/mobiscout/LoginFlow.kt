@@ -149,12 +149,57 @@ class LoginFlow {
         }
     }
 
+    /**
+     * A sign-in value, read from the environment when the test runs: the kit never stores it.
+     * Not set, the test fails here and names the variable to set.
+     */
+    private fun credential(name: String): String =
+        System.getenv(name)
+            ?: error("Set $name to the test account's value (see the kit README); the kit does not store it.")
+
+    /**
+     * The current one-time code for the authenticator secret in the environment variable
+     * [name]: the kit stores neither the secret nor a code.
+     */
+    private fun oneTimeCode(name: String): String = totp(credential(name), System.currentTimeMillis() / 1000L)
+
+    /** The current one-time code (RFC 6238: HMAC-SHA1, 30 s, 6 digits) for a base32 secret. */
+    private fun totp(base32Secret: String, epochSeconds: Long): String {
+        val key = java.io.ByteArrayOutputStream()
+        var buffer = 0
+        var bits = 0
+        for (c in base32Secret.uppercase(java.util.Locale.ROOT)) {
+            if (c.isWhitespace() || c == '=' || c == '-') continue
+            val v = ("ABCDEFGHIJKLMNOPQRSTUVWXYZ" + "234567").indexOf(c)
+            require(v >= 0) { "The one-time-code secret is not base32." }
+            buffer = ((buffer shl 5) or v) and 0xFFFF
+            bits += 5
+            if (bits >= 8) {
+                key.write((buffer shr (bits - 8)) and 0xFF)
+                bits -= 8
+            }
+        }
+        val mac = javax.crypto.Mac.getInstance("HmacSHA1")
+        mac.init(javax.crypto.spec.SecretKeySpec(key.toByteArray(), "HmacSHA1"))
+        val h = mac.doFinal(java.nio.ByteBuffer.allocate(8).putLong(epochSeconds / 30).array())
+        val o = h[h.size - 1].toInt() and 0x0F
+        val code = ((h[o].toInt() and 0x7F) shl 24) or ((h[o + 1].toInt() and 0xFF) shl 16) or
+            ((h[o + 2].toInt() and 0xFF) shl 8) or (h[o + 3].toInt() and 0xFF)
+        return String.format(java.util.Locale.ROOT, "%06d", code % 1_000_000)
+    }
+
     @Test
     fun login() {
         // Open app
         driver.activateApp("com.example.app")
         // Enter email
         onElement(AppiumBy.id("user_field"), arrayOf(AppiumBy.xpath("//input[1]"))) { it.sendKeys("alice@example.com") }
+        settle()
+        // Enter password
+        onElement(AppiumBy.id("password_field"), arrayOf()) { it.sendKeys(credential("MOBISCOUT_LOGIN_PASSWORD")) }
+        settle()
+        // Enter the one-time code
+        onElement(AppiumBy.id("otp_field"), arrayOf()) { it.sendKeys(oneTimeCode("MOBISCOUT_OTP_SECRET")) }
         settle()
         // Tap login
         onElement(AppiumBy.accessibilityId("login_btn"), arrayOf()) { it.click() }

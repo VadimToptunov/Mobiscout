@@ -148,9 +148,10 @@ class AdbCrawlerDriver:
             if proc.returncode != 0 and err:
                 raise CrawlerDriverError(f"adb {' '.join(args[:2])} failed: {err}")
             return proc.stdout
-        raise CrawlerDriverError(
-            f"adb command timed out after {self._retries + 1} attempt(s): {' '.join(args)}"
-        ) from last
+        # Never the text an `input text` typed: it is a waypoint's password, and this message
+        # lands in the crawl's stop reason (the kit README, the summary).
+        shown = " ".join(args[:3]) + " …" if args[1:3] == ("input", "text") else " ".join(args)
+        raise CrawlerDriverError(f"adb command timed out after {self._retries + 1} attempt(s): {shown}") from last
 
     def _try_run(self, *args: str) -> str:
         """Run an adb command whose failure the caller judges for itself — a dump we

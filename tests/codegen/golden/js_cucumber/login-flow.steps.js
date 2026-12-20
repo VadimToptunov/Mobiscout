@@ -13,6 +13,8 @@ const APP_PACKAGE = 'com.example.app';
 // Friendly target name -> ranked selectors (primary first, then fallbacks).
 const LOCATORS = {
     'user_field': ['android=new UiSelector().resourceId("user_field")', '//input[1]'],
+    'password_field': ['android=new UiSelector().resourceId("password_field")'],
+    'otp_field': ['android=new UiSelector().resourceId("otp_field")'],
     'login_btn': ['~login_btn'],
     'Welcome': ['android=new UiSelector().text("Welcome")'],
 };
@@ -106,6 +108,53 @@ Given('the app is launched', async () => {
 
 When('I enter {string} into {string}', async (text, target) => {
     await (await find(target)).setValue(text);
+    await settle();
+});
+
+// A sign-in value, read from the environment when the scenario runs: the kit never stores it.
+// Not set, the scenario fails here and names the variable to set.
+When('I enter the value of {word} into {string}', async (name, target) => {
+    const value = process.env[name];
+    if (value === undefined) {
+        throw new Error(`Set ${name} to the test account's value (see the kit README); the kit does not store it.`);
+    }
+    await (await find(target)).setValue(value);
+    await settle();
+});
+
+// The current one-time code (RFC 6238: HMAC-SHA1, 30 s, 6 digits) for a base32 secret.
+function totp(base32Secret, epochSeconds) {
+    const key = [];
+    let buffer = 0;
+    let bits = 0;
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' + '234567';
+    for (const c of base32Secret.toUpperCase().replace(/[\s=-]/g, '')) {
+        const v = alphabet.indexOf(c);
+        if (v < 0) {
+            throw new Error('The one-time-code secret is not base32.');
+        }
+        buffer = ((buffer << 5) | v) & 0xffff;
+        bits += 5;
+        if (bits >= 8) {
+            key.push((buffer >> (bits - 8)) & 0xff);
+            bits -= 8;
+        }
+    }
+    const counter = Buffer.alloc(8);
+    counter.writeBigUInt64BE(BigInt(Math.floor(epochSeconds / 30)));
+    const h = require('crypto').createHmac('sha1', Buffer.from(key)).update(counter).digest();
+    const code = (h.readUInt32BE(h[h.length - 1] & 0x0f) & 0x7fffffff) % 1000000;
+    return String(code).padStart(6, '0');
+}
+
+// The current one-time code for the authenticator secret in the environment variable `name`:
+// the kit stores neither the secret nor a code. Not set, the scenario fails here and names it.
+When('I enter the one-time code from {word} into {string}', async (name, target) => {
+    const secret = process.env[name];
+    if (secret === undefined) {
+        throw new Error(`Set ${name} to the test account's value (see the kit README); the kit does not store it.`);
+    }
+    await (await find(target)).setValue(totp(secret, Date.now() / 1000));
     await settle();
 });
 
