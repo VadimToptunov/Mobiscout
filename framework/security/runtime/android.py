@@ -4,9 +4,11 @@ from pathlib import Path
 from typing import ClassVar, List
 
 from framework.security.runtime.base import (
+    FRIDA_NAME_MATCH,
     BaseProtectionAnalyzer,
     ProtectionCategory,
     ProtectionAnalysis,
+    Signal,
 )
 
 
@@ -19,84 +21,101 @@ class AndroidProtectionAnalyzer(BaseProtectionAnalyzer):
 
     EXTENSIONS: ClassVar[List[str]] = [".java", ".kt", ".xml", ".smali"]
 
+    # Patterns are case-sensitive and matched in code only (comments removed), except the
+    # ``config=True`` ones, which are matched in XML. Evidence is an API, a library, or a literal
+    # a check needs (an su path, a Frida artifact name); ``weak=True`` marks a hint — a method
+    # name whose body is unseen, a bare word, a generic API — that is reported but not scored.
+
     # Root detection patterns
     ROOT_DETECTION_PATTERNS = {
-        # Binary checks
-        r"/system/bin/su": ("su binary check", "easy"),
-        r"/system/xbin/su": ("su binary check", "easy"),
-        r"/sbin/su": ("su binary check", "easy"),
-        r"which su": ("su path check", "easy"),
-        # Package checks
-        r"com\.noshufou\.android\.su": ("SuperSU package", "moderate"),
-        r"com\.thirdparty\.superuser": ("Superuser package", "moderate"),
-        r"eu\.chainfire\.supersu": ("SuperSU package", "moderate"),
-        r"com\.koushikdutta\.superuser": ("Superuser package", "moderate"),
-        r"com\.topjohnwu\.magisk": ("Magisk package", "moderate"),
-        # Method patterns
-        r"isRooted|checkRoot|detectRoot": ("Root detection method", "moderate"),
-        r"RootBeer|RootChecker": ("Root detection library", "hard"),
-        r"SafetyNet": ("SafetyNet attestation", "hard"),
-        # File checks
-        r"/system/app/Superuser": ("Superuser app check", "easy"),
-        r"/data/local/bin/su": ("Local su check", "easy"),
+        r'"(?:/system(?:/bin|/xbin|/sd/xbin|/bin/failsafe)?|/sbin|/su/bin|/vendor/bin|/data/local(?:/bin|/xbin)?)/su"': (
+            Signal("su binary path check", "easy")
+        ),
+        r'"which",\s*"su"|"which su"': Signal("su lookup via which", "easy"),
+        r'"/system/app/Superuser\.apk"': Signal("Superuser app check", "easy"),
+        r'"(?:com\.noshufou\.android\.su|com\.thirdparty\.superuser|eu\.chainfire\.supersu'
+        r"|com\.koushikdutta\.superuser|com\.topjohnwu\.magisk)": Signal("Root manager package check", "moderate"),
+        r'"test-keys"': Signal("test-keys build tag check", "easy"),
+        r"\bRootBeer\b": Signal("RootBeer root detection library", "hard"),
+        r"\bSafetyNet\.getClient\b|\bSafetyNetClient\b": Signal("SafetyNet attestation API", "hard"),
+        r"\bIntegrityManagerFactory\b|\bStandardIntegrityManager\b": Signal("Play Integrity API", "hard"),
+        r"\b(?:isRooted|checkRoot|detectRoot|isDeviceRooted)\b": Signal(
+            "Root-check method name (body unseen)", "moderate", weak=True
+        ),
+        r"\bSafetyNet\b": Signal("SafetyNet mention", "hard", weak=True),
     }
 
     # Emulator detection patterns
+    _BUILD_PROP = r"\bBuild\.(?:FINGERPRINT|MODEL|MANUFACTURER|HARDWARE|PRODUCT|BRAND|DEVICE|BOARD)\b"
+    _EMULATOR_VALUE = (
+        r'"[^"]*(?:generic|goldfish|ranchu|vbox86|google_sdk|sdk_gphone|sdk_google|Emulator|Genymotion'
+        r'|Android SDK built for x86)[^"]*"'
+    )
     EMULATOR_DETECTION_PATTERNS = {
-        r"generic": ("Generic device check", "easy"),
-        r"goldfish": ("Goldfish check", "easy"),
-        r"vbox86": ("VirtualBox check", "moderate"),
-        r"genymotion": ("Genymotion check", "moderate"),
-        r"sdk_google": ("SDK image check", "easy"),
-        r"Andy|BlueStacks|Nox": ("Known emulator check", "moderate"),
-        r"isEmulator|detectEmulator": ("Emulator detection method", "moderate"),
-        r"Build\.FINGERPRINT": ("Fingerprint analysis", "moderate"),
-        r"Build\.HARDWARE": ("Hardware analysis", "moderate"),
-        r"/dev/qemu_pipe": ("QEMU pipe check", "hard"),
-        r"/dev/socket/qemud": ("QEMU socket check", "hard"),
+        f"{_BUILD_PROP}.*{_EMULATOR_VALUE}|{_EMULATOR_VALUE}.*{_BUILD_PROP}": Signal(
+            "Build property compared with an emulator value", "moderate"
+        ),
+        r'"/dev/(?:qemu_pipe|socket/qemud)"': Signal("QEMU device check", "hard"),
+        r'"(?:ro\.kernel\.qemu|init\.goldfish\.rc|/system/lib/libc_malloc_debug_qemu\.so)"': Signal(
+            "QEMU property/file check", "hard"
+        ),
+        r'"com\.(?:bluestacks|bignox)\.': Signal("Known emulator package check", "moderate"),
+        r"\bBuild\.(?:FINGERPRINT|HARDWARE)\b": Signal("Device property read", "moderate", weak=True),
+        r"\b(?:isEmulator|detectEmulator|isRunningOnEmulator)\b": Signal(
+            "Emulator-check method name (body unseen)", "moderate", weak=True
+        ),
     }
 
     # Debug detection patterns
     DEBUG_DETECTION_PATTERNS = {
-        r"Debug\.isDebuggerConnected": ("Debugger check", "easy"),
-        r"isDebuggerConnected": ("Debugger check", "easy"),
-        r"waitForDebugger": ("Debugger wait", "easy"),
-        r"android:debuggable": ("Debuggable flag", "easy"),
-        r"JDWP": ("JDWP detection", "moderate"),
-        r"/proc/self/status.*TracerPid": ("TracerPid check", "hard"),
-        r"ptrace": ("Ptrace detection", "hard"),
+        r"\bisDebuggerConnected\s*\(": Signal("Debugger check (Debug.isDebuggerConnected)", "easy"),
+        r"\bwaitingForDebugger\s*\(": Signal("Debugger check (Debug.waitingForDebugger)", "easy"),
+        r'"[^"]*TracerPid': Signal("TracerPid check (/proc/self/status)", "hard"),
+        r"\bptrace\s*\(": Signal("ptrace call", "hard"),
+        r"\bFLAG_DEBUGGABLE\b": Signal("Own debuggable-flag read (often a build switch)", "easy", weak=True),
+        r'\bJDWP\b|"[^"]*jdwp': Signal("JDWP mention", "moderate", weak=True),
     }
 
     # Frida/Hook detection patterns
     FRIDA_DETECTION_PATTERNS = {
-        r"frida": ("Frida string", "easy"),
-        r"libfrida": ("Frida library", "moderate"),
-        r"27042": ("Frida default port", "moderate"),
-        r"/data/local/tmp": ("Frida injection path", "moderate"),
-        r"xposed": ("Xposed detection", "moderate"),
-        r"de\.robv\.android\.xposed": ("Xposed package", "moderate"),
-        r"substrate": ("Substrate detection", "moderate"),
-        r"cydia\.substrate": ("Substrate package", "moderate"),
+        r'"[^"]*\b(?:frida-server|frida-agent|frida-gadget|frida-helper|libfrida|gum-js-loop|linjector'
+        r"|re\.frida\.server)": Signal("Frida artifact name check", "moderate"),
+        FRIDA_NAME_MATCH: Signal("Frida name matched in a string check", "easy"),
+        r"\b27042\b": Signal("Frida default port check", "moderate"),
+        r'"de\.robv\.android\.xposed|"[^"]*XposedBridge': Signal("Xposed class/package check", "moderate"),
+        r'"com\.saurik\.substrate': Signal("Substrate package check", "moderate"),
+        r"(?i)\bfrida\b": Signal("Frida word mention", "easy", weak=True),
+        r"(?i)\bxposed\b": Signal("Xposed word mention", "moderate", weak=True),
+        r"(?i)\bsubstrate\b": Signal("Substrate word mention", "moderate", weak=True),
+        r'"/proc/self/maps"': Signal("/proc/self/maps read", "moderate", weak=True),
     }
 
     # Tamper detection patterns
     TAMPER_DETECTION_PATTERNS = {
-        r"PackageManager\.GET_SIGNATURES": ("Signature check", "moderate"),
-        r"getSigningInfo": ("Signing info check", "moderate"),
-        r"checkSignature": ("Signature verification", "moderate"),
-        r"CRC32|checksum": ("Checksum verification", "hard"),
-        r"dexFile\.loadDex": ("DEX loading check", "hard"),
-        r"classes\.dex": ("DEX file check", "moderate"),
+        r"\bGET_SIGNATURES\b|\bGET_SIGNING_CERTIFICATES\b": Signal("App signature read", "moderate"),
+        r"\b(?:signingInfo|getSigningInfo)\b": Signal("Signing info check", "moderate"),
+        r"\b(?:checkSignatures|hasSigningCertificate)\s*\(": Signal("Signature verification", "moderate"),
+        r"\b(?:getInstallerPackageName|getInstallSourceInfo)\s*\(": Signal(
+            "Installer source read (also used for review/update prompts)", "moderate", weak=True
+        ),
+        r'"classes\.dex"': Signal("DEX file check", "moderate"),
+        r"\bIntegrityManagerFactory\b|\bStandardIntegrityManager\b": Signal("Play Integrity API", "hard"),
+        r"(?i)\bchecksum\b|\bCRC32\b": Signal("Checksum mention (of any data)", "hard", weak=True),
+        r"\.getCrc\s*\(": Signal("ZIP entry CRC read", "hard", weak=True),
     }
 
     # SSL Pinning patterns
     SSL_PINNING_PATTERNS = {
-        r"CertificatePinner": ("OkHttp pinning", "hard"),
-        r"TrustManagerFactory": ("Custom TrustManager", "moderate"),
-        r"X509TrustManager": ("Custom X509TrustManager", "moderate"),
-        r"checkServerTrusted": ("Server cert check", "moderate"),
-        r"network_security_config": ("Network security config", "hard"),
-        r"<pin-set": ("Pin set configuration", "hard"),
+        r"\bCertificatePinner\b": Signal("OkHttp pinning", "hard"),
+        r'"sha256/[A-Za-z0-9+/]{43}=': Signal("Pinned key hash", "hard"),
+        r"\bTrustKit\b": Signal("TrustKit pinning", "hard"),
+        r"<pin-set\b": Signal("Pin set in network security config", "hard", config=True),
+        r"\b(?:TrustManagerFactory|X509TrustManager|checkServerTrusted)\b": Signal(
+            "Custom TrustManager (not pinning by itself)", "moderate", weak=True
+        ),
+        r"network_security_config": Signal(
+            "Network security config (not pinning by itself)", "hard", weak=True, config=True
+        ),
     }
 
     def analyze_source(self, source_dir: Path) -> List[ProtectionAnalysis]:

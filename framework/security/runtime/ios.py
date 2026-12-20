@@ -4,9 +4,11 @@ from pathlib import Path
 from typing import ClassVar, List
 
 from framework.security.runtime.base import (
+    FRIDA_NAME_MATCH,
     BaseProtectionAnalyzer,
     ProtectionCategory,
     ProtectionAnalysis,
+    Signal,
 )
 
 
@@ -19,47 +21,62 @@ class IOSProtectionAnalyzer(BaseProtectionAnalyzer):
 
     EXTENSIONS: ClassVar[List[str]] = [".swift", ".m", ".h", ".plist"]
 
+    # Patterns are case-sensitive and matched in code only (comments removed), except the
+    # ``config=True`` ones, which are matched in plists. ``weak=True`` marks a hint that is
+    # reported but not scored (see the Android analyzer).
+
     # Jailbreak detection patterns
     JAILBREAK_DETECTION_PATTERNS = {
-        r"/Applications/Cydia\.app": ("Cydia app check", "easy"),
-        r"/Library/MobileSubstrate": ("Substrate check", "easy"),
-        r"/bin/bash": ("Bash shell check", "easy"),
-        r"/usr/sbin/sshd": ("SSH daemon check", "easy"),
-        r"/etc/apt": ("APT check", "easy"),
-        r"/private/var/lib/apt": ("APT lib check", "easy"),
-        r"cydia://": ("Cydia URL scheme", "moderate"),
-        r"isJailbroken": ("Jailbreak method", "moderate"),
-        r"canOpenURL.*cydia": ("Cydia URL check", "moderate"),
-        r"fileExistsAtPath.*cydia": ("Cydia file check", "moderate"),
-        r"fork\(\)": ("Fork check", "hard"),
-        r"sysctl.*P_TRACED": ("Sysctl trace check", "hard"),
+        r'"(?:/Applications/(?:Cydia|Sileo|Zebra|blackra1n|FakeCarrier|Icy|IntelliScreen|MxTube|RockApp'
+        r"|SBSettings|WinterBoard)\.app|/Library/MobileSubstrate|/bin/bash|/usr/sbin/sshd|/usr/bin/sshd"
+        r"|/usr/libexec/sftp-server|/etc/apt|/private/var/lib/apt|/private/var/lib/cydia|/var/lib/cydia"
+        r"|/private/var/stash|/private/var/jb|/var/jb)": Signal("Jailbreak file path check", "easy"),
+        r'"(?:cydia|sileo|zbra|undecimus|filza)://': Signal("Jailbreak app URL scheme check", "moderate"),
+        r'"/private/[^"]*[Jj]ailbreak': Signal("Write outside the sandbox check", "moderate"),
+        r"\bIOSSecuritySuite\.amIJailbroken|\bDTTJailbreakDetection\b": Signal("Jailbreak detection library", "hard"),
+        r"\bisJail[Bb]roken\b": Signal("Jailbreak-check method name (body unseen)", "moderate", weak=True),
+        r"\bfork\s*\(\s*\)": Signal("fork() call", "hard", weak=True),
+        r"(?i)\bcydia\b": Signal("Cydia mention", "moderate", weak=True),
     }
 
     # Debug detection patterns
     IOS_DEBUG_DETECTION_PATTERNS = {
-        r"sysctl.*P_TRACED": ("Sysctl trace check", "hard"),
-        r"ptrace": ("Ptrace detection", "hard"),
-        r"getppid": ("Parent PID check", "moderate"),
-        r"isBeingDebugged": ("Debug check method", "moderate"),
-        r"SIGSTOP": ("Signal handling", "hard"),
+        r"\bP_TRACED\b": Signal("sysctl P_TRACED check", "hard"),
+        r"\bPT_DENY_ATTACH\b": Signal("ptrace(PT_DENY_ATTACH)", "hard"),
+        r"\bptrace\s*\(": Signal("ptrace call", "hard"),
+        r"\bIOSSecuritySuite\.(?:amIDebugged|denyDebugger)": Signal("Debugger detection library", "moderate"),
+        r"\bgetppid\s*\(": Signal("Parent PID read", "moderate", weak=True),
+        r"\bisBeingDebugged\b": Signal("Debug-check method name (body unseen)", "moderate", weak=True),
+        r"\bSIGSTOP\b": Signal("SIGSTOP mention", "hard", weak=True),
     }
 
     # Frida detection patterns
     IOS_FRIDA_DETECTION_PATTERNS = {
-        r"frida": ("Frida string", "easy"),
-        r"27042": ("Frida default port", "moderate"),
-        r"_frida": ("Frida symbol", "moderate"),
-        r"gum-js-loop": ("Frida gadget", "hard"),
-        r"/usr/lib/frida": ("Frida library", "moderate"),
+        r'"[^"]*\b(?:frida-server|frida-agent|frida-gadget|FridaGadget|libfrida|gum-js-loop|re\.frida\.server)': (
+            Signal("Frida artifact name check", "moderate")
+        ),
+        r'"/usr/(?:lib|sbin)/frida': Signal("Frida file check", "moderate"),
+        FRIDA_NAME_MATCH: Signal("Frida name matched in a string check", "easy"),
+        r"\b27042\b": Signal("Frida default port check", "moderate"),
+        r"\bIOSSecuritySuite\.(?:amIReverseEngineered|amIRuntimeHooked)": Signal(
+            "Instrumentation detection library", "hard"
+        ),
+        r"(?i)\bfrida\b": Signal("Frida word mention", "easy", weak=True),
+        r"\b_dyld_get_image_name\b": Signal("Loaded-image enumeration", "moderate", weak=True),
     }
 
     # SSL Pinning patterns
     IOS_SSL_PINNING_PATTERNS = {
-        r"TrustKit": ("TrustKit library", "hard"),
-        r"Alamofire.*ServerTrustManager": ("Alamofire pinning", "hard"),
-        r"SecTrustEvaluate": ("SecTrust evaluation", "moderate"),
-        r"URLSession.*delegate": ("URLSession delegate", "moderate"),
-        r"NSAppTransportSecurity": ("ATS configuration", "moderate"),
+        r"\bTrustKit\b|\bkTSKPublicKeyHashes\b|\bTSKPinningValidator\b": Signal("TrustKit pinning", "hard"),
+        r"\b(?:PinnedCertificatesTrustEvaluator|PublicKeysTrustEvaluator)\b": Signal(
+            "Alamofire pinning evaluator", "hard"
+        ),
+        r"\b(?:SecTrustCopyPublicKey|SecTrustCopyKey|SecCertificateCopyData|SecTrustCopyCertificateChain"
+        r"|SecTrustGetCertificateAtIndex)\b": Signal("Server certificate/key extraction for comparison", "moderate"),
+        r"\bNSPinnedDomains\b": Signal("ATS pinned domains", "hard", config=True),
+        r"\bSecTrustEvaluate(?:WithError)?\b|\bserverTrust\b": Signal(
+            "Server trust evaluation (not pinning by itself)", "moderate", weak=True
+        ),
     }
 
     def analyze_source(self, source_dir: Path) -> List[ProtectionAnalysis]:
