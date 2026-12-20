@@ -469,6 +469,14 @@ def _is_build_stamp(label: str) -> bool:
     return bool(versions) and not others and any(t in _STAMP_ENVS for t in tokens)
 
 
+def _is_build_badge(e: CrawlElement) -> bool:
+    """Whether ``e`` is a build badge (``build.badge``, ``sandbox · 1.0 · clean``): app-wide
+    decoration however few screens the crawl saw — never a screen's name, never a control."""
+    return bool(_BADGE_ID.search((e.resource_id or "").strip())) or _is_build_stamp(
+        (e.content_desc or e.text or "").strip()
+    )
+
+
 def _is_universal_chrome(e: CrawlElement) -> bool:
     """Whether ``e`` is on every screen (see ``_FRAMEWORK_IDS``), so asserting it can never
     tell one screen from another."""
@@ -479,8 +487,7 @@ def _is_universal_chrome(e: CrawlElement) -> bool:
         or e.class_name.removeprefix("XCUIElementType") in _FRAMEWORK_CLASSES
         or _is_back_id(rid)
         or label.lower() in _BACK_LABELS
-        or bool(_BADGE_ID.search(rid))
-        or _is_build_stamp(label)
+        or _is_build_badge(e)
     )
 
 
@@ -766,12 +773,14 @@ def _title_element(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> O
     sentence); a title-like text (short, not a sentence, not a value — see
     :func:`_looks_like_data`) is the identity a human would read. First good candidate
     wins — headers come first. Only the screen's own text is a candidate (:func:`_own`):
-    not the app-bar title every screen shows, nor the header of a screen underneath."""
+    not the app-bar title every screen shows, nor the header of a screen underneath, nor what
+    every screen shows (:func:`_is_universal_chrome`) — a build badge above the heading, on too
+    few of the crawl's screens to count as its chrome, still names none of them."""
     from framework.crawler.classify import classify
 
     own = _own(owned, chrome)
     for e in owned:
-        if classify(e)[0] != "text":
+        if classify(e)[0] != "text" or _is_universal_chrome(e):
             continue
         text = (e.text or "").strip()
         if (
@@ -809,7 +818,13 @@ def _screen_title(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> st
     own = _own(owned, chrome)
     for e in owned:
         label = (e.label or "").strip()
-        if classify(e)[0] in _MEANINGFUL_TYPES and label and not _looks_verbose(label) and own(e):
+        if (
+            classify(e)[0] in _MEANINGFUL_TYPES
+            and label
+            and not _looks_verbose(label)
+            and own(e)
+            and not _is_universal_chrome(e)
+        ):
             return label
     return ""
 
@@ -827,13 +842,30 @@ def _unique(name: str, used: set) -> str:
 def _significant(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> List[CrawlElement]:
     """The elements worth a state assertion: one title landmark (so the screen is
     identifiable) plus the actionable elements — not every label, and nothing that would be
-    shown on another screen just the same (:func:`_assertable`)."""
+    shown on another screen just the same (:func:`_assertable`). A Compose tappable — a
+    clickable container with a test tag and its label on a child — classifies as generic, yet
+    it is the control: the bell, an account card, a quick action. Real controls come first
+    under the cap; such tappables fill what is left of it. A data row is no such tappable: one
+    of many sharing an id (a list's rows) or tagged with a record key (``activity.txn_8f3a2c91``)
+    — a check on it pins one account's data, and an empty list fails it."""
     from framework.crawler.classify import classify
 
     assertable = _assertable(owned, chrome)
     landmark = _title_element(owned, chrome)  # a real title, not the first (maybe paragraph) text
-    actionable = [e for e in owned if classify(e)[0] in _MEANINGFUL_TYPES and assertable(e)]
-    return ([landmark] if landmark and assertable(landmark) else []) + actionable[:_MAX_SCREEN_ELEMENTS]
+    ids = Counter((e.resource_id or "").strip() for e in owned)
+    tagged = {
+        id(e)
+        for e in _controls(owned)
+        if e.resource_id
+        and ids[e.resource_id.strip()] == 1
+        and not re.search(r"\d{2,}", re.split(r"[./:]", e.resource_id)[-1])
+    }
+    real = [e for e in owned if classify(e)[0] in _MEANINGFUL_TYPES and assertable(e)][:_MAX_SCREEN_ELEMENTS]
+    rest = _MAX_SCREEN_ELEMENTS - len(real)
+    tappables = [e for e in owned if classify(e)[0] == "generic" and id(e) in tagged and assertable(e)][:rest]
+    chosen = {id(e) for e in real + tappables}
+    controls = [e for e in owned if id(e) in chosen]  # in screen order
+    return ([landmark] if landmark and assertable(landmark) else []) + controls
 
 
 def _value_elements(owned: List[CrawlElement]) -> List[CrawlElement]:
