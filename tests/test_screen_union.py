@@ -322,10 +322,13 @@ def test_detail_screens_with_one_layout_but_different_titles_stay_apart():
     assert any("different titles (About / Terms)" in line for line in analysis.report)
 
 
-def test_flow_steps_under_one_root_whose_controls_are_rows_or_keys_stay_apart():
+@pytest.mark.parametrize("balances", [False, True])
+def test_flow_steps_under_one_root_whose_controls_are_rows_or_keys_stay_apart(balances):
     # Step 1 picks an account (rows account.a0-a2), step 2 types an amount on a keypad of its own
     # (keys key.k0-k9, no text field). Rows and keys normalize to one id each, so both steps
-    # offer Continue and their own instances: the steps offer different choices.
+    # offer Continue and their own instances: the steps offer different choices. Rows that show
+    # balances are no choices, so step 1 offers only Continue, which step 2 offers too; the two
+    # steps still list different rows, with or without the tap between them.
     def step(n, *body):
         return [
             _root("transfer.root"),
@@ -335,8 +338,11 @@ def test_flow_steps_under_one_root_whose_controls_are_rows_or_keys_stay_apart():
             _btn("transfer.continue", "Continue", (0, 2000, 1080, 2100)),
         ]
 
+    def label(i):
+        return f"EUR Main {i} · €1,234.5{i}" if balances else f"EUR Main {i}"
+
     accounts = step(
-        1, *[_btn(f"transfer.account.a{i}", f"EUR Main {i}", (0, 300 + i * 160, 1080, 440 + i * 160)) for i in range(3)]
+        1, *[_btn(f"transfer.account.a{i}", label(i), (0, 300 + i * 160, 1080, 440 + i * 160)) for i in range(3)]
     )
     keys = [_btn(f"transfer.key.k{d}", str(d), (0, 500 + d * 100, 1080, 590 + d * 100)) for d in range(10)]
     amount = step(2, _el("0.00", rid="transfer.amount", bounds=(0, 300, 1080, 450)), *keys)
@@ -345,15 +351,119 @@ def test_flow_steps_under_one_root_whose_controls_are_rows_or_keys_stay_apart():
         _el("Home", bounds=(40, 60, 600, 140)),
         _btn("home.send", "Send money", (0, 400, 1080, 500)),
     ]
+    for edges in ([("home", home[2], "accounts"), ("accounts", accounts[3], "amount")], []):
+        result = _result(
+            ("home", home), ("accounts", accounts), ("amount", amount), edges=edges, back=[("amount", "accounts")]
+        )
+        analysis = analyze(result, PKG)
+        assert [g.members for g in analysis.groups] == [["home"], ["accounts"], ["amount"]]
+        assert not any(line.startswith("joined") for line in analysis.report)
+
+
+@pytest.mark.parametrize("shared", ["close", "progress"])
+def test_a_pick_step_and_the_review_it_leads_to_under_one_root_stay_apart(shared):
+    # Step 1 picks a biller from rows, step 2 reviews the bill. Both offer only what the flow
+    # shares (Close or a progress line, one CTA id relabelled "Pay now"), so the review's choices
+    # are a subset of the pick's and the jaccard passes. Tapping a row led to a state that lists
+    # none of those rows: picking a row went somewhere.
+    top = (
+        _el(rid="paybill.close", desc="Close", clk=True, bounds=(0, 60, 120, 140), cls="android.widget.ImageButton")
+        if shared == "close"
+        else _el("Step 1", rid="paybill.progress", bounds=(0, 60, 120, 140))
+    )
+
+    def step(n, *body):
+        return [
+            _root("paybill.root"),
+            top,
+            _el("Pay a bill", bounds=(140, 60, 600, 140)),
+            *body,
+            _btn("paybill.continue", "Continue" if n == 1 else "Pay now", (0, 2000, 1080, 2100)),
+        ]
+
+    names = ["Electricity Co", "Water Ltd", "Telecom"]
+    billers = step(
+        1,
+        *[_btn(f"paybill.biller.b{i}", name, (0, 300 + i * 160, 1080, 440 + i * 160)) for i, name in enumerate(names)],
+    )
+    review = step(
+        2,
+        _el("Electricity Co", rid="paybill.summary.biller", bounds=(500, 300, 1040, 360)),
+        _el("€42.10", rid="paybill.summary.amount", bounds=(500, 380, 1040, 440)),
+    )
+    home = [
+        _root("home.root"),
+        _el("Home", bounds=(40, 60, 600, 140)),
+        _btn("home.pay", "Pay bills", (0, 400, 1080, 500)),
+    ]
     result = _result(
         ("home", home),
-        ("accounts", accounts),
-        ("amount", amount),
-        edges=[("home", home[2], "accounts"), ("accounts", accounts[3], "amount")],
-        back=[("amount", "accounts")],
+        ("billers", billers),
+        ("review", review),
+        edges=[("home", home[2], "billers"), ("billers", billers[3], "review")],
+        back=[("review", "billers")],
     )
     analysis = analyze(result, PKG)
-    assert [g.members for g in analysis.groups] == [["home"], ["accounts"], ["amount"]]
+    assert [g.members for g in analysis.groups] == [["home"], ["billers"], ["review"]]
+    assert any("a tap on a row of one went to the other" in line for line in analysis.report)
+
+
+def test_tabs_under_one_host_root_stay_apart():
+    # A host tagged tabs.root holds every tab, and the app bar reads "MyBank" on each: one anchor,
+    # one title. Activity's rows show amounts, so it offers only the tab bar, a subset of every
+    # other tab's choices. Each tab swaps the content and its own actions: different screens.
+    def tabs(*body):
+        return [
+            _root("tabs.root"),
+            _el("MyBank", bounds=(40, 60, 600, 140)),
+            *body,
+            _btn("tabs.home", "Home", (0, 2050, 360, 2220)),
+            _btn("tabs.activity", "Activity", (360, 2050, 720, 2220)),
+            _btn("tabs.profile", "Profile", (720, 2050, 1080, 2220)),
+        ]
+
+    home = tabs(
+        _el("Total balance", bounds=(40, 200, 600, 260)),
+        _el("€1,234.56", rid="home.balance", bounds=(40, 270, 600, 360)),
+        _btn("home.send", "Send", (40, 400, 520, 500)),
+        _btn("home.card", "My card", (560, 400, 1040, 500)),
+    )
+    activity = tabs(
+        _el("Recent activity", rid="activity.header", bounds=(40, 200, 600, 260)),
+        _el("-€532.10", rid="activity.total", bounds=(40, 270, 600, 330)),
+        _el(rid="activity.chart", bounds=(40, 340, 1040, 600), cls="android.widget.ImageView"),
+        *[_btn(f"activity.row.t{i:02d}", f"Coffee €3.{i}0", (0, 620 + i * 150, 1080, 760 + i * 150)) for i in range(8)],
+    )
+    profile = tabs(
+        _el("Jane Doe", rid="profile.name", bounds=(40, 200, 600, 260)),
+        _btn("profile.settings", "Settings", (40, 300, 1040, 400)),
+        _btn("profile.logout", "Log out", (40, 420, 1040, 520)),
+    )
+    pushed = {
+        name: [
+            _el(name.title(), bounds=(40, 60, 600, 140)),
+            _btn(f"{name}.a", "A", (0, 400, 1080, 500)),
+            _btn(f"{name}.b", "B", (0, 600, 1080, 700)),
+        ]
+        for name in ("send", "card", "settings", "tx")
+    }
+    result = _result(
+        ("home", home),
+        ("activity", activity),
+        ("profile", profile),
+        *pushed.items(),
+        edges=[
+            ("home", home[-2], "activity"),
+            ("activity", activity[-1], "profile"),
+            ("home", home[4], "send"),
+            ("home", home[5], "card"),
+            ("profile", profile[3], "settings"),
+            ("activity", activity[6], "tx"),
+        ],
+        back=[("send", "home"), ("card", "home"), ("settings", "profile"), ("tx", "activity")],
+    )
+    analysis = analyze(result, PKG)
+    assert [g.members for g in analysis.groups] == [[fp] for fp in result.screens]
     assert not any(line.startswith("joined") for line in analysis.report)
 
 
@@ -796,6 +906,34 @@ def test_an_idless_probe_that_advances_to_a_step_with_as_many_fields_does_not_jo
     result = _result(("step1", step1), ("step2", step2), edges=[("step1", step1[-1], "step2", "probe")])
     analysis = analyze(result, PKG)
     assert [g.members for g in analysis.groups] == [["step1"], ["step2"]]
+    assert not any(line.startswith("joined") for line in analysis.report)
+
+
+@pytest.mark.parametrize("step", ["email-to-password", "phone-to-code"])
+def test_an_idless_probe_that_advances_to_a_masked_or_empty_field_does_not_join_it(step):
+    # The invalid submit wrongly went on: an email-first sign-in to its password step, or a phone
+    # step to a code step whose field shows no placeholder. Each keeps the heading, the button and
+    # one field, and adds a link. A masked field where an email was asked for is another field,
+    # and so is an empty one where a hint was: a field cleared after a failed submit shows its
+    # hint again.
+    title = "Sign in" if step == "email-to-password" else "Verify your phone"
+    hint, link = ("Email", "Forgot password?") if step == "email-to-password" else ("Phone number", "Resend code")
+    second = _field(text="Password" if step == "email-to-password" else "", bounds=(0, 400, 1080, 500))
+    second.password = step == "email-to-password"
+    before = [
+        _el(title, bounds=(0, 150, 1080, 250)),
+        _field(text=hint, bounds=(0, 400, 1080, 500)),
+        _btn("", "Continue", (0, 800, 1080, 900)),
+    ]
+    after = [
+        _el(title, bounds=(0, 150, 1080, 250)),
+        second,
+        _btn("", link, (600, 520, 1080, 580)),
+        _btn("", "Continue", (0, 800, 1080, 900)),
+    ]
+    result = _result(("before", before), ("after", after), edges=[("before", before[-1], "after", "probe")])
+    analysis = analyze(result, PKG)
+    assert [g.members for g in analysis.groups] == [["before"], ["after"]]
     assert not any(line.startswith("joined") for line in analysis.report)
 
 

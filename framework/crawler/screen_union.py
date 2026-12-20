@@ -190,10 +190,12 @@ def _label_shape(own: List[CrawlElement]) -> FrozenSet[Tuple[str, object]]:
 
 
 def _probe_typed(before: _State, after: _State) -> bool:
-    """Whether each field of an id-less form after a probe shows what it showed before, what the
-    probe types into such a field (``form_values._invalid_value``), nothing, or a mask. Fields
-    are matched by their order. A next step that shows as many fields shows its own hints in
-    them, which the probe never typed."""
+    """Whether each field of an id-less form after a probe is the field it was — masked or not
+    alike — and shows what it showed before, what the probe types into such a field
+    (``form_values._invalid_value``), or a mask. Fields are matched by their order. A next step
+    that shows as many fields shows its own hints in them, which the probe never typed, or a
+    masked field where the step before asked for an email, or an empty field where it showed a
+    hint: a field cleared after a failed submit shows its hint again."""
     from framework.crawler.classify import classify
 
     def inputs(state: _State) -> List[CrawlElement]:
@@ -201,7 +203,11 @@ def _probe_typed(before: _State, after: _State) -> bool:
 
     for old, new in zip(inputs(before), inputs(after)):
         text = (new.text or "").strip()
-        if not (text in ("", (old.text or "").strip(), _invalid_value(old)) or new.password or set(text) <= _MASK):
+        if old.password != new.password:
+            return False
+        if not (
+            text in ((old.text or "").strip(), _invalid_value(old)) or new.password or (text and set(text) <= _MASK)
+        ):
             return False
     return True
 
@@ -234,6 +240,43 @@ def _state(screen: CrawlScreen, app_package: str, chrome: Chrome) -> _State:
         choices=_choices(owned),
         described=_described(own),
     )
+
+
+def _rows(ids: FrozenSet[str]) -> FrozenSet[str]:
+    """The normalized ids that name an instance of a kind (``account.*``, ``key.*``): rows."""
+    return frozenset(rid for rid in ids if rid.endswith("*"))
+
+
+def _same_screen_under_root(a: _State, b: _State) -> bool:
+    """Whether two states under one root can be one screen by what they list and offer: one
+    lists the other's rows (``account.*`` and ``key.*`` are two lists, not two states of one), and
+    one offers the other's choices — and the same ones when each also shows ids the other lacks,
+    rows aside. A list full, empty and searched adds or drops parts; a segment swaps its content
+    and offers the same segments; a tab under a host root swaps its content and its own actions.
+    A step that offers no choices of its own (rows that show values, only the flow's Continue) is
+    no evidence the other step is the same screen."""
+    rows_a, rows_b = _rows(a.shape), _rows(b.shape)
+    if not (rows_a <= rows_b or rows_b <= rows_a):
+        return False
+    if not (a.choices <= b.choices or b.choices <= a.choices):
+        return False
+    swapped = (a.shape - b.shape - rows_a) and (b.shape - a.shape - rows_b)
+    return not swapped or a.choices - _rows(a.choices) == b.choices - _rows(b.choices)
+
+
+def _row_taps(result: CrawlResult, states: Dict[str, _State]) -> Set[FrozenSet[str]]:
+    """Cannot-link pairs: a tap on a row of one state (``biller.*``) led to a state that lists no
+    row of that list. Picking a row went somewhere — the next step of a flow, a detail — where a
+    filter, a search or a toggle leaves the list in view."""
+    pairs: Set[FrozenSet[str]] = set()
+    for t in result.transitions:
+        if getattr(t, "kind", "tap") != "tap" or t.src not in states or t.dst not in states or t.src == t.dst:
+            continue
+        rid = t.element.resource_id if t.element is not None and _has_id(t.element) else ""
+        row = _normalize(rid) if rid else ""
+        if row.endswith("*") and not any(_normalize(e.resource_id) == row for e in states[t.dst].owned):
+            pairs.add(frozenset((t.src, t.dst)))
+    return pairs
 
 
 def _jaccard(a: FrozenSet[str], b: FrozenSet[str]) -> float:
@@ -320,10 +363,11 @@ def _links(result: CrawlResult, states: Dict[str, _State], chrome: Chrome) -> Li
     same way.
 
     * M1 anchor: one tag root (``transactions.root``), their other ids overlap (jaccard
-      >= 0.3), they show the same fields (radios, checkboxes, switches too), one offers the
-      other's choices (:func:`_choices`) and what one adds covers part of the screen, rows aside
-      (:func:`_over_part`) — a list full, empty and searched, never two steps of a wizard that
-      reuse one root and swap them, nor a page with no root of its own pushed over the list.
+      >= 0.3), they show the same fields (radios, checkboxes, switches too), list the same rows
+      and offer the same choices (:func:`_same_screen_under_root`, :func:`_choices`) and what one
+      adds covers part of the screen, rows aside (:func:`_over_part`) — a list full, empty and
+      searched, never two steps of a wizard that reuse one root and swap them, nor tabs under a
+      host root, nor a page with no root of its own pushed over the list.
     * M2 edge + variant: a direct probe, tap or back edge, both states' ids describe them
       (:func:`_described`), they show the same fields, and one is the other plus a few ids
       (``_variants``) over part of the screen (:func:`_over_part`), dropping no text
@@ -344,8 +388,12 @@ def _links(result: CrawlResult, states: Dict[str, _State], chrome: Chrome) -> Li
     for i, a in enumerate(fps):
         for b in fps[i + 1 :]:
             sa, sb = states[a], states[b]
-            nested = sa.choices <= sb.choices or sb.choices <= sa.choices
-            if sa.anchor is not None and sa.anchor == sb.anchor and sa.inputs == sb.inputs and nested:
+            if (
+                sa.anchor is not None
+                and sa.anchor == sb.anchor
+                and sa.inputs == sb.inputs
+                and _same_screen_under_root(sa, sb)
+            ):
                 rest = frozenset({_normalize(sa.anchor)})
                 overlap = _jaccard(sa.shape - rest, sb.shape - rest)
                 if overlap >= _ANCHOR_JACCARD and _over_part(sa, sb, count_rows=False):
@@ -375,8 +423,11 @@ def _links(result: CrawlResult, states: Dict[str, _State], chrome: Chrome) -> Li
 class _Components:
     """Union-find over fingerprints, each component carrying what the cannot-links compare."""
 
-    def __init__(self, states: Dict[str, _State], defects: Set[str], toolkits: Dict[str, str]) -> None:
+    def __init__(
+        self, states: Dict[str, _State], defects: Set[str], toolkits: Dict[str, str], apart: Set[FrozenSet[str]]
+    ) -> None:
         self.parent = {fp: fp for fp in states}
+        self.apart = apart
         self.anchors: Dict[str, Set[str]] = {fp: {s.anchor} if s.anchor else set() for fp, s in states.items()}
         self.titles = {fp: {s.title} - {""} for fp, s in states.items()}
         self.defect = {fp: fp in defects for fp in states}
@@ -391,10 +442,13 @@ class _Components:
 
     def veto(self, a: str, b: str) -> str:
         """Why the components of ``a`` and ``b`` must not join ('' when nothing forbids it): two
-        different anchors or own titles, a defect-only state, or webview against native."""
+        different anchors or own titles, a defect-only state, webview against native, or a tap on
+        a row of a member of one that went to a member of the other (:func:`_row_taps`)."""
         ra, rb = self.find(a), self.find(b)
         if self.defect[ra] or self.defect[rb]:
             return "a defect-only state is never merged"
+        if any({self.find(x) for x in pair} == {ra, rb} for pair in self.apart):
+            return "a tap on a row of one went to the other"
         if self.anchors[ra] and self.anchors[rb] and self.anchors[ra] != self.anchors[rb]:
             return f"different roots ({' / '.join(sorted(self.anchors[ra] | self.anchors[rb]))})"
         if self.titles[ra] and self.titles[rb] and self.titles[ra] != self.titles[rb]:
@@ -514,7 +568,7 @@ def analyze(result: CrawlResult, app_package: str, chrome: Optional[Chrome] = No
         label = states[fp].title or states[fp].anchor or ""
         return f"{label} [{fp[:8]}]" if label else f"[{fp[:8]}]"
 
-    components = _Components(states, _defect_screens(result), toolkits)
+    components = _Components(states, _defect_screens(result), toolkits, _row_taps(result, states))
     for rule, a, b, why in _links(result, states, chrome):
         if components.find(a) == components.find(b):
             continue
