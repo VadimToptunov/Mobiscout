@@ -84,6 +84,31 @@ def test_exported_activity_without_entry_point_is_still_reported(tmp_path):
     ]
 
 
+def test_launcher_activity_with_an_extra_open_filter_is_still_reported(tmp_path):
+    # The launcher filter does not excuse a second filter any app can send a custom action to.
+    manifest = tmp_path / "AndroidManifest.xml"
+    manifest.write_text(
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n'
+        '  <application android:allowBackup="false">\n'
+        '    <activity android:name=".Pay" android:exported="true">\n'
+        "      <intent-filter>\n"
+        '        <action android:name="android.intent.action.MAIN"/>\n'
+        '        <category android:name="android.intent.category.LAUNCHER"/>\n'
+        "      </intent-filter>\n"
+        "      <intent-filter>\n"
+        '        <action android:name="com.x.action.TRANSFER_FUNDS"/>\n'
+        '        <category android:name="android.intent.category.DEFAULT"/>\n'
+        "      </intent-filter>\n"
+        "    </activity>\n"
+        "  </application>\n"
+        "</manifest>\n",
+        encoding="utf-8",
+    )
+    assert _summary(AndroidManifestAnalyzer().analyze(manifest)) == [
+        (VulnerabilityType.INSECURE_DEEP_LINK, Severity.MEDIUM, 3, "Exported activity without permission")
+    ]
+
+
 def test_pinning_in_module_network_security_config_is_found():
     # The config sits at app/src/main/res/xml, not <scan root>/res/xml: from the project root,
     # the module dir and src/main alike it is found, so there is no "no pinning" finding.

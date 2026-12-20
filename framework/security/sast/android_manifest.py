@@ -58,15 +58,21 @@ def _attr_line(source: List[str], tag_line: int, attr: str) -> int:
 
 def _is_entry_point(component: ET.Element) -> bool:
     """Whether an activity is exported on purpose: the launcher (MAIN + LAUNCHER) or a BROWSABLE
-    deep-link target. Both must be exported to work, so "exported without permission" is no finding."""
-    for intent_filter in component.findall("intent-filter"):
+    deep-link target. Both must be exported to work, so "exported without permission" is no finding.
+    Only when EVERY intent-filter is such an entry point: any other filter (a custom action, a share
+    target) is still open to every app."""
+    intent_filters = component.findall("intent-filter")
+    if not intent_filters:
+        return False
+    for intent_filter in intent_filters:
         actions = {a.get(f"{_ANDROID}name") for a in intent_filter.findall("action")}
         categories = {c.get(f"{_ANDROID}name") for c in intent_filter.findall("category")}
         if "android.intent.category.BROWSABLE" in categories:
-            return True
+            continue
         if "android.intent.action.MAIN" in actions and "android.intent.category.LAUNCHER" in categories:
-            return True
-    return False
+            continue
+        return False
+    return True
 
 
 class AndroidManifestAnalyzer:
