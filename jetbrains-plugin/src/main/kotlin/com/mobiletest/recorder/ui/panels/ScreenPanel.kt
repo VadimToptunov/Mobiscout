@@ -310,7 +310,7 @@ class ScreenPanel(
                     val response = client?.call("session/start", params)
                     return response?.getResultOrThrow()?.get("session_id")?.asString
                 } catch (e: Exception) {
-                    lastStartError = e.message ?: e.toString()
+                    lastStartError = Notifier.userMessage(e)
                     return null
                 }
             }
@@ -374,7 +374,7 @@ class ScreenPanel(
                     val imageBytes = Base64.getDecoder().decode(base64Data)
                     ImageIO.read(ByteArrayInputStream(imageBytes))
                 } catch (e: Exception) {
-                    error = e.message ?: e.toString()
+                    error = Notifier.userMessage(e)
                     null
                 }
             }
@@ -412,7 +412,7 @@ class ScreenPanel(
                     Thread.sleep(POST_TAP_SETTLE_MS)
                     null
                 } catch (e: Exception) {
-                    e.message ?: e.toString()
+                    Notifier.userMessage(e)
                 }
             }
 

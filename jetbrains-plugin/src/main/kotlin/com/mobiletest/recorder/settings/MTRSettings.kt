@@ -38,6 +38,9 @@ class MTRSettings : PersistentStateComponent<MTRSettings.State> {
         var defaultSimulatorName: String = "",
         // Start the engine when the IDE opens.
         var daemonAutoStart: Boolean = true,
+        // Marketplace review prompt: complete kits generated so far, and whether we asked (once).
+        var kitSuccessCount: Int = 0,
+        var reviewAsked: Boolean = false,
     )
 
     // Platform.BOTH, Language.SWIFT, Language.GO and Language.TYPESCRIPT have no counterpart in
@@ -104,4 +107,12 @@ class MTRSettings : PersistentStateComponent<MTRSettings.State> {
     var daemonAutoStart: Boolean
         get() = myState.daemonAutoStart
         set(value) { myState.daemonAutoStart = value }
+
+    var kitSuccessCount: Int
+        get() = myState.kitSuccessCount
+        set(value) { myState.kitSuccessCount = value }
+
+    var reviewAsked: Boolean
+        get() = myState.reviewAsked
+        set(value) { myState.reviewAsked = value }
 }

@@ -3,12 +3,14 @@ package com.mobiletest.recorder.ui.panels
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.intellij.icons.AllIcons
+import com.intellij.notification.NotificationAction
 import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.ActionPlaces
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.DefaultActionGroup
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.fileChooser.FileChooser
 import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
 import com.intellij.openapi.project.Project
@@ -129,24 +131,60 @@ class DevicesPanel(
 
     fun refreshDevices() {
         (object : SwingWorker<JsonObject?, Void>() {
+            private var error: Exception? = null
+
             override fun doInBackground(): JsonObject? {
                 return try {
                     daemonService.listDevices("all")
                 } catch (e: Exception) {
+                    error = e
                     null
                 }
             }
             
             override fun done() {
                 val result = get()
-                if (result != null) {
-                    updateTable(result)
-                } else {
-                    Notifier.error(project, "Couldn't list devices", "Is the engine running?")
+                val failure = error
+                when {
+                    result != null -> updateTable(result)
+                    // null with no error: the engine isn't up — offer to start it right here.
+                    failure == null -> Notifier.error(
+                        project,
+                        "Devices",
+                        "The Mobiscout engine isn't running, so devices can't be listed.",
+                        startEngineAction(),
+                    )
+                    else -> Notifier.error(
+                        project,
+                        "Devices",
+                        "Couldn't list devices: ${Notifier.userMessage(failure)}",
+                        Notifier.showEngineLogAction(project),
+                    )
                 }
             }
         }).execute()
     }
+
+    /** Start the engine off the EDT, then list devices; a failed start says why. The tool
+     *  window's status dot follows via the service's state listener. */
+    private fun startEngineAction(): AnAction =
+        NotificationAction.createSimpleExpiring("Start engine") {
+            ApplicationManager.getApplication().executeOnPooledThread {
+                val started = daemonService.start()
+                ApplicationManager.getApplication().invokeLater {
+                    if (started) {
+                        refreshDevices()
+                    } else {
+                        Notifier.error(
+                            project,
+                            "Couldn't start the engine",
+                            daemonService.lastStartError ?: "The engine didn't start.",
+                            Notifier.showEngineLogAction(project),
+                        )
+                    }
+                }
+            }
+        }
     
     private fun updateTable(result: JsonObject) {
         tableModel.rowCount = 0
@@ -214,7 +252,7 @@ class DevicesPanel(
                 } catch (e: Exception) {
                     JsonObject().apply {
                         addProperty("ok", false)
-                        addProperty("detail", e.message ?: e.toString())
+                        addProperty("detail", Notifier.userMessage(e))
                     }
                 }
             }
@@ -296,8 +334,10 @@ class DevicesPanel(
 
     private fun startBoot(platform: String, target: String, label: String) {
         (object : SwingWorker<JsonObject?, Void>() {
+            private var error: String? = null
+
             override fun doInBackground(): JsonObject? =
-                try { daemonService.startDevice(platform, target) } catch (e: Exception) { null }
+                try { daemonService.startDevice(platform, target) } catch (e: Exception) { error = Notifier.userMessage(e); null }
 
             override fun done() {
                 val started = get()?.get("started")?.asBoolean ?: false
@@ -307,7 +347,7 @@ class DevicesPanel(
                     )
                     refreshDevices()
                 } else {
-                    val err = get()?.get("error")?.asString ?: "no response from the engine"
+                    val err = get()?.get("error")?.asString ?: error ?: "no response from the engine"
                     Notifier.error(project, "Boot device", "Couldn't boot $label: $err")
                 }
             }
@@ -324,14 +364,16 @@ class DevicesPanel(
         val deviceId = tableModel.getValueAt(row, 0)?.toString().orEmpty()
         val platform = tableModel.getValueAt(row, 2)?.toString().orEmpty().ifEmpty { "android" }
         (object : SwingWorker<JsonObject?, Void>() {
+            private var error: String? = null
+
             override fun doInBackground(): JsonObject? =
-                try { daemonService.stopDevice(platform, deviceId) } catch (e: Exception) { null }
+                try { daemonService.stopDevice(platform, deviceId) } catch (e: Exception) { error = Notifier.userMessage(e); null }
 
             override fun done() {
                 val stopped = get()?.get("stopped")?.asBoolean ?: false
                 if (stopped) refreshDevices()
                 else Notifier.error(
-                    project, "Shut down device", "Couldn't shut down $deviceId: ${get()?.get("error")?.asString ?: "no response"}"
+                    project, "Shut down device", "Couldn't shut down $deviceId: ${get()?.get("error")?.asString ?: error ?: "no response"}"
                 )
             }
         }).execute()
