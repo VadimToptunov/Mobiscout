@@ -22,6 +22,7 @@ import io
 import struct
 import textwrap
 import zipfile
+from pathlib import Path
 
 from framework.security import build_type
 from framework.security.advanced.base import RiskLevel
@@ -688,7 +689,9 @@ def test_a_key_in_test_code_is_judged_below_the_scanned_folder(tmp_path):
     _write(root / "app" / "src" / "test" / "java" / "Fixture.java", key)
     _write(root / "app" / "src" / "main" / "java" / "Fixture.java", key)
     keys = _by_type(SASTAnalyzer().analyze(root).findings, VT.HARDCODED_KEY)
-    assert sorted((f.file_path.split("/src/")[1].split("/")[0], f.severity) for f in keys) == [
+    # Path().parts, not "/": the analyzer reports native paths (backslashes on Windows).
+    source_set = [Path(f.file_path).parts[Path(f.file_path).parts.index("src") + 1] for f in keys]
+    assert sorted(zip(source_set, (f.severity for f in keys))) == [
         ("main", Severity.CRITICAL),
         ("test", Severity.LOW),
     ]
