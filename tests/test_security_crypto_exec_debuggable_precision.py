@@ -428,3 +428,178 @@ def test_a_release_signed_apk_is_high_even_with_a_debug_package_name(tmp_path):
     with zipfile.ZipFile(unsigned, "w") as z:
         z.writestr("classes.dex", b"dex\n")
     assert "debug application id" in build_type.apk_debug_reason(unsigned, manifest)
+
+
+# --------------------------------------------------------------------------- review follow-ups
+# Each case below was a true positive on master that the first version of this change lowered
+# or lost.
+
+
+def test_a_shell_fed_on_stdin_is_not_a_constant_command(tmp_path):
+    # The usual Android root-command pattern: start a bare shell, write the command to its stdin.
+    java = _write(
+        tmp_path / "Root.java",
+        """
+        class Root {
+            static void runAsRoot(String command) throws Exception {
+                Process p = Runtime.getRuntime().exec("su");
+                new DataOutputStream(p.getOutputStream()).writeBytes(command + "\\n");
+                Process q = new ProcessBuilder("sh").start();
+                Runtime.getRuntime().exec("su -c reboot");
+            }
+        }
+        """,
+    )
+    assert _commands(java) == [(3, Severity.HIGH), (5, Severity.HIGH), (6, Severity.LOW)]
+
+
+def test_a_command_variable_changed_or_shadowed_after_its_literal_is_not_constant(tmp_path):
+    java = _write(
+        tmp_path / "Exec.java",
+        """
+        class Exec {
+            void ping(String host) throws Exception {
+                String cmd = "ping -c 1 ";
+                cmd += host;
+                Runtime.getRuntime().exec(cmd);
+            }
+            void run(String command) throws Exception {
+                if (command == null) command = "ls";
+                Runtime.getRuntime().exec(command);
+            }
+            void clear() throws Exception {
+                String clearCmd = "logcat -c";
+                Runtime.getRuntime().exec(clearCmd);
+            }
+        }
+        """,
+    )
+    kt = _write(
+        tmp_path / "ExecKt.kt",
+        """
+        class ExecKt {
+            private val cmd = "id"
+            fun run(cmd: String) {
+                Runtime.getRuntime().exec(cmd)
+            }
+        }
+        """,
+    )
+    assert _commands(java) == [(5, Severity.HIGH), (9, Severity.HIGH), (13, Severity.LOW)]
+    assert _commands(kt) == [(4, Severity.HIGH)]
+
+
+def test_a_command_call_split_over_lines_reads_every_argument(tmp_path):
+    java = _write(
+        tmp_path / "Shell.java",
+        """
+        class Shell {
+            void shell(String userCommand) throws Exception {
+                new ProcessBuilder("sh", "-c",
+                        userCommand).start();
+                new ProcessBuilder("logcat",
+                        "-d").start();
+            }
+        }
+        """,
+    )
+    assert _commands(java) == [(3, Severity.HIGH), (5, Severity.LOW)]
+
+
+def test_python_app_code_and_secrets_in_a_mobile_repo_keep_their_severity(tmp_path):
+    # A Kivy app (main.py IS the app; one Java helper comes with it) and a backend next to the
+    # Android sources are not build tooling; a secret in a build script leaks all the same.
+    _write(tmp_path / "kivy" / "src" / "org" / "ex" / "Helper.java", "class Helper {}\n")
+    _write(
+        tmp_path / "kivy" / "main.py",
+        """
+        import os
+        def on_ping(host_input):
+            os.system("ping -c 1 " + host_input.text)
+            return eval(host_input.text)
+        """,
+    )
+    _mobile_project(tmp_path / "mono")
+    _write(tmp_path / "mono" / "backend" / "api.py", 'import os\nos.system("ping -c 1 " + input())\n')
+    _write(tmp_path / "mono" / "scripts" / "deploy.py", 'secret_key = "9f8e7d6c5b4a39281706f5e4d3c2b1a0"\n')
+
+    kivy = SASTAnalyzer().analyze(tmp_path / "kivy").findings
+    assert sorted((f.line_number, f.severity) for f in kivy if f.file_path.endswith("main.py")) == [
+        (3, Severity.HIGH),
+        (4, Severity.CRITICAL),
+    ]
+    mono = SASTAnalyzer().analyze(tmp_path / "mono").findings
+    assert [f.severity for f in mono if f.file_path.endswith("api.py")] == [Severity.HIGH]
+    [secret] = [f for f in mono if f.file_path.endswith("deploy.py")]
+    assert (secret.vulnerability_type, secret.severity) == (VT.HARDCODED_KEY, Severity.CRITICAL)
+
+
+def test_okio_cryptoswift_and_crypto_js_hashes_are_uses(tmp_path):
+    kt = _write(
+        tmp_path / "Hash.kt",
+        """
+        object Hash {
+            fun okioPassword(password: String) = password.encodeUtf8().md5().hex()
+            fun okioSha1Password(password: String) = password.encodeUtf8().sha1().hex()
+        }
+        """,
+    )
+    swift = _write(
+        tmp_path / "Auth.swift",
+        """
+        final class Auth {
+            func hashPassword(_ password: String) -> String {
+                return password.md5()
+            }
+            func legacyToken(_ token: String) -> String { token.sha1() }
+        }
+        """,
+    )
+    js = _write(
+        tmp_path / "auth.js",
+        """
+        import md5 from 'crypto-js/md5';
+        export function hashPassword(password) {
+          return md5(password).toString();
+        }
+        """,
+    )
+    assert _weak(_sast_file(kt)) == [(2, "MD5", Severity.HIGH), (3, "SHA1", Severity.HIGH)]
+    assert _weak(_sast_file(swift)) == [(3, "MD5", Severity.HIGH), (5, "SHA1", Severity.HIGH)]
+    assert _weak(_sast_file(js)) == [(1, "MD5", Severity.HIGH), (3, "MD5", Severity.HIGH)]
+
+
+def test_pins_passcodes_signatures_otps_sessions_and_key_derivation_are_security_uses(tmp_path):
+    uses = [
+        'fun hashPin(pin: String) = MessageDigest.getInstance("MD5").digest(pin.toByteArray())',
+        'fun hashPasscode(passcode: String) = MessageDigest.getInstance("MD5").digest(passcode.toByteArray())',
+        'fun hashUserPwd(userPwd: String) = MessageDigest.getInstance("SHA-1").digest(userPwd.toByteArray())',
+        'fun signRequest(body: String, apiKey: String) = MessageDigest.getInstance("MD5").digest(body + apiKey)',
+        'fun otpHash(otp: String) = MessageDigest.getInstance("SHA-1").digest(otp.toByteArray())',
+        'fun sessionId(userId: String) = MessageDigest.getInstance("MD5").digest(userId.toByteArray())',
+        'val hmacKey = MessageDigest.getInstance("MD5").digest(password.toByteArray())',
+    ]
+    kt = _write(tmp_path / "H.kt", "".join(use + "\n" * 8 for use in uses))
+    assert [severity for _line, _algo, severity in _weak(_sast_file(kt))] == [Severity.HIGH] * len(uses)
+
+    # The well-known SHA-1 key derivation: the SecretKeySpec is three lines below the digest.
+    java = _write(
+        tmp_path / "Aes.java",
+        """
+        class Aes {
+            static void setKey(final String myKey) throws Exception {
+                key = myKey.getBytes("UTF-8");
+                MessageDigest sha = MessageDigest.getInstance("SHA-1");
+                key = sha.digest(key);
+                key = Arrays.copyOf(key, 16);
+                secretKey = new SecretKeySpec(key, "AES");
+            }
+        }
+        """,
+    )
+    assert _weak(_sast_file(java)) == [(4, "SHA1", Severity.HIGH)]
+
+
+def test_des_in_ecb_mode_on_one_line_is_two_findings(tmp_path):
+    java = _write(tmp_path / "Cipherz.java", 'class C { Cipher a = Cipher.getInstance("DES/ECB/PKCS5Padding"); }\n')
+    assert _weak(_sast_file(java)) == [(1, "DES", Severity.HIGH), (1, "ECB", Severity.HIGH)]

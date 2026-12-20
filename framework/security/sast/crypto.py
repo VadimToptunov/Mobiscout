@@ -3,7 +3,7 @@
 import logging
 import re
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from framework.security import patterns
 from framework.security.sast._scan import regex_hits
@@ -53,10 +53,13 @@ class CryptoAnalyzer:
     # case-insensitive ``\bDES\b`` matched the French/Catalan "des" in every translated
     # strings.xml, and ``\bMD5\b`` a method or variable merely named ``md5``.
     ALGO_PATTERN_OVERRIDES = {
+        # ``.md5()`` / ``.sha1()`` with no argument: Okio ``ByteString.md5()``, CryptoSwift
+        # ``String.md5()``; ``'crypto-js/md5'``: the crypto-js per-hash module.
         "MD5": r"[\"']md5(?:with\w+)?[\"']|\bhashlib\.md5\b|\bhashes\.MD5\s*\(|\bInsecure\.MD5\b|\bMD5\.new\s*\("
-        r"|\bCryptoJS\.MD5\b|\bHashing\.md5\s*\(|\bDigestUtils\.md5\w*\s*\(",
+        r"|\bCryptoJS\.MD5\b|\bHashing\.md5\s*\(|\bDigestUtils\.md5\w*\s*\(|\.md5\s*\(\s*\)|[\"']crypto-js/md5[\"']",
         "SHA1": r"[\"']sha[-_]?1(?:with\w+)?[\"']|\bhashlib\.sha1\b|\bhashes\.SHA1\s*\(|\bInsecure\.SHA1\b"
-        r"|\bSHA1?\.new\s*\(|\bCryptoJS\.SHA1\b|\bHashing\.sha1\s*\(|\bDigestUtils\.sha1?(?:Hex)?\s*\(",
+        r"|\bSHA1?\.new\s*\(|\bCryptoJS\.SHA1\b|\bHashing\.sha1\s*\(|\bDigestUtils\.sha1?(?:Hex)?\s*\("
+        r"|\.sha1\s*\(\s*\)|[\"']crypto-js/sha1[\"']",
         "DES": r"[\"']des(?:/[^\"'\s]*)?[\"']|[\"']des-(?:cbc|ecb|cfb\d*|ofb)[\"']|\bDES\.new\s*\(|\bCryptoJS\.DES\b"
         r"|\bDESKeySpec\b",
         "3DES": r"[\"'](?:desede|tripledes|3des)(?:/[^\"'\s]*)?[\"']|[\"']des-ede3?(?:-\w+)?[\"']|\bDES3\.new\s*\("
@@ -73,10 +76,27 @@ class CryptoAnalyzer:
     # ETags, change detection), where MD5 / SHA1 are fine. They are high only next to a
     # password / signature / token / secret; otherwise low, "possible".
     _HASH_ALGOS = frozenset({"MD5", "SHA1", "CC_MD5", "CC_SHA1", "HmacSHA1", "HmacMD5"})
-    # Words that make a hash a security use, looked for on the use line and two lines around it.
-    _SECURITY_CONTEXT = re.compile(
-        r"\w*(?:passw|passphrase|\bpwd\b|secret|token|signature|\bsign(?:ed|er|ing)?\b|credential|"
-        r"\bauth(?:entic|oriz|_|\b)|with(?:rsa|dsa|ecdsa)\b|\bsalt)\w*",
+    # What makes a hash a security use, looked for in the words of each identifier (camelCase and
+    # snake_case parts, lowercased: ``userPwd`` -> user, pwd) on the use line and up to three lines
+    # around it (a key derivation's ``SecretKeySpec`` is often three lines below the digest).
+    _SECURITY_STEMS = ("passw", "passphrase", "passcode", "secret", "token", "signature", "credential")
+    _SECURITY_WORDS = frozenset({"pwd", "pin", "sign", "signed", "signer", "signing", "auth", "oauth", "salt", "otp"})
+    _SECURITY_PREFIXES = ("authentic", "authoriz", "salted")
+    _SECURITY_PAIRS = frozenset(
+        {("api", "key"), ("pass", "word"), ("private", "key"), ("session", "id"), ("session", "key")}
+        | {("with", "rsa"), ("with", "dsa"), ("with", "ecdsa")}
+    )
+    _IDENT = re.compile(r"\w+")
+    _IDENT_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
+    # An HMAC construct on the line (``HMAC<Insecure.SHA1>``, ``hmac.new(k, m, hashlib.sha1)``,
+    # ``Mac.getInstance``), not a mere ``hmacKey`` name.
+    _HMAC_USE = re.compile(
+        r"\bhmac(?:\.\w+)?\s*[<(]|createHmac|\bMac\.getInstance|\bkCCHmac|CryptoJS\.Hmac|[\"']hmac", re.IGNORECASE
+    )
+    # A hash function bound by a JS import (``import md5 from 'crypto-js/md5'``,
+    # ``const sha1 = require('sha1')``): calls to it use the hash, unlike a local helper named md5.
+    _HASH_IMPORT = re.compile(
+        r"(?:import\s+(\w+)\s+from|(?:const|let|var)\s+(\w+)\s*=\s*require\s*\()\s*[\"'](?:crypto-js/)?(md5|sha1)[\"']",
         re.IGNORECASE,
     )
     # Markup holds prose and configuration, not crypto calls (translated strings.xml, plists).
@@ -134,9 +154,10 @@ class CryptoAnalyzer:
         n_algo = len(meta)
         markup = Path(file_path).suffix.lower() in self._MARKUP_SUFFIXES
         lines = content.splitlines()
+        imported = self._imported_hash_calls(content, lines, meta)
         findings: List[SASTFinding] = []
         for i, line in enumerate(lines, 1):
-            line_hits = hits.get(i, ())
+            line_hits = set(hits.get(i, ())) | imported.get(i, set())
             lower_line = line.lower()
 
             # Weak algorithms. A match inside a comment, or in markup, is not a real use.
@@ -195,7 +216,7 @@ class CryptoAnalyzer:
         if algo not in cls._HASH_ALGOS:
             return finding
         name = "SHA1" if "SHA1" in algo else "MD5"
-        if "hmac" in line.lower():
+        if algo.startswith("Hmac") or cls._HMAC_USE.search(line):
             finding.severity = Severity.LOW
             finding.description = (
                 f"HMAC-{name}: still secure as a message authentication code ({name} collisions do not "
@@ -206,7 +227,7 @@ class CryptoAnalyzer:
             return finding
         context = None if "usedforsecurity=false" in line.lower() else cls._security_context(lines, line_number)
         if context:
-            finding.description = f"{desc}; used next to '{context.group()}', so it protects something"
+            finding.description = f"{desc}; used next to '{context}', so it protects something"
             finding.recommendation = (
                 "Use SHA-256 for signatures and tokens, and a password KDF (Argon2, scrypt, PBKDF2) for passwords"
             )
@@ -221,15 +242,43 @@ class CryptoAnalyzer:
         return finding
 
     @classmethod
-    def _security_context(cls, lines: List[str], line_number: int) -> "re.Match[str] | None":
-        """The security word (password, signature, token, ...) nearest the use: on its line,
-        then one line away, then two."""
-        for offset in (0, -1, 1, -2, 2):
+    def _security_context(cls, lines: List[str], line_number: int) -> Optional[str]:
+        """The identifier naming a password, signature, token, ... nearest the use: on its line,
+        then one line away, then two, then three."""
+        for offset in (0, -1, 1, -2, 2, -3, 3):
             index = line_number - 1 + offset
-            match = cls._SECURITY_CONTEXT.search(lines[index]) if 0 <= index < len(lines) else None
-            if match:
-                return match
+            idents: List[str] = cls._IDENT.findall(lines[index]) if 0 <= index < len(lines) else []
+            for ident in idents:
+                if cls._is_security_word(ident):
+                    return ident
         return None
+
+    @classmethod
+    def _is_security_word(cls, ident: str) -> bool:
+        """Whether identifier ``ident`` names a security value (see ``_SECURITY_WORDS``)."""
+        words = [w.lower() for w in cls._IDENT_WORD.findall(ident)]
+        return (
+            any(stem in w for w in words for stem in cls._SECURITY_STEMS)
+            or any(w in cls._SECURITY_WORDS or w.startswith(cls._SECURITY_PREFIXES) for w in words)
+            or any(pair in cls._SECURITY_PAIRS for pair in zip(words, words[1:]))
+        )
+
+    @classmethod
+    def _imported_hash_calls(cls, content: str, lines: List[str], meta: List[tuple]) -> Dict[int, set]:
+        """``{line: {algo rule index}}`` for calls to a hash function a JS import binds."""
+        if not cls._HASH_IMPORT.search(content):
+            return {}
+        index = {algo: ai for ai, (algo, _cwe, _desc) in enumerate(meta)}
+        calls = [
+            (re.compile(rf"(?<![\w.$]){m.group(1) or m.group(2)}\s*\("), index[m.group(3).upper()])
+            for m in cls._HASH_IMPORT.finditer(content)
+        ]
+        out: Dict[int, set] = {}
+        for i, line in enumerate(lines, 1):
+            for call, ai in calls:
+                if call.search(line):
+                    out.setdefault(i, set()).add(ai)
+        return out
 
     @staticmethod
     def _hardcoded_key(file_path: str, line_number: int, line: str) -> SASTFinding:

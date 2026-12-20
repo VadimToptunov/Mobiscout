@@ -11,6 +11,7 @@ from framework.security.sast.base import (
     Severity,
     SASTFinding,
     SASTResult,
+    VulnerabilityType,
     default_severity_and_cwe,
 )
 
@@ -80,8 +81,15 @@ def _language_accepts(path: Path, language: str) -> bool:
 
 
 _SEVERITY_RANK = {Severity.INFO: 0, Severity.LOW: 1, Severity.MEDIUM: 2, Severity.HIGH: 3, Severity.CRITICAL: 4}
-# A mobile project is one with app sources or an app manifest; its Python is build tooling.
+# A mobile project is one with app sources or an app manifest.
 _MOBILE_SUFFIXES = {".java", ".kt", ".swift", ".m", ".dart"}
+# Folders that hold a mobile project's build / CI scripts (AntennaPod ``scripts/``, NetNewsWire
+# ``buildscripts/``, Wonderous ``py/``). Python elsewhere may be the app itself (Kivy /
+# python-for-android ``main.py``, Chaquopy ``src/main/python``) or a backend in the same repo.
+_TOOLING_DIRS = frozenset(
+    {"scripts", "script", "buildscripts", "build-scripts", "tools", "tooling", "ci", "py", "fastlane", "buildSrc"}
+    | {"build-logic", "gradle", ".github", ".circleci"}
+)
 _TOOLING_NOTE = (
     " (in build tooling: a Python script of a mobile app runs on a developer or CI machine, it is not "
     "shipped in the app)"
@@ -93,17 +101,22 @@ def _is_mobile_project(paths: List[Path]) -> bool:
     return any(p.name in _SPECIAL_FILES or p.suffix.lower() in _MOBILE_SUFFIXES for p in paths)
 
 
-def _is_build_tooling(path: Path) -> bool:
-    """A Python file of a mobile project that is not app code. Python only ships inside an
-    Android app through Chaquopy, whose sources live in ``src/<source set>/python``."""
-    parts = path.parts
-    chaquopy = any(parts[i] == "src" and parts[i + 2] == "python" for i in range(len(parts) - 2))
-    return path.suffix.lower() == ".py" and not chaquopy
+def _is_build_tooling(path: Path, root: Path) -> bool:
+    """A Python script in one of a mobile project's build / CI script folders (relative to the
+    scanned ``root``)."""
+    try:
+        folders = path.relative_to(root).parts[:-1]
+    except ValueError:
+        folders = path.parts[:-1]
+    return path.suffix.lower() == ".py" and bool(_TOOLING_DIRS.intersection(folders))
 
 
 def _as_build_tooling(findings: List[SASTFinding]) -> List[SASTFinding]:
-    """Findings in a build/tooling script are at most low: nothing in it reaches the app."""
+    """Findings in a build/tooling script are at most low: nothing in it reaches the app. A
+    hardcoded secret keeps its severity: committed to the repository, it leaks wherever it runs."""
     for f in findings:
+        if f.vulnerability_type == VulnerabilityType.HARDCODED_KEY:
+            continue
         if f.severity in (Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM):
             f.severity = Severity.LOW
             f.description += _TOOLING_NOTE
@@ -112,22 +125,37 @@ def _as_build_tooling(findings: List[SASTFinding]) -> List[SASTFinding]:
 
 
 def _one_per_location(findings: List[SASTFinding], config: List[SASTFinding]) -> List[SASTFinding]:
-    """``findings`` plus the manifest / plist analyzer's ``config`` findings, one per issue
-    (vulnerability type) and line. The generic insecure-API rule and the manifest / plist
-    analyzer both report ``usesCleartextTraffic``, ``allowBackup``, ``debuggable`` and
-    ``NSAllowsArbitraryLoads``: the analyzer that parsed the file (and knows the value) keeps
-    it, with the line's code. Otherwise (a traced taint flow and the API rule on one
-    ``os.system`` line) the most severe finding stays."""
+    """``findings`` plus the manifest / plist analyzer's ``config`` findings, without duplicates.
+    The generic insecure-API rule and the manifest / plist analyzer both report
+    ``usesCleartextTraffic``, ``allowBackup``, ``debuggable`` and ``NSAllowsArbitraryLoads``: the
+    analyzer that parsed the file (and knows the value) keeps it, with the line's code. A traced
+    taint flow and the API rule on its sink line (one ``os.system``) are one issue: the more
+    severe stays (the flow, with its trace, on a tie). So does one of two identical findings (same line, type and title). Other
+    findings of one type on one line are different issues (``"DES/ECB/..."`` is DES and ECB)."""
     covered = {(f.line_number, f.vulnerability_type): f for f in config}
-    best: Dict[tuple, SASTFinding] = {}
+    kept: List[SASTFinding] = []
+    seen = set()
     for f in findings:
         key = (f.line_number, f.vulnerability_type)
         twin = covered.get(key)
         if twin is not None:
             twin.code_snippet = twin.code_snippet or f.code_snippet
-        elif key not in best or _SEVERITY_RANK[f.severity] > _SEVERITY_RANK[best[key].severity]:
-            best[key] = f
-    return [f for f in findings if best.get((f.line_number, f.vulnerability_type)) is f] + config
+        elif (key, f.title) not in seen:
+            seen.add((key, f.title))
+            kept.append(f)
+    rules: Dict[tuple, SASTFinding] = {}
+    for f in kept:
+        key = (f.line_number, f.vulnerability_type)
+        if f.taint_flow is None and (
+            key not in rules or _SEVERITY_RANK[f.severity] > _SEVERITY_RANK[rules[key].severity]
+        ):
+            rules[key] = f
+    dropped = set()
+    for flow in (f for f in kept if f.taint_flow is not None):
+        rule = rules.get((flow.line_number, flow.vulnerability_type))
+        if rule is not None:
+            dropped.add(id(rule) if _SEVERITY_RANK[flow.severity] >= _SEVERITY_RANK[rule.severity] else id(flow))
+    return [f for f in kept if id(f) not in dropped] + config
 
 
 def _group_by_path(findings: List[SASTFinding]) -> Dict[str, List[SASTFinding]]:
@@ -249,10 +277,12 @@ class SASTAnalyzer:
         insecure-API, manifest, plist — so results are identical to the per-file path.
         """
         file_paths = self._collect_files(directory, recursive, exclude_patterns, language)
-        return self._analyze_paths(file_paths, enable_taint, enable_crypto)
+        return self._analyze_paths(file_paths, enable_taint, enable_crypto, directory)
 
-    def _analyze_paths(self, file_paths: List[Path], enable_taint: bool, enable_crypto: bool) -> List[SASTFinding]:
-        """Batched analysis of already-selected files (see :meth:`analyze_directory`)."""
+    def _analyze_paths(
+        self, file_paths: List[Path], enable_taint: bool, enable_crypto: bool, root: Path
+    ) -> List[SASTFinding]:
+        """Batched analysis of already-selected files under ``root`` (see :meth:`analyze_directory`)."""
         # Read each file once; batch the two regex analyzers across all readable files.
         loaded: List[tuple] = []
         for path in file_paths:
@@ -273,7 +303,8 @@ class SASTAnalyzer:
             file_findings.extend(crypto_by.get(str(path), []))
             file_findings.extend(api_by.get(str(path), []))
             file_findings = _one_per_location(file_findings, self._config_findings(path))
-            findings.extend(_as_build_tooling(file_findings) if mobile and _is_build_tooling(path) else file_findings)
+            tooling = mobile and _is_build_tooling(path, root)
+            findings.extend(_as_build_tooling(file_findings) if tooling else file_findings)
         return findings
 
     def get_summary(self, findings: List[SASTFinding]) -> Dict[str, Any]:
@@ -421,7 +452,7 @@ class SASTAnalyzer:
                 files_scanned = 1
         elif source_path.is_dir():
             file_paths = self._collect_files(source_path, recursive, exclude_patterns, language)
-            findings = self._analyze_paths(file_paths, enable_taint, enable_crypto)
+            findings = self._analyze_paths(file_paths, enable_taint, enable_crypto, source_path)
             files_scanned = len(file_paths)
 
         return SASTResult(

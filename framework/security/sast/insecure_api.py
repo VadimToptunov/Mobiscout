@@ -109,26 +109,33 @@ _IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
 _INTERPOLATION = re.compile(r"\$\{|\$[A-Za-z_]|\\\(")
 
 
-def _call_arguments(line: str, call: "re.Match[str]") -> str:
-    """The text between the parentheses of the call that ``call`` matched (to the end of the
-    line when they do not close on it)."""
+def _call_arguments(text: str, call: "re.Match[str]") -> Optional[str]:
+    """The text between the parentheses of the call that ``call`` matched, read across lines
+    (``text`` is the call's line and the lines after it), or None when they never close."""
     depth, start = 0, call.end() - 1
-    for i in range(start, len(line)):
-        depth += {"(": 1, ")": -1}.get(line[i], 0)
+    for i in range(start, len(text)):
+        depth += {"(": 1, ")": -1}.get(text[i], 0)
         if depth == 0:
-            return line[start + 1 : i]
-    return line[start + 1 :]
-
-
-def _assigned_value(lines: List[str], line_number: int, name: str) -> Optional[str]:
-    """The expression last assigned to local ``name`` above ``line_number`` (``String cmd = ...``,
-    ``val cmd = ...``, ``cmd = ...``), or None."""
-    assignment = re.compile(rf"(?:^|[^\w.]){re.escape(name)}\s*(?::\s*[\w.<>?]+\s*)?=(?!=)\s*(.+?);?\s*$")
-    for line in reversed(lines[max(0, line_number - 30) : line_number - 1]):
-        m = assignment.search(line)
-        if m:
-            return m.group(1)
+            return text[start + 1 : i]
     return None
+
+
+def _assigned_value(lines: List[str], line_number: int, before_call: str, name: str) -> Optional[str]:
+    """The expression assigned to ``name`` above the call (``String cmd = ...``, ``val cmd = ...``,
+    ``cmd = ...``), or None unless that assignment is the only place ``name`` appears in the 30
+    lines up to the call (``before_call`` is the call line's text before the call). Any other
+    mention — a parameter or field it reassigns (``if (cmd == null) cmd = "ls"``), a later
+    ``cmd += host``, a parameter shadowing a field — means the value at the call is not known."""
+    text = "\n".join(lines[max(0, line_number - 30) : line_number - 1] + [before_call])
+    assignment = re.compile(rf"(?:^|[^\w.])(?P<name>{re.escape(name)})\s*(?::\s*[\w.<>?]+\s*)?=(?!=)\s*([^;\n]+)", re.M)
+    found = list(assignment.finditer(text))
+    if not found:
+        return None
+    last = found[-1]
+    mention = re.compile(rf"(?<![\w.$]){re.escape(name)}\b")
+    if mention.search(text, 0, last.start("name")) or mention.search(text, last.end()):
+        return None
+    return last.group(2).strip()
 
 
 def _constant_command(rule: str, lines: List[str], line_number: int) -> Optional[str]:
@@ -140,18 +147,25 @@ def _constant_command(rule: str, lines: List[str], line_number: int) -> Optional
     call = _COMMAND_CALLS[rule].search(line)
     if not call:
         return None
-    expr = _call_arguments(line, call).strip()
+    args = _call_arguments("\n".join(lines[line_number - 1 : line_number + 9]), call)
+    if args is None:
+        return None
+    expr = args.strip()
     if _IDENTIFIER.fullmatch(expr):
-        expr = _assigned_value(lines, line_number, expr) or expr
+        expr = _assigned_value(lines, line_number, line[: call.start()], expr) or expr
     literals = _STRING_LITERAL.findall(expr)
     if not literals:
         return None
+    words = [word for literal in literals for word in literal[1:-1].split()]
+    # A shell given no command (``exec("su")``, ``ProcessBuilder("sh")``) reads its commands from
+    # stdin — the usual way to run root commands — so input reaches it although the call is constant.
+    stdin_shell = len(words) == 1 and words[0].rsplit("/", 1)[-1] in _SHELLS
     templated = any(_INTERPOLATION.search(literal) for literal in literals)
-    if not templated and not _COMMAND_SYNTAX.sub("", _STRING_LITERAL.sub("", expr)):
+    if not templated and not stdin_shell and not _COMMAND_SYNTAX.sub("", _STRING_LITERAL.sub("", expr)):
         return "constant"
     leading = _COMMAND_SYNTAX.sub("", expr.split(literals[0], 1)[0])
-    words = literals[0][1:-1].split()
-    program = words[0].rsplit("/", 1)[-1] if words else ""
+    first = literals[0][1:-1].split()
+    program = first[0].rsplit("/", 1)[-1] if first else ""
     fixed = program and not _INTERPOLATION.search(program) and program not in _SHELLS
     if rule in _NO_SHELL and not leading and fixed:
         return "fixed program"
