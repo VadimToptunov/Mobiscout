@@ -261,9 +261,9 @@ def run_comprehensive_scan(
         analyses.append(("Supply Chain", NOT_ANALYSED, f"{source_path} does not exist"))
     else:
         supply_run = SupplyChainAnalyzer().analyze(source_path)
-        if not supply_run.dependencies:
+        if supply_run.not_analysed:
             # No dependency read means no dependency checked, not "0 vulnerabilities".
-            analyses.append(("Supply Chain", NOT_ANALYSED, f"no dependency manifest it can read in {source_path}"))
+            analyses.append(("Supply Chain", NOT_ANALYSED, supply_run.not_analysed))
         else:
             supply_result = supply_run
             c, h = _tally(supply_result.vulnerabilities, lambda v: v.severity)
