@@ -5,8 +5,8 @@
 > PyCharm.**
 
 The plugin is the IDE front-end for the [Mobiscout](../README.md)
-engine: you tell it *what you have* (an app, maybe its source, known logins,
-where to put results), and it hands back the artifacts a tester actually needs.
+engine: you tell it *what you have* (an app, known logins, where to put
+results), and it hands back the artifacts a tester actually needs.
 
 Works in **every JetBrains IDE** (IntelliJ IDEA, Android Studio, PyCharm, WebStorm,
 GoLand, …) via the platform SDK — one plugin, all IDEs.
@@ -20,7 +20,6 @@ GoLand, …) via the platform SDK — one plugin, all IDEs.
 │  You point at an app and say what you want…                            │
 │                                                                        │
 │   app (apk / bundle id) ─┐                                             │
-│   source code (optional) ─┤                                            │
 │   platform: Android / iOS ─┤   ▶  Mobiscout  ▶   ┌────────┐ │
 │   language + framework    ─┤        (in your IDE)            │  tests │ │
 │   known logins/passwords  ─┤                                 │  graph │ │
@@ -70,7 +69,8 @@ bundle id, platform, a running device); "Detect in another folder…" covers app
 | **Login** *(optional)* — username, password, 2FA (TOTP) secret | so the crawl gets past the sign-in |
 | **Output directory** | where the kit lands in your project |
 
-*(The platform and language you pick are remembered in the plugin's settings — see `MTRSettings`.
+*(The dialog's default platform and language come from Settings ▸ Mobiscout; a pick in the dialog
+applies to that run only.
 The password and the 2FA secret are never stored: the generated kit reads them from environment
 variables.)*
 
@@ -117,7 +117,7 @@ if you tick the box in the dialog, fuzz tests with adversarial inputs per form.
 - ✅ Device management (Android emulators via adb, iOS simulators via simctl), **Install Build…**
 - ✅ Live screenshot with **click-to-tap**, **Save Device Screenshot…**
 - ✅ UI inspector with **Copy Locator** and **Generate Selector** (ranked), streamed device logs
-- ✅ Project autodetect + remembered settings (platform, language, devices, engine auto-start)
+- ✅ Project autodetect + saved defaults in Settings ▸ Mobiscout (platform, language, devices, engine auto-start)
 - ✅ **Start / Stop Mobiscout Engine**, **Refresh Devices**; JSON-RPC bridge to the engine (`mobiscout daemon`)
 
 ---

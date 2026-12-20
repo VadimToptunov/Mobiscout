@@ -76,6 +76,24 @@ class PluginXmlTest {
     }
 
     @Test
+    fun `the README asks for no input the Generate dialog does not have`() {
+        // GenerateKitDialog has no source-code field and params() sends no source path.
+        val readme = File("README.md").readText()
+        for (claim in listOf("its source", "source code")) {
+            assertFalse(readme.contains(claim, ignoreCase = true), "README asks for \"$claim\"")
+        }
+    }
+
+    @Test
+    fun `the README does not say the dialog remembers your picks`() {
+        // GenerateKitDialog only reads its platform/language defaults from MTRSettings; nothing writes
+        // the dialog's picks back, so only the Settings page changes them.
+        val readme = File("README.md").readText()
+        assertFalse(Regex("you pick[^.]*remembered").containsMatchIn(readme), "README says dialog picks are remembered")
+        assertTrue(readme.contains("Settings ▸ Mobiscout"), "README does not say where the dialog defaults come from")
+    }
+
+    @Test
     fun `the listing and change-notes carry no emoji`() {
         for (tag in listOf("description", "change-notes")) {
             val emoji = text(tag).codePoints().filter { it >= 0x1F000 }.toArray()
