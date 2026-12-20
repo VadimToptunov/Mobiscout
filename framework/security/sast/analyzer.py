@@ -382,8 +382,10 @@ class SASTAnalyzer:
         not_analysed: Dict[str, int] = {}
 
         if source_path.is_file():
-            # A file named explicitly is analyzed whatever its extension — unless a language was chosen.
-            if language == "auto" or _language_accepts(source_path, language):
+            # A file named explicitly is analyzed whatever its extension — unless a language was
+            # chosen, or it is source in a language SAST has no rules for (counted, not analyzed).
+            not_analysed = coverage.split_by_reads([source_path], _has_rules)[1]
+            if not not_analysed and (language == "auto" or _language_accepts(source_path, language)):
                 findings = self.analyze_file(source_path, enable_taint=enable_taint, enable_crypto=enable_crypto)
                 files_scanned = 1
         elif source_path.is_dir():

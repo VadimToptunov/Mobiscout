@@ -266,3 +266,216 @@ def test_sast_cli_on_unsupported_files_lists_them(runner, tmp_path):
     assert result.exit_code == 1
     assert "NOT a clean result" in result.output
     assert "1 .go file (Go)" in result.output
+
+
+# --------------------------------------------------------------------------- review findings (PR #677)
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # Logs, then accepts every certificate (the JVM rule already counts a logging-only body).
+        "client.badCertificateCallback = (X509Certificate cert, String host, int port) {\n"
+        "  debugPrint('Accepting bad certificate for $host');\n"
+        "  return true;\n"
+        "};",
+        # A tear-off of a function that returns true.
+        "bool _acceptAll(X509Certificate c, String h, int p) => true;\n"
+        "HttpClient make() => HttpClient()..badCertificateCallback = _acceptAll;",
+        # A tear-off of a closure with a block body.
+        "final acceptAll = (X509Certificate c, String h, int p) {\n  return true;\n};\n"
+        "void f(HttpClient client) { client.badCertificateCallback = acceptAll; }",
+    ],
+)
+def test_dart_trust_all_that_logs_first_or_is_a_tear_off_is_flagged(tmp_path, code):
+    path = _project(tmp_path, {"net.dart": code + "\n"}) / "net.dart"
+    certs = [
+        f
+        for f in SASTAnalyzer().analyze_file(path)
+        if f.vulnerability_type == VulnerabilityType.IMPROPER_CERT_VALIDATION
+    ]
+    assert len(certs) == 1
+    assert "badCertificateCallback" in certs[0].code_snippet
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # Logs, then decides.
+        "client.badCertificateCallback = (cert, host, port) {\n  debugPrint('checking $host');\n"
+        "  return host == 'localhost';\n};",
+        # A tear-off of a function that decides.
+        "bool _onlyLocal(X509Certificate c, String h, int p) => h == 'localhost';\n"
+        "void f(HttpClient client) { client.badCertificateCallback = _onlyLocal; }",
+        # A tear-off this file does not define, and a callback cleared.
+        "void f(HttpClient client) { client.badCertificateCallback = policy.check; }",
+        "void f(HttpClient client) { client.badCertificateCallback = null; }",
+    ],
+)
+def test_dart_callback_that_decides_is_not_trust_all(tmp_path, code):
+    path = _project(tmp_path, {"net.dart": code + "\n"}) / "net.dart"
+    assert [
+        f
+        for f in SASTAnalyzer().analyze_file(path)
+        if f.vulnerability_type == VulnerabilityType.IMPROPER_CERT_VALIDATION
+    ] == []
+
+
+def test_a_secret_next_to_an_html_tag_is_still_reported(tmp_path):
+    stripe, maps = _stripe_key(), _google_key()
+    html = (
+        "<html><head>\n"
+        "  <script>var stripe = Stripe('%s');</script>\n"
+        '  <script async src="https://maps.googleapis.com/maps/api/js?key=%s"></script>\n'
+        "</head></html>\n" % (stripe, maps)
+    )
+    xml = '<resources>\n  <string name="stripe">%s</string>\n</resources>\n' % _stripe_key()
+    _project(tmp_path, {"web/index.html": html, "res/values/strings.xml": xml})
+    found = {
+        (Path(f.location.rsplit(":", 1)[0]).name, f.location.rsplit(":", 1)[1], f.title)
+        for f in HardcodedSecretsScanner().scan_directory(tmp_path)
+    }
+    assert found == {
+        ("index.html", "2", "Hardcoded Stripe API Key Detected"),
+        ("index.html", "3", "Hardcoded Google API Key Detected"),
+        ("strings.xml", "2", "Hardcoded Stripe API Key Detected"),
+    }
+    # An angle-bracket placeholder as the value is still not a secret.
+    assert HardcodedSecretsScanner().scan_content('password = "<your-password-here>"\n', "a.kt") == []
+
+
+def test_unquoted_dotenv_secrets_are_reported(tmp_path):
+    env = (
+        "DB_PASSWORD=Hk8#pQ2vLm9!xRt4\n"
+        "JWT_SECRET=4f9c2b7e1a8d3f6c0b5e9a2d7c4f1b8e\n"
+        "export SESSION_TOKEN='%s'  # rotated monthly\n"
+        "DB_HOST=db.internal.example.org\n"  # not a secret name
+        "API_TOKEN=${API_TOKEN}\n"  # a reference
+        "AUTH_TOKEN_URL=https://auth.internal/oauth/token\n"  # a URL
+        "ADMIN_PASSWORD=changeme\n"  # a placeholder
+    ) % _random(32, 5)
+    _project(
+        tmp_path,
+        {
+            ".env": env,
+            ".env-dev": "DB_PASSWORD=Qz7!mW2xLp9#vB4s\n",
+            ".envrc": "export JWT_SECRET=%s\n" % _random(40, 6),
+        },
+    )
+    found = {
+        (Path(f.location.rsplit(":", 1)[0]).name, int(f.location.rsplit(":", 1)[1]), f.risk_level)
+        for f in HardcodedSecretsScanner().scan_directory(tmp_path)
+    }
+    assert found == {
+        (".env", 1, RiskLevel.HIGH),
+        (".env", 2, RiskLevel.HIGH),
+        (".env", 3, RiskLevel.HIGH),
+        (".env-dev", 1, RiskLevel.HIGH),
+        (".envrc", 1, RiskLevel.HIGH),
+    }
+
+
+def test_a_dotenv_key_another_pattern_reports_is_reported_once(tmp_path):
+    _project(tmp_path, {".env": "STRIPE_SECRET_KEY=%s\n" % _stripe_key()})
+    titles = [f.title for f in HardcodedSecretsScanner().scan_directory(tmp_path)]
+    assert "Hardcoded Stripe API Key Detected" in titles
+    assert "Hardcoded Secret in Environment File Detected" not in titles
+
+
+@pytest.mark.parametrize("command, clean", [("sast", "No vulnerabilities found"), ("taint", "No taint flow")])
+@pytest.mark.parametrize("name", ["main.go", "main.rs", "Program.cs"])
+def test_sast_on_one_file_of_a_language_it_has_no_rules_for_is_not_a_clean_result(
+    runner, tmp_path, command, clean, name
+):
+    path = _project(tmp_path, {name: "tls := &tls.Config{InsecureSkipVerify: true}\n"}) / name
+    result = runner.invoke(security, [command, str(path)])
+    _no_crash(result)
+    assert result.exit_code == 1, result.output
+    assert clean not in result.output
+    assert "NOT a clean result" in result.output
+    assert f"1 {Path(name).suffix} file (" in result.output
+    report = SASTAnalyzer().analyze(path)
+    assert (report.files_scanned, report.not_analysed) == (0, {Path(name).suffix: 1})
+
+
+def test_a_named_file_of_a_language_sast_reads_is_still_analysed(tmp_path):
+    path = _project(tmp_path, {"net.dart": _DART_TRUST_ALL}) / "net.dart"
+    report = SASTAnalyzer().analyze(path)
+    assert (report.files_scanned, report.not_analysed) == (1, {})
+    assert [f.vulnerability_type for f in report.findings] == [VulnerabilityType.IMPROPER_CERT_VALIDATION]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "const _featureHighlightShownKey = 'feature_highlight_shown';",
+        "static const String onboardingSeenKey = 'onboarding_seen_flag';",
+        "static const String themeModeKey = 'settings.theme_mode';",
+        'const val ONBOARDING_SEEN_KEY = "onboarding_seen"',
+    ],
+)
+def test_a_preference_key_name_is_not_a_critical_hardcoded_key(tmp_path, line):
+    name = "prefs.kt" if line.startswith("const val") else "prefs.dart"
+    path = _project(tmp_path, {name: line + "\n"}) / name
+    keys = [f for f in SASTAnalyzer().analyze_file(path) if f.vulnerability_type == VulnerabilityType.HARDCODED_KEY]
+    assert keys and all(f.severity == Severity.LOW for f in keys)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "static const String aesKey = 'my_super_secret_value';",
+        "static const String apiKey = 'prod_mobile_client_key';",
+        "static const String signingKey = 'k3J9xQmZ2pL7vB4s';",
+    ],
+)
+def test_key_material_under_a_key_name_stays_critical(tmp_path, line):
+    path = _project(tmp_path, {"keys.dart": line + "\n"}) / "keys.dart"
+    keys = [f for f in SASTAnalyzer().analyze_file(path) if f.vulnerability_type == VulnerabilityType.HARDCODED_KEY]
+    assert [f.severity for f in keys] == [Severity.CRITICAL]
+
+
+_FLUTTER = {
+    "android/app/src/main/kotlin/MainActivity.kt": "class MainActivity\n",
+    "lib/net.dart": _DART_TRUST_ALL,
+    "lib/a.dart": "void a() {}\n",
+}
+
+
+def test_full_scan_lists_the_dart_files_each_check_did_not_read(runner, tmp_path):
+    src = _project(tmp_path / "app", _FLUTTER)
+    out = tmp_path / "out"
+    result = runner.invoke(security, ["full", str(src), "-p", "android", "-n", "app", "-o", str(out)])
+    _no_crash(result)
+    report = json.loads((out / "app_security.json").read_text(encoding="utf-8"))
+    unread = {item["check"]: item["reason"] for item in report["not_analysed"]}
+    assert unread == {
+        f"{check} (in part)": "no rules for 2 .dart files (Dart)"
+        for check in ("Certificate pinning", "Privacy compliance", "Root/jailbreak detection", "Secure coding")
+    }
+    assert "Hardcoded secrets" in report["checks_run"]  # it reads Dart: nothing listed for it
+    assert "LOW RISK" not in result.output
+
+
+@pytest.mark.parametrize(
+    "command, verdict", [("pinning", "No certificate pinning found"), ("rootcheck", "No Root Detection")]
+)
+def test_pinning_and_rootcheck_on_dart_only_give_no_verdict(runner, tmp_path, command, verdict):
+    src = _project(tmp_path, {"lib/net.dart": _DART_TRUST_ALL})
+    result = runner.invoke(security, [command, str(src), "-p", "android"])
+    _no_crash(result)
+    assert result.exit_code == 1
+    assert verdict not in result.output
+    assert "NOT a clean result" in result.output
+    assert "1 .dart file (Dart)" in result.output
+
+
+@pytest.mark.parametrize(
+    "command, verdict", [("pinning", "No certificate pinning found"), ("rootcheck", "No Root Detection")]
+)
+def test_pinning_and_rootcheck_say_a_missing_protection_covers_the_files_read_only(runner, tmp_path, command, verdict):
+    result = runner.invoke(security, [command, str(_project(tmp_path, _FLUTTER)), "-p", "android"])
+    _no_crash(result)
+    assert verdict in result.output
+    assert "2 .dart files (Dart)" in result.output
+    assert "looked for in the 1 file(s) read only" in result.output

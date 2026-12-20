@@ -31,6 +31,8 @@ from framework.cli.security.base import (
     create_progress_context,
     print_not_analysed,
     print_unread,
+    print_read_only,
+    exit_if_nothing_read,
     exit_without_findings,
 )
 
@@ -118,13 +120,15 @@ def pinning(app_path: Path, platform: str) -> None:
     console.print(Panel.fit("Certificate Pinning Analysis", style="bold cyan"))
 
     analyzer = CertificatePinningAnalyzer()
+    # "No pinning found" is a claim about the code read: with none read there is no claim to make.
+    files_read, unread = split_by_reads(files_under(app_path), lambda p: analyzer.reads(p, platform))
+    exit_if_nothing_read(files_read, unread, app_path, "pinning")
 
     with console.status("[cyan]Analyzing certificate pinning..."):
         findings = analyzer.analyze_ios(app_path) if platform == "ios" else analyzer.analyze_android(app_path)
 
     if not findings:
-        console.print("[green]✓[/green] Certificate pinning properly configured!")
-        raise SystemExit(0)
+        exit_without_findings("Certificate pinning properly configured", files_read, unread, app_path, "pinning")
 
     console.print(f"\n[yellow]Found {len(findings)} pinning issue(s)[/yellow]\n")
 
@@ -133,6 +137,7 @@ def pinning(app_path: Path, platform: str) -> None:
         console.print(f"  {finding.description}")
         console.print(f"  [dim]Recommendation:[/dim] {finding.remediation}")
         console.print()
+    print_read_only(files_read, unread, "pinning")
 
     # "No pinning found" is an INFO note (pinning is extra hardening), not a failed check.
     raise SystemExit(1 if any(f.risk_level != RiskLevel.INFO for f in findings) else 0)
@@ -269,13 +274,17 @@ def rootcheck(source_path: Path, platform: str) -> None:
     console.print(Panel.fit("Root/Jailbreak Detection Analysis", style="bold yellow"))
 
     analyzer = RootJailbreakAnalyzer()
+    # "No root detection" is a claim about the code read: with none read there is no claim to make.
+    files_read, unread = split_by_reads(files_under(source_path), lambda p: analyzer.reads(p, platform))
+    exit_if_nothing_read(files_read, unread, source_path, "root-detection")
 
     with console.status("[cyan]Analyzing detection mechanisms..."):
         findings = analyzer.analyze(source_path, platform)
 
     if not findings:
-        console.print("[green]✓[/green] Robust root/jailbreak detection in place!")
-        raise SystemExit(0)
+        exit_without_findings(
+            "Robust root/jailbreak detection in place", files_read, unread, source_path, "root-detection"
+        )
 
     console.print(f"\n[yellow]Found {len(findings)} detection gap(s)[/yellow]\n")
 
@@ -284,6 +293,7 @@ def rootcheck(source_path: Path, platform: str) -> None:
         console.print(f"  {finding.description}")
         console.print(f"  [cyan]Recommendation:[/cyan] {finding.remediation}")
         console.print()
+    print_read_only(files_read, unread, "root-detection")
 
     raise SystemExit(1)
 

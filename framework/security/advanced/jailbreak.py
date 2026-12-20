@@ -35,6 +35,11 @@ class RootJailbreakAnalyzer:
             re.compile(r"canOpenURL.*cydia", re.I),
         ]
 
+    @staticmethod
+    def reads(path: Path, platform: str) -> bool:
+        """Whether ``analyze`` for ``platform`` reads ``path`` (Java/Kotlin, else Swift/ObjC)."""
+        return path.suffix in ((".java", ".kt") if platform == "android" else (".swift", ".m"))
+
     def analyze(self, source_dir: Path, platform: str = "android") -> List[SecurityVulnerability]:
         """Analyze root/jailbreak detection implementation"""
         vulnerabilities = []

@@ -32,7 +32,7 @@ def stub_decompile_and_sast(monkeypatch, tmp_path):
     decompiled = SimpleNamespace(
         output_dir=str(out_dir), security_findings=[], not_analysed=[], nothing_read=False, to_dict=lambda: {}
     )
-    sast = SimpleNamespace(findings=[], files_scanned=3, to_dict=lambda: {})
+    sast = SimpleNamespace(findings=[], files_scanned=3, not_analysed={}, to_dict=lambda: {})
     monkeypatch.setattr(svc, "Decompiler", lambda: SimpleNamespace(decompile=lambda *a, **k: decompiled))
     monkeypatch.setattr(svc, "SASTAnalyzer", lambda: SimpleNamespace(analyze=lambda p: sast))
     return sast
@@ -149,7 +149,7 @@ def test_unreachable_dast_target_is_not_analysed(stub_decompile_and_sast, unreac
 # The decompilation row was "Complete, N issues" even for an IPA with no Payload/*.app, and
 # its issues included "Missing Protection: … not detected in binary" about code never read.
 def test_decompile_row_is_not_analysed_when_nothing_in_the_binary_was_read(monkeypatch, tmp_path):
-    sast = SimpleNamespace(findings=[], files_scanned=3, to_dict=lambda: {})
+    sast = SimpleNamespace(findings=[], files_scanned=3, not_analysed={}, to_dict=lambda: {})
     monkeypatch.setattr(svc, "SASTAnalyzer", lambda: SimpleNamespace(analyze=lambda p: sast))
     out = tmp_path / "reports"
     result = _run(_archive(tmp_path / "app.ipa"), "ios", "-o", str(out))

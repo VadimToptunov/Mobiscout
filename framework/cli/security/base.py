@@ -128,18 +128,35 @@ def print_unread(unread: Dict[str, int], check: str) -> None:
     print_not_analysed([(files, f"no {check} rules for this language") for files in coverage.describe(unread)])
 
 
-def exit_without_findings(
-    clean: str, files_read: int, unread: Dict[str, int], source_path: Path, check: str
-) -> NoReturn:
-    """End a run that found nothing. Nothing read is NOT a clean result (exit 1); files left
-    unread make it a clean result for the files read only; otherwise print ``clean`` (exit 0)."""
+def print_read_only(files_read: int, unread: Dict[str, int], check: str) -> None:
+    """For a check that reports a protection MISSING when it finds none: list the files it left
+    unread and say the "missing" covers only the files read."""
     print_unread(unread, check)
+    if unread:
+        console.print(
+            f"[yellow]![/yellow] A protection reported missing was looked for in the {files_read} file(s) "
+            "read only — the files above were not analysed."
+        )
+
+
+def exit_if_nothing_read(files_read: int, unread: Dict[str, int], source_path: Path, check: str) -> None:
+    """A run that read no file is NOT a clean result: list what was left unread, say so, exit 1."""
     if files_read == 0:
+        print_unread(unread, check)
         console.print(
             f"[red]✗[/red] No file in {source_path} is one the {check} rules cover — nothing was analysed, "
             "so this is NOT a clean result."
         )
         raise SystemExit(1)
+
+
+def exit_without_findings(
+    clean: str, files_read: int, unread: Dict[str, int], source_path: Path, check: str
+) -> NoReturn:
+    """End a run that found nothing. Nothing read is NOT a clean result (exit 1); files left
+    unread make it a clean result for the files read only; otherwise print ``clean`` (exit 0)."""
+    exit_if_nothing_read(files_read, unread, source_path, check)
+    print_unread(unread, check)
     if unread:
         console.print(
             f"[yellow]![/yellow] {clean} in the {files_read} file(s) read — not a clean result: "

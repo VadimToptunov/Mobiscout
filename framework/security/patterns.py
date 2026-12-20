@@ -228,10 +228,13 @@ TOKEN_FP_PATTERN = re.compile(
 
 # Structural placeholders (never a real secret regardless of context).
 STRUCTURAL_FP_PATTERNS = [
-    re.compile(r"<[^>]+>"),  # XML/HTML placeholders
     re.compile(r"\$\{[^}]+\}"),  # Variable substitution
     re.compile(r"%[sd]"),  # Format strings
 ]
+# An angle-bracket placeholder (`<your-key>`) only when it is in the match itself: an HTML/XML tag
+# merely next to a key (`...js?key=AIza..."></script>`, `<string name="k">sk_live_...</string>`)
+# is markup around a real value, not a placeholder.
+ANGLE_PLACEHOLDER = re.compile(r"<[^>]+>")
 
 
 # A preference-key constant NAMES a stored setting (`PASSWORD_KEY = "user_password_pref"`); it is
@@ -240,6 +243,8 @@ STRUCTURAL_FP_PATTERNS = [
 # "possible", only when the value is name-shaped AND the identifier says it is a setting name:
 #   - it starts or ends with pref/prefs/preference(s): PREF_PASSWORD, authTokenPref;
 #   - it is a stored field + "key": PASSWORD_KEY, TOKEN_KEY, passwordKey (not AES_KEY, secretKey);
+#   - it ends in "key", names no key material (aes, secret, api, ...) and its value is a name of
+#     lowercase words: onboardingSeenKey = "onboarding_seen_flag", themeModeKey = "settings.theme_mode";
 #   - an UPPER_SNAKE constant whose value restates it: SECRET_KEY = "secret_key",
 #     KEY_PASSWORD = "password" (a leading KEY_/PREF_/EXTRA_/ARG_ dropped);
 #   - a bare KEY constant holding a dotted namespace: KEY = "chaosbank.session.token".
@@ -249,6 +254,13 @@ _IDENTIFIER_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
 _PREF_WORDS = {"pref", "prefs", "preference", "preferences"}
 _STORED_FIELDS = {"password", "passwd", "pwd", "passcode", "pin", "token", "username", "user", "login", "email"}
 _NAME_PREFIXES = {"key", "pref", "prefs", "extra", "arg"}
+# Words that make a "...key" identifier name key material, not a stored setting.
+_KEY_MATERIAL_WORDS = {
+    *("aes", "des", "rsa", "hmac", "secret", "private", "encryption", "encrypt", "crypto", "cipher"),
+    *("signing", "master", "api", "access", "client", "app", "password", "passwd", "pwd", "passphrase"),
+}
+# A setting name made of lowercase words: "onboarding_seen_flag", "settings.theme_mode".
+_WORDS_NAME = re.compile(r"[a-z][a-z0-9]*(?:[._-][a-z][a-z0-9]*)+")
 
 
 def _words(name: str) -> List[str]:
@@ -271,6 +283,8 @@ def names_a_setting(text: str) -> bool:
     if words[0] in _PREF_WORDS or words[-1] in _PREF_WORDS:
         return True
     if len(words) > 1 and words[-1] == "key" and words[-2] in _STORED_FIELDS:
+        return True
+    if len(words) > 1 and words[-1] == "key" and not _KEY_MATERIAL_WORDS & set(words) and _WORDS_NAME.fullmatch(value):
         return True
     if not identifier.isupper():
         return False
@@ -299,6 +313,8 @@ def is_false_positive(match: str, context: str) -> bool:
     the match, not a wide span.
     """
     if TOKEN_FP_PATTERN.search(match) or TOKEN_FP_PATTERN.search(context):
+        return True
+    if ANGLE_PLACEHOLDER.search(match):
         return True
 
     for fp_pattern in STRUCTURAL_FP_PATTERNS:

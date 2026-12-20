@@ -22,12 +22,13 @@ from framework.security.dast_analyzer import DASTAnalyzer
 from framework.security.decompile.base import NOT_ANALYSED_SUFFIX
 from framework.security.decompiler import Decompiler
 from framework.security.runtime_protection import RuntimeProtectionAnalyzer
+from framework.security import coverage
 from framework.security.sast_analyzer import SASTAnalyzer
 from framework.security.supply_chain import SupplyChainAnalyzer
 
 COMPLETE = "Complete"
 NOT_ANALYSED = "Not analysed"
-# Some of the input was read and some was not (only the decompilation row uses it).
+# Some of the input was read and some was not (decompilation; SAST with source it has no rules for).
 PARTIAL = "Partial"
 
 # The analyses whose results feed the risk verdict. Decompilation always runs, but its
@@ -81,8 +82,8 @@ class ComprehensiveScan:
 
     @property
     def verdict_basis(self) -> List[str]:
-        """The verdict-feeding analyses that ran; empty means there is no verdict to give."""
-        return [name for name in self.completed if name in _VERDICT_ANALYSES]
+        """The verdict-feeding analyses that ran (whole or in part); empty means there is no verdict."""
+        return [n for n, status, _ in self.analyses if status in (COMPLETE, PARTIAL) and n in _VERDICT_ANALYSES]
 
     @property
     def verdict(self) -> Tuple[str, str]:
@@ -96,6 +97,9 @@ class ComprehensiveScan:
         if not basis:
             return "none", "No risk verdict: none of " + ", ".join(_VERDICT_ANALYSES) + " ran (see Not analysed)."
         ran = "Based on: " + ", ".join(basis) + "."
+        partly = [name for name, _ in self.partial if name in _VERDICT_ANALYSES]
+        if partly:
+            ran += " Partly analysed: " + ", ".join(partly) + "."
         if self.not_analysed:
             ran += " Not analysed: " + ", ".join(name for name, _ in self.not_analysed) + "."
         if self.total_critical > 0:
@@ -104,7 +108,7 @@ class ComprehensiveScan:
             return "high", f"HIGH RISK - Significant security issues found. {ran}"
         if self.runtime_score is not None and self.runtime_score < 50:
             return "moderate", f"MODERATE RISK - Missing runtime protections. {ran}"
-        if self.not_analysed:
+        if self.not_analysed or partly:
             return "partial", f"No major issues in the analyses that ran — not a clean result. {ran}"
         return "ok", f"Application has reasonable security posture. {ran}"
 
@@ -217,7 +221,12 @@ def run_comprehensive_scan(
             total_critical += c
             total_high += h
             where = "" if source_path else " (in the decompiled output)"
-            analyses.append(("SAST", COMPLETE, f"{len(sast_result.findings)} vulnerabilities{where}"))
+            row = f"{len(sast_result.findings)} vulnerabilities{where}"
+            if sast_result.not_analysed:  # source in a language SAST has no rules for
+                unread = ", ".join(coverage.describe(sast_result.not_analysed))
+                analyses.append(("SAST", PARTIAL, f"{row} in the files read; not analysed: {unread}"))
+            else:
+                analyses.append(("SAST", COMPLETE, row))
 
     # 3. Runtime protection — read from the app's own source when given. An app binary is
     #    reported "Not analysed" by the analyzer; the decompiled output is not used either,

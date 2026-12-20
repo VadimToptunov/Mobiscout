@@ -36,6 +36,7 @@ def stub_analyzers(monkeypatch, tmp_path):
         findings=[_sev("critical"), _sev("high"), _sev("low")],
         vulnerabilities=[1, 2],
         files_scanned=4,
+        not_analysed={},
         to_dict=lambda: {"kind": "sast"},
     )
     runtime_result = SimpleNamespace(
@@ -228,6 +229,25 @@ def test_reasonable_posture_only_when_every_analysis_ran(stub_analyzers, tmp_pat
     full = run_comprehensive_scan(tmp_path / "app.apk", "android", source_path=src, target_host="api.example.com")
     assert full.total_high == 1 and full.verdict[0] == "ok"  # the stub DAST high
     assert full.verdict[1].startswith("Application has reasonable security posture.")
+
+
+def test_sast_row_is_partial_when_source_of_a_language_it_has_no_rules_for_was_left_unread(stub_analyzers, tmp_path):
+    for name in ("root_detection", "emulator_detection", "debug_detection", "tamper_detection"):
+        setattr(stub_analyzers.runtime, name, _protection(True))  # 4/7 -> 57%
+    stub_analyzers.sast.findings = []
+    stub_analyzers.sast.not_analysed = {".dart": 195}
+    stub_analyzers.supply.vulnerabilities = []
+    stub_analyzers.dast.findings = []
+    src = tmp_path / "src"
+    src.mkdir()
+
+    scan = run_comprehensive_scan(tmp_path / "app.apk", "android", source_path=src, target_host="api.example.com")
+    rows = {name: (status, detail) for name, status, detail in scan.analyses}
+    assert rows["SAST"] == (svc.PARTIAL, "0 vulnerabilities in the files read; not analysed: 195 .dart files (Dart)")
+    level, text = scan.verdict
+    assert level == "partial" and "reasonable security posture" not in text
+    assert "Based on: SAST," in text and "Partly analysed: SAST." in text
+    assert scan.exit_code == 0
 
 
 def test_decompile_row_is_partial_when_part_of_the_binary_was_not_read(stub_analyzers, tmp_path):
