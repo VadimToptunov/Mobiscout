@@ -27,6 +27,7 @@ import pytest
 from framework.codegen import get_emitter
 from framework.codegen.emitters._python_common import by_value
 from framework.crawler.app_crawler import CrawlElement, CrawlResult, CrawlScreen
+from framework.crawler.locator_check import resolve
 from framework.crawler.page_kit import build_framework_kit
 from framework.crawler.to_codegen import _owned, build_test_model, selector_for
 
@@ -99,11 +100,19 @@ def _fake_app(result: CrawlResult, package: str) -> dict:
         if from_fp not in idx or to_fp not in idx:
             continue
         owned = _owned(result.screens[from_fp], package)
-        sel = selector_for(element, owned, result.screens[from_fp].platform)
+        platform = result.screens[from_fp].platform
+        sel = selector_for(element, owned, platform)
         if sel is None:
             continue
-        # However the kit located the control, tapping it does the same thing.
-        for by, value in _chain(sel, result.screens[from_fp].platform):
+        # However the kit located the control, tapping it does the same thing — but a
+        # locator taps the FIRST element it matches (UiSelector text, XPath, a shared id),
+        # so a tier that lands on a sibling first (a keypad's shared `key` id hits "1")
+        # does not carry this element's transition. Unchecked forms keep it, as before.
+        for tier in [sel, *sel.fallbacks]:
+            hits = resolve(tier, owned, platform)
+            if hits and hits[0] != element:
+                continue
+            by, value = _runtime_locator(tier, platform)
             transitions.append([idx[from_fp], by, value, idx[to_fp]])
     return {"start": 0, "screens": screens, "transitions": transitions}
 
@@ -545,6 +554,34 @@ def test_pom_negative_case_fails_when_the_next_screen_shares_the_title_id(tmp_pa
     assert re.search(
         r"rejects_invalid_input\S*\s+FAILED", proc.stdout
     ), f"an app that accepts invalid input must fail the POM negative case:\n{proc.stdout}"
+
+
+def _keypad() -> CrawlResult:
+    """A passcode keypad whose keys all share one resource-id; only "5" unlocks. A tap by
+    the bare shared id lands on the first key ("1") and goes nowhere."""
+    keys = [_el("android.widget.Button", k, rid="key") for k in "1234567890"]
+    for i, key in enumerate(keys):
+        key.bounds = (i * 50, 100, i * 50 + 50, 150)
+    passcode = CrawlScreen(
+        "passcode", [_el("android.widget.TextView", "Enter passcode", clk=False), *keys], platform="android"
+    )
+    home = CrawlScreen(
+        "home",
+        [_el("android.widget.TextView", "Welcome", clk=False), _el("android.widget.Button", "Logout", rid="logout")],
+        platform="android",
+    )
+    res = CrawlResult(screens={"passcode": passcode, "home": home})
+    res.transitions = [("passcode", keys[4], "home")]
+    return res
+
+
+@pytest.mark.parametrize("style", ["flat", "pom"])
+def test_kit_taps_the_right_key_of_a_shared_id_keypad(tmp_path, style):
+    result = _keypad()
+    kit = _emit_kit(result, tmp_path) if style == "flat" else _emit_pom_kit(result, tmp_path)
+    proc = _run_pytest(kit, _fake_app(result, "com.x"), verbose=True)
+    assert proc.returncode == 0, f"the kit did not tap key 5:\n{proc.stdout}\n{proc.stderr}"
+    assert re.search(r"(welcome|home)\S*\s+PASSED", proc.stdout, re.I), proc.stdout
 
 
 def test_pom_conftest_reads_the_appium_server_env_var():
