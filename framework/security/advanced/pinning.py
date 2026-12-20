@@ -77,6 +77,11 @@ class CertificatePinningAnalyzer:
             re.compile(r"NSAllowsArbitraryLoads.*true", re.I),
         ]
 
+    @staticmethod
+    def reads(path: Path, platform: str) -> bool:
+        """Whether ``analyze_<platform>`` reads ``path`` as source (Java/Kotlin, or Swift/ObjC)."""
+        return path.suffix in ((".java", ".kt") if platform == "android" else (".swift", ".m", ".mm"))
+
     def analyze_android(self, source_dir: Path) -> List[SecurityVulnerability]:
         """Analyze Android app for certificate pinning"""
         vulnerabilities = []

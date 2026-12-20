@@ -199,6 +199,8 @@ class SASTResult:
     language: str = "auto"
     scan_time: str = field(default_factory=lambda: "")
     files_scanned: int = 0
+    # Source files of a language SAST has no rules for, by extension: {".go": 12}.
+    not_analysed: Dict[str, int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         from datetime import datetime
@@ -213,6 +215,7 @@ class SASTResult:
             "language": self.language,
             "scan_time": self.scan_time,
             "files_scanned": self.files_scanned,
+            "not_analysed": self.not_analysed,
             "summary": self.get_summary(),
         }
 

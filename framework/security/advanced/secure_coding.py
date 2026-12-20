@@ -1,11 +1,13 @@
 """Analyzer extracted from advanced_security (mechanical split; see advanced/base.py)."""
 
+import fnmatch
 import hashlib
 import logging
 import re
 from pathlib import Path
 from typing import ClassVar, List
 
+from framework.security.coverage import files_under
 from framework.security.advanced.base import (
     OWASPMobileTop10,
     RiskLevel,
@@ -79,16 +81,20 @@ class SecureCodingAnalyzer:
             ),
         ]
 
+    def reads(self, path: Path) -> bool:
+        """Whether ``analyze`` reads ``path`` (a ``SOURCE_GLOBS`` file)."""
+        return any(fnmatch.fnmatchcase(path.name, g) for g in self.SOURCE_GLOBS)
+
     def reads_any(self, source_dir: Path) -> bool:
         """Whether ``analyze`` would read at least one file under ``source_dir``."""
         return any(next(source_dir.rglob(g), None) is not None for g in self.SOURCE_GLOBS)
 
     def analyze(self, source_dir: Path) -> List[SecurityVulnerability]:
-        """Analyze source code for insecure practices"""
+        """Analyze the source files under ``source_dir`` (or the one file it names) for insecure practices."""
         vulnerabilities = []
 
-        for ext in self.SOURCE_GLOBS:
-            for file_path in source_dir.rglob(ext):
+        for file_path in files_under(source_dir):
+            if self.reads(file_path):
                 try:
                     content = file_path.read_text(encoding="utf-8", errors="ignore")
 

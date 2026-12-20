@@ -4,9 +4,10 @@ import hashlib
 import logging
 import re
 from pathlib import Path
-from typing import ClassVar, List, Optional
+from typing import ClassVar, List, Optional, Set
 
 from framework.security import patterns
+from framework.security.coverage import files_under
 from framework.security.advanced.base import (
     OWASPMobileTop10,
     RiskLevel,
@@ -58,7 +59,28 @@ def _inside_base64_blob(content: str, start: int, end: int) -> bool:
 
 # Labelled patterns (`password = "..."`) whose value may be a setting NAME: a preference-key
 # constant (`PASSWORD_KEY = "user_password_pref"`) is reported at low, "possible".
-_NAMEABLE = {"Password in Code", "Generic Secret", "Generic API Key"}
+_NAMEABLE = {"Password in Code", "Generic Secret", "Generic API Key", "Secret in Environment File"}
+# A Flutter localization file (.arb) maps message ids to UI text: in `"loginPassword": "Contraseña"`
+# the value is the label of a password field. The one labelled pattern whose value is free text is
+# not applied there; key formats (AKIA..., AIza..., sk_live_...) still are.
+_UI_TEXT_SUFFIX, _FREE_TEXT_PATTERN = ".arb", "Password in Code"
+# A dotenv file (.env, .env.local, .env-dev, direnv's .envrc) holds `NAME=value` lines, the value
+# mostly unquoted: the labelled patterns above want a quoted value (or high entropy), so
+# `DB_PASSWORD=Hk8#...` and a hex `JWT_SECRET=...` went unreported. There, a variable whose NAME
+# says it holds a secret is reported when its value is not a reference, URL or placeholder.
+_DOTENV_SECRET = SecretPattern(
+    "Secret in Environment File",
+    r"(?im)^[ \t]*(?:export[ \t]+)?(?P<name>[A-Za-z0-9_.]*"
+    r"(?:PASSWORD|PASSWD|PWD|PASSPHRASE|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY)[A-Za-z0-9_.]*)"
+    r"[ \t]*=[ \t]*([\"']?)(?P<value>(?!\$)[^\s\"']{8,})\2(?:[ \t]+#.*)?[ \t]*$",
+    RiskLevel.HIGH,
+    3.0,
+)
+
+
+def _is_dotenv(name: str) -> bool:
+    """Whether a file named ``name`` is a dotenv file (see ``_DOTENV_SECRET``)."""
+    return name in (".env", ".envrc") or name.startswith((".env.", ".env-"))
 
 
 class HardcodedSecretsScanner:
@@ -69,12 +91,17 @@ class HardcodedSecretsScanner:
     using pattern matching, entropy analysis, and context validation.
     """
 
-    # File suffixes scan_directory reads by default.
+    # File suffixes scan_directory reads by default (plus dotenv files, see ``reads``). ``.kts``
+    # is a Gradle Kotlin build script (build.gradle.kts); ``.arb`` a Flutter localization file.
     SCAN_EXTENSIONS: ClassVar[List[str]] = [
         ".py",
         ".java",
         ".kt",
+        ".kts",
         ".swift",
+        ".dart",
+        ".arb",
+        ".html",
         ".m",
         ".h",
         ".js",
@@ -156,6 +183,8 @@ class HardcodedSecretsScanner:
 
                 # Check for false positives
                 if self.is_false_positive(matched_text, context):
+                    continue
+                if pattern.name == _FREE_TEXT_PATTERN and filename.endswith(_UI_TEXT_SUFFIX):
                     continue
                 if _inside_base64_blob(content, match.start(), match.end()):
                     continue
@@ -263,26 +292,57 @@ class HardcodedSecretsScanner:
         ``root`` (the scanned directory), so a checkout under ``~/tests/`` is not all test code."""
         try:
             content = file_path.read_text(encoding="utf-8", errors="ignore")
-            return self.scan_content(
-                content, str(file_path), patterns.is_test_path(patterns.path_below(file_path, root))
-            )
+            in_test = patterns.is_test_path(patterns.path_below(file_path, root))
+            found = self.scan_content(content, str(file_path), in_test)
+            if _is_dotenv(file_path.name):
+                found += self._dotenv_secrets(content, str(file_path), {f.location for f in found}, in_test)
+            return found
         except Exception as e:
             logger.warning(f"Could not scan {file_path}: {e}")
             return []
 
+    def _dotenv_secrets(
+        self, content: str, filename: str, reported: Set[str], in_test: bool = False
+    ) -> List[SecurityVulnerability]:
+        """``_DOTENV_SECRET`` findings in a dotenv file, on lines no other pattern ``reported``
+        (``in_test``: the file is test code, see ``scan_content``)."""
+        found = []
+        for m in _DOTENV_SECRET.pattern.finditer(content):
+            name, value = m.group("name"), m.group("value")
+            line_num = content.count("\n", 0, m.start()) + 1
+            if (
+                f"{filename}:{line_num}" in reported
+                or "://" in value
+                or patterns.is_placeholder_value(value)
+                or self.is_false_positive(value, m.group(0))
+                or self.calculate_shannon_entropy(value) < _DOTENV_SECRET.entropy_threshold
+            ):
+                continue
+            vuln_id = hashlib.sha256(f"{filename}:{line_num}:{_DOTENV_SECRET.name}".encode()).hexdigest()[:12]
+            found.append(
+                self._vulnerability(
+                    _DOTENV_SECRET, m.group(0), f'{name} = "{value}"', filename, line_num, vuln_id, in_test
+                )
+            )
+        return found
+
+    def reads(self, path: Path) -> bool:
+        """Whether ``scan_directory`` reads ``path``: a ``SCAN_EXTENSIONS`` suffix, or a dotenv
+        file (``.env``, ``.env.local``, ``.env-dev``, ``.envrc`` — whose ``Path.suffix`` is empty or
+        not ``.env``)."""
+        return path.suffix in self.SCAN_EXTENSIONS or _is_dotenv(path.name)
+
     def reads_any(self, directory: Path) -> bool:
         """Whether ``scan_directory`` would read at least one file under ``directory``."""
-        return any(p.is_file() and p.suffix in self.SCAN_EXTENSIONS for p in directory.rglob("*"))
+        return any(self.reads(p) for p in files_under(directory))
 
     def scan_directory(self, directory: Path, extensions: Optional[List[str]] = None) -> List[SecurityVulnerability]:
-        """Scan directory recursively for hardcoded secrets"""
-        if extensions is None:
-            extensions = self.SCAN_EXTENSIONS
-
+        """Scan ``directory`` recursively (or the one file it names) for hardcoded secrets."""
         vulnerabilities = []
-        for file_path in directory.rglob("*"):
-            if file_path.is_file() and file_path.suffix in extensions:
-                vulnerabilities.extend(self.scan_file(file_path, directory))
+        root = directory if directory.is_dir() else None
+        for file_path in files_under(directory):
+            if file_path.suffix in extensions if extensions is not None else self.reads(file_path):
+                vulnerabilities.extend(self.scan_file(file_path, root))
 
         return vulnerabilities
 

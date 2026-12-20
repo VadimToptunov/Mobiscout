@@ -1,11 +1,13 @@
 """Analyzer extracted from advanced_security (mechanical split; see advanced/base.py)."""
 
+import fnmatch
 import hashlib
 import logging
 import re
 from pathlib import Path
 from typing import ClassVar, List
 
+from framework.security.coverage import files_under
 from framework.security.advanced.base import (
     OWASPMobileTop10,
     RiskLevel,
@@ -47,6 +49,12 @@ class PrivacyComplianceChecker:
             re.compile(r"adjust\.com", re.I),
         ]
 
+    def reads(self, path: Path, source_dir: Path) -> bool:
+        """Whether the logging or tracking-SDK check run on ``source_dir`` reads ``path``: a
+        ``SOURCE_GLOBS`` file, a Gradle file, or ``source_dir``'s Podfile."""
+        globs = [*self.SOURCE_GLOBS, "*.gradle*"]
+        return path == source_dir / "Podfile" or any(fnmatch.fnmatchcase(path.name, g) for g in globs)
+
     def reads_any(self, source_dir: Path) -> bool:
         """Whether the logging or tracking-SDK check would read at least one file under ``source_dir``."""
         globs = [*self.SOURCE_GLOBS, "*.gradle*"]
@@ -64,8 +72,8 @@ class PrivacyComplianceChecker:
             re.compile(r"logger\.\w+\s*\([^)]*", re.I),
         ]
 
-        for ext in self.SOURCE_GLOBS:
-            for file_path in source_dir.rglob(ext):
+        for file_path in files_under(source_dir):
+            if any(fnmatch.fnmatchcase(file_path.name, g) for g in self.SOURCE_GLOBS):
                 try:
                     content = file_path.read_text(encoding="utf-8", errors="ignore")
 
@@ -104,7 +112,7 @@ class PrivacyComplianceChecker:
         found_trackers = set()
 
         # Check Gradle files
-        for gradle_file in source_dir.rglob("*.gradle*"):
+        for gradle_file in (p for p in files_under(source_dir) if fnmatch.fnmatchcase(p.name, "*.gradle*")):
             try:
                 content = gradle_file.read_text(encoding="utf-8", errors="ignore")
                 for pattern in self.tracking_patterns:

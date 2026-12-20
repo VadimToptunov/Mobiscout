@@ -76,6 +76,10 @@ class CryptoAnalyzer:
     # judged by the value's shape and the identifier (see ``_key_kind``), because on real apps
     # these regexes mostly match key NAMES (UserDefaults / preference / Bundle / analytics keys).
     LABELLED_KEY_RULES = (0, 1)
+    # Dart: a bare ``key:`` named argument names a widget or controller
+    # (``YoutubePlayerController(key: 'youtube-player')``), and a value holding ``$`` interpolation
+    # (``'$resourceId$suffix'``) is built at run time — neither is key material (see ``_key_kind``).
+    DART_KEY_ARGUMENT = re.compile(r"""(?<![\w$'"])key\s*:\s*['"][^'"\n]*['"]""")
 
     # Regex rules as ordered pattern STRINGS, so the whole scan runs through ONE batched
     # native.scan_lines call (RegexSet — one pass, files in parallel) instead of a re.search
@@ -102,6 +106,7 @@ class CryptoAnalyzer:
         in line order — so the batched path yields exactly the same findings as ``analyze``."""
         _pats, meta = self._rules()
         n_algo = len(meta)
+        dart = file_path.lower().endswith(".dart")
         findings: List[SASTFinding] = []
         for i, line in enumerate(content.splitlines(), 1):
             line_hits = hits.get(i, ())
@@ -152,13 +157,13 @@ class CryptoAnalyzer:
                 if (n_algo + ki) in line_hits and ki not in self.LABELLED_KEY_RULES:
                     findings.append(self._hardcoded_key(file_path, i, line))
             if any(n_algo + ki in line_hits for ki in self.LABELLED_KEY_RULES):
-                kind = self._key_kind(line, in_test)
+                kind = self._key_kind(line, in_test, dart)
                 if kind is not None:
                     findings.append(self._hardcoded_key(file_path, i, line, kind))
         return findings
 
-    @staticmethod
-    def _key_kind(line: str, in_test: bool) -> "str | None":
+    @classmethod
+    def _key_kind(cls, line: str, in_test: bool, dart: bool = False) -> "str | None":
         """How a labelled-key hit on ``line`` is reported, judged per ``name = "value"`` assignment
         (the most severe wins); ``None`` when no assignment on the line holds a key:
 
@@ -173,10 +178,13 @@ class CryptoAnalyzer:
 
         Not a key: a value under a key-NAME identifier that reads as a name or message
         (``lastModifiedKey = "lastModified"``, ``forInfoDictionaryKey: "AppGroup"``,
-        ``NSLocalizedDescriptionKey: "HTTP error"``, ``key = "topic-$topicId"``)."""
+        ``NSLocalizedDescriptionKey: "HTTP error"``, ``key = "topic-$topicId"``), and in ``dart``
+        a widget ``key:`` argument or an interpolated value (see ``DART_KEY_ARGUMENT``)."""
         kinds = []
+        if dart:
+            line = cls.DART_KEY_ARGUMENT.sub("", line)
         for name, value in patterns.assignments(line):
-            if not patterns.names_a_key(name) or len(value) < 8:
+            if not patterns.names_a_key(name) or len(value) < 8 or (dart and "$" in value):
                 continue
             if patterns.is_google_api_key(value):
                 kinds.append("google")

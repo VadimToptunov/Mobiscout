@@ -3,7 +3,7 @@
 import logging
 import re
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from framework.security.sast._scan import regex_hits
 from framework.security.sast.base import (
@@ -24,6 +24,7 @@ _JVM = frozenset({".java", ".kt"})
 _APPLE = frozenset({".swift", ".m", ".h"})
 _XML = frozenset({".xml"})
 _PLIST = frozenset({".plist"})
+_DART = frozenset({".dart"})
 
 # TLS validation that accepts everything (Java/Kotlin). Naming a TrustManager/HostnameVerifier
 # type is not a finding: TrustManagerFactory is how correct pinning code is written. These match
@@ -43,15 +44,20 @@ _LOG_CALL = re.compile(
 _NO_OP = re.compile(r"[\s;]*(?:return\b[\s;]*)?")
 
 
-def _does_nothing(content: str, open_brace: int) -> bool:
-    """Whether the ``{...}`` body opening at ``open_brace`` only logs (or is empty)."""
+def _body(content: str, open_brace: int) -> Optional[str]:
+    """The text inside the ``{...}`` block opening at ``open_brace`` (None if it never closes)."""
     depth = 0
     for i in range(open_brace, len(content)):
         depth += {"{": 1, "}": -1}.get(content[i], 0)
         if depth == 0:
-            body = _LOG_CALL.sub("", _STRIPPED.sub("", content[open_brace + 1 : i]))
-            return bool(_NO_OP.fullmatch(body))
-    return False
+            return content[open_brace + 1 : i]
+    return None
+
+
+def _does_nothing(content: str, open_brace: int) -> bool:
+    """Whether the ``{...}`` body opening at ``open_brace`` only logs (or is empty)."""
+    body = _body(content, open_brace)
+    return body is not None and bool(_NO_OP.fullmatch(_LOG_CALL.sub("", _STRIPPED.sub("", body))))
 
 
 _TRUST_ALL = (
@@ -85,6 +91,53 @@ _TRUST_ALL = (
         "HostnameVerifier accepts every hostname",
     ),
 )
+
+
+# Dart (dart:io): a bad-certificate callback that returns true accepts every certificate —
+# `client.badCertificateCallback = (cert, host, port) => true`, a `{ ... return true; }` body that
+# only logs before it (as for checkServerTrusted), SecureSocket's `onBadCertificate: (_) => true`,
+# or a tear-off (`= _acceptAll`) of a function or closure in the file that does the same. A callback
+# that decides (`=> host == ...`) is not.
+_DART_BAD_CERT = re.compile(
+    r"\b(?:badCertificateCallback|onBadCertificate)\s*[=:]\s*"
+    r"(?:\([^)]*\)\s*(?:=>\s*true\b|\{)|(?P<ref>[A-Za-z_$][\w$]*)\b(?!\s*\())",
+    re.S,
+)
+# Dart bodies hold single- as well as double-quoted strings, and log with print/debugPrint/log().
+_DART_STRIPPED = re.compile(r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'", re.S)
+_DART_LOG_CALL = re.compile(
+    r"\b(?:debugPrint|print|log|(?:developer|_?log(?:ger)?|_?LOG(?:GER)?|Log)\.\w+)\s*\((?:[^()]|\([^()]*\))*\)"
+)
+_RETURNS_TRUE = re.compile(r"[\s;]*return\s+true\s*;[\s;]*")
+
+
+def _dart_accepts_all(content: str, m: "re.Match[str]") -> bool:
+    """Whether the callback ``m`` (a ``_DART_BAD_CERT`` match) returns true and does nothing else
+    but log. A tear-off is resolved to a function or closure of that name in the same file."""
+    if m.group("ref") is None:
+        ends = [m.end()]
+    else:
+        decl = re.compile(
+            r"(?<![\w$.])" + re.escape(m.group("ref")) + r"\s*(?:=\s*)?\([^)]*\)\s*(?:=>\s*true\b|\{)", re.S
+        )
+        ends = [d.end() for d in decl.finditer(content)]
+    for end in ends:
+        if content[end - 1] != "{":
+            return True
+        body = _body(content, end - 1)
+        if body is not None and _RETURNS_TRUE.fullmatch(_DART_LOG_CALL.sub("", _DART_STRIPPED.sub("", body))):
+            return True
+    return False
+
+
+_DART_TRUST_ALL = (
+    (
+        _DART_BAD_CERT,
+        "Bad-certificate callback",
+        "Bad-certificate callback returns true: every server certificate is accepted",
+    ),
+)
+_TRUST_ALL_BY_SUFFIX = {**{s: _TRUST_ALL for s in _JVM}, **{s: _DART_TRUST_ALL for s in _DART}}
 
 
 class InsecureAPIAnalyzer:
@@ -206,14 +259,18 @@ class InsecureAPIAnalyzer:
 
     @staticmethod
     def _trust_all(file_path: str, content: str) -> Dict[int, List[SASTFinding]]:
-        """Trust-all TLS overrides in a Java/Kotlin file, by line (see ``_TRUST_ALL``)."""
+        """Trust-all TLS overrides in a Java/Kotlin or Dart file, by line (see ``_TRUST_ALL``,
+        ``_DART_TRUST_ALL``)."""
         out: Dict[int, List[SASTFinding]] = {}
-        if Path(file_path).suffix.lower() not in _JVM:
+        rules = _TRUST_ALL_BY_SUFFIX.get(Path(file_path).suffix.lower(), ())
+        if not rules:
             return out
         lines = content.splitlines()
-        for rx, name, desc in _TRUST_ALL:
+        for rx, name, desc in rules:
             for m in rx.finditer(content):
                 if rx is _CHECK_SERVER_TRUSTED and m.group().endswith("{") and not _does_nothing(content, m.end() - 1):
+                    continue
+                if rx is _DART_BAD_CERT and not _dart_accepts_all(content, m):
                     continue
                 line_no = content.count("\n", 0, m.start()) + 1
                 severity, cwe = default_severity_and_cwe(VT.IMPROPER_CERT_VALIDATION)

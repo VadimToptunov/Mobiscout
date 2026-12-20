@@ -195,7 +195,8 @@ ADVANCED_SECRET_SPECS: List[Tuple[str, str, str, float]] = [
     ),
     # Passwords. The value is one quoted single-line literal (it may be wrapped onto the next line
     # after ``=``): the old ``["'\s:=]+["'][^"']{8,}`` read ``password = ""`` as the opening quote,
-    # the closing quote, then the next line(s) up to some later quote.
+    # the closing quote, then the next line(s) up to some later quote — or the text between two
+    # literals (``'password '),\n  TextSpan(text: '``) as the value.
     (
         "Password in Code",
         r'(?i)(?:password|passwd|pwd)["\']?[ \t]*(?::|==?)\s*@?["\'][^"\'\n]{8,}["\']',
@@ -239,10 +240,13 @@ TOKEN_FP_PATTERN = re.compile(
 
 # Structural placeholders (never a real secret regardless of context).
 STRUCTURAL_FP_PATTERNS = [
-    re.compile(r"<[^>]+>"),  # XML/HTML placeholders
     re.compile(r"\$\{[^}]+\}"),  # Variable substitution
     re.compile(r"%[sd]"),  # Format strings
 ]
+# An angle-bracket placeholder (`<your-key>`) only when it is in the match itself: an HTML/XML tag
+# merely next to a key (`...js?key=AIza..."></script>`, `<string name="k">sk_live_...</string>`)
+# is markup around a real value, not a placeholder.
+ANGLE_PLACEHOLDER = re.compile(r"<[^>]+>")
 
 
 # A preference-key constant NAMES a stored setting (`PASSWORD_KEY = "user_password_pref"`); it is
@@ -251,6 +255,8 @@ STRUCTURAL_FP_PATTERNS = [
 # "possible", only when the value is name-shaped AND the identifier says it is a setting name:
 #   - it starts or ends with pref/prefs/preference(s): PREF_PASSWORD, authTokenPref;
 #   - it is a stored field + "key": PASSWORD_KEY, TOKEN_KEY, passwordKey (not AES_KEY, secretKey);
+#   - it ends in "key", names no key material (aes, secret, api, ...) and its value is a name of
+#     lowercase words: onboardingSeenKey = "onboarding_seen_flag", themeModeKey = "settings.theme_mode";
 #   - a constant whose value restates it, in any case style: SECRET_KEY = "secret_key",
 #     KEY_PASSWORD = "password", lastModifiedKey = "lastModified" (a leading KEY_/PREF_/EXTRA_/ARG_
 #     or a trailing Key dropped);
@@ -261,6 +267,11 @@ _IDENTIFIER_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
 _PREF_WORDS = {"pref", "prefs", "preference", "preferences"}
 _STORED_FIELDS = {"password", "passwd", "pwd", "passcode", "pin", "token", "username", "user", "login", "email"}
 _NAME_PREFIXES = {"key", "pref", "prefs", "extra", "arg"}
+# Words that make a "...key" identifier name a credential besides the secret words of
+# ``names_a_secret``: an API / access / client / app / master key (see ``names_key_material``).
+_CREDENTIAL_KEY_WORDS = {"api", "access", "client", "app", "master"}
+# A setting name made of lowercase words: "onboarding_seen_flag", "settings.theme_mode".
+_WORDS_NAME = re.compile(r"[a-z][a-z0-9]*(?:[._-][a-z][a-z0-9]*)+")
 
 
 def _words(name: str) -> List[str]:
@@ -283,6 +294,8 @@ def names_a_setting(text: str) -> bool:
     if words[0] in _PREF_WORDS or words[-1] in _PREF_WORDS:
         return True
     if len(words) > 1 and words[-1] == "key" and words[-2] in _STORED_FIELDS:
+        return True
+    if len(words) > 1 and words[-1] == "key" and not names_key_material(identifier) and _WORDS_NAME.fullmatch(value):
         return True
     stated = words[1:] if words[0] in _NAME_PREFIXES else words
     unsuffixed = stated[:-1] if len(stated) > 1 and stated[-1] == "key" else stated
@@ -408,6 +421,12 @@ def names_a_secret(identifier: str) -> bool:
     return any(w in lowered for w in _SECRET_WORDS) or bool(_SHORT_SECRET_WORDS & set(_words(identifier)))
 
 
+def names_key_material(identifier: str) -> bool:
+    """Whether a "...key" ``identifier`` names key material (``aesKey``, ``signingKey``, ``apiKey``,
+    ``clientKey``), not a stored setting (``onboardingSeenKey``, ``themeModeKey``)."""
+    return names_a_secret(identifier) or bool(_CREDENTIAL_KEY_WORDS & set(_words(identifier)))
+
+
 def assignments(text: str) -> List[Tuple[str, str]]:
     """Every ``identifier = "value"`` (or ``"key": "value"``, ``label: "value"``) in ``text``."""
     return [(m.group(1), m.group(2)) for m in _ASSIGNMENT.finditer(text)]
@@ -448,6 +467,8 @@ def is_false_positive(match: str, context: str) -> bool:
     the match, not a wide span.
     """
     if TOKEN_FP_PATTERN.search(match) or TOKEN_FP_PATTERN.search(context):
+        return True
+    if ANGLE_PLACEHOLDER.search(match):
         return True
 
     for fp_pattern in STRUCTURAL_FP_PATTERNS:
