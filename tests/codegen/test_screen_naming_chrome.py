@@ -842,3 +842,153 @@ def test_digit_led_titles_name_their_tests_and_journey():
     assert (
         "The journey from Security through 2-Step Verification, 1-Click Checkout to 3 Ways to Pay" in stories
     ), stories
+
+
+# --- Round 4: a heading most screens share is chrome only on the entry screen, never on a form --
+
+
+def _toolbar(title):
+    return [
+        _el(rid="com.x:id/toolbar", bounds=(0, 66, 1080, 220), cls="android.view.ViewGroup"),
+        _tap("", "", (0, 80, 140, 210)),
+        _el(title, bounds=(160, 100, 900, 190)),
+    ]
+
+
+def _with_up(title):
+    els = _toolbar(title)
+    els[1] = _el(desc="Navigate up", clk=True, bounds=(0, 80, 140, 210), cls="android.widget.ImageButton")
+    return els
+
+
+def test_detail_screens_of_one_kind_are_named_by_their_heading_not_their_data():
+    # Three transaction details differing by one optional row do not nest, and make up most of
+    # a small crawl: their shared "Transaction details" is still their name — not the merchant
+    # or the person each shows, which would change run to run and leak into file names.
+    def detail(name, amount, extra):
+        return _with_up("Transaction details") + [
+            _el(name, rid="com.x:id/counterparty", bounds=(40, 300, 1040, 380)),
+            _el(amount, rid="com.x:id/amount", bounds=(40, 400, 1040, 480)),
+            _el("8 Jul 2024", rid="com.x:id/date", bounds=(40, 500, 1040, 580)),
+            extra,
+            _tap("com.x:id/report", "Report a problem", (40, 1800, 1040, 1900)),
+        ]
+
+    names = ["Starbucks", "Jane Doe", "Netflix"]
+    rows = [_tap("com.x:id/row", n, (0, 300 + 100 * i, 1080, 400 + 100 * i)) for i, n in enumerate(names)]
+    result = _result(
+        ("list", _toolbar("Activity") + rows),
+        (
+            "card",
+            detail("Starbucks", "-€3.50", _el("Visa ••4242", rid="com.x:id/card_used", bounds=(40, 600, 1040, 680))),
+        ),
+        ("tr", detail("Jane Doe", "-€50.00", _el("DE89 3704 0044", rid="com.x:id/iban", bounds=(40, 600, 1040, 680)))),
+        ("sub", detail("Netflix", "-€12.99", _el("Monthly", rid="com.x:id/recurrence", bounds=(40, 600, 1040, 680)))),
+        ("home", _toolbar("Home") + [_el("Hi", rid="com.x:id/hi"), _tap("com.x:id/act", "Activity")]),
+        taps=[("list", rows[0], "card"), ("list", rows[1], "tr"), ("list", rows[2], "sub")],
+    )
+    pages = _page_names(result)
+    assert pages[1:4] == ["TransactionDetails", "TransactionDetails3", "TransactionDetails4"], pages
+    cases = _case_names(result)
+    assert "tapping_starbucks_opens_transaction_details" in cases, cases
+    assert not any(n in c for c in cases for n in ("opens_starbucks", "jane_doe_screen", "netflix_screen")), cases
+
+
+def test_a_screen_in_three_swapped_states_keeps_its_heading():
+    # A Material login recorded three ways — helper text, the error replacing it, a progress
+    # bar replacing the button — none nesting another: "Sign in" on 3 of 5 shapes is a form's
+    # heading, not chrome; and a settings list scrolled to three positions is still Settings.
+    def login(*middle):
+        return [
+            _el("Sign in", rid="com.x:id/title", bounds=(40, 150, 1040, 250)),
+            _field("com.x:id/email", "Email", (40, 400, 1040, 500)),
+            *middle,
+            _field("com.x:id/password", "Password", (40, 620, 1040, 720)),
+        ]
+
+    login_btn = _tap("com.x:id/login", "Log in", (40, 1800, 1040, 1900))
+    helper = _el("We never share your email", rid="com.x:id/textinput_helper_text", bounds=(40, 510, 1040, 560))
+    error = _el("Enter a valid email", rid="com.x:id/textinput_error", bounds=(40, 510, 1040, 560))
+    progress = _el(rid="com.x:id/progress", bounds=(500, 1800, 580, 1880), cls="android.widget.ProgressBar")
+    accounts_btn = _tap("com.x:id/accounts", "Accounts")
+    result = _result(
+        ("login", login(helper) + [login_btn]),
+        ("login_err", login(error) + [_tap("com.x:id/login", "Log in", (40, 1800, 1040, 1900))]),
+        ("login_busy", login() + [progress]),
+        ("home", _toolbar("Home") + [_el("Welcome", rid="com.x:id/welcome"), accounts_btn]),
+        ("acc", _with_up("Accounts") + [_el("Checking", rid="com.x:id/acc_name"), _tap("com.x:id/det", "Details")]),
+        taps=[("login", login_btn, "home"), ("home", accounts_btn, "acc")],
+    )
+    assert _page_names(result)[:3] == ["SignIn", "SignIn2", "SignIn3"]
+    cases = build_test_model(result, "com.x").cases
+    assert "rejects_empty_input_on_sign_in" in {c.name for c in cases}
+    assert "The journey from Sign in through Home to Accounts" in [c.description for c in cases]
+
+    def settings(caption, prefs):
+        els = _with_up("Settings") + [_el(caption, rid=f"com.x:id/cat_{caption.lower()}", bounds=(40, 250, 1040, 300))]
+        return els + [
+            _tap(f"com.x:id/pref_{p.lower()}", p, (0, 320 + 100 * i, 1080, 420 + 100 * i)) for i, p in enumerate(prefs)
+        ]
+
+    gear = _tap("com.x:id/open_settings", "Settings")
+    scrolled = _result(
+        ("home", _toolbar("Home") + [_el("Hello", rid="com.x:id/hello"), gear]),
+        ("top", settings("General", ["Wi-Fi", "Bluetooth", "Display"])),
+        ("bottom", settings("Support", ["Battery", "Storage", "About"])),
+        ("mid", settings("Privacy", ["Location", "Camera"])),
+        ("profile", _with_up("Profile") + [_el("Alex", rid="com.x:id/name"), _tap("com.x:id/edit", "Edit")]),
+        taps=[("home", gear, "top")],
+    )
+    assert _page_names(scrolled)[1:4] == ["Settings", "Settings3", "Settings4"]
+    assert "tapping_settings_opens_settings" in _case_names(scrolled)
+
+
+@pytest.mark.parametrize("title", ["3 ways to pay", "5 star hotels", "10 best deals", "2 step verification"])
+def test_a_sentence_case_title_led_by_a_number_is_still_a_name(title):
+    assert not _looks_like_data(title)
+
+
+def test_sentence_case_digit_led_titles_name_their_tests_and_journey():
+    def screen(fp, title, label):
+        return fp, (_toolbar(title) if fp == "sec" else _with_up(title)) + [_tap(f"com.x:id/{fp}_btn", label)]
+
+    screens = [
+        screen("sec", "Security", "Set up"),
+        screen("ways", "3 ways to pay", "Choose"),
+        screen("deals", "10 best deals", "Shop"),
+        screen("hotels", "5 star hotels", "Book"),
+    ]
+    btn = {fp: els[-1] for fp, els in screens}
+    result = _result(
+        *screens, taps=[("sec", btn["sec"], "ways"), ("ways", btn["ways"], "deals"), ("deals", btn["deals"], "hotels")]
+    )
+    cases = build_test_model(result, "com.x").cases
+    names = {c.name for c in cases}
+    want = {"ways_to_pay_screen_shows_expected_controls", "star_hotels_screen_shows_expected_controls"}
+    assert want | {"tapping_set_up_opens_ways_to_pay"} <= names, sorted(names)
+    assert not names & {"choose_screen_shows_expected_controls", "book_screen_shows_expected_controls"}, sorted(names)
+    stories = [c.description for c in cases]
+    assert any(s.startswith("The journey from Security through 3 ways to pay") for s in stories), stories
+
+
+def test_wizard_steps_with_field_labels_are_named_by_their_shared_heading():
+    # Each step of a sign-up wizard has its field's label: "Create account" on 3 of 4 screens is
+    # the form's heading, and the form tests read as form tests, not as "rejects_empty_input_on_email".
+    def step(label, rid, hint, btn="Next"):
+        return [
+            _el("Create account", rid="com.x:id/title", bounds=(40, 150, 1040, 250)),
+            _el(label, rid=f"com.x:id/lbl_{rid}", bounds=(40, 300, 400, 350)),
+            _field(f"com.x:id/{rid}", hint, (40, 600, 1040, 700)),
+            _tap(f"com.x:id/{btn.lower()}", btn),
+        ]
+
+    result = _result(
+        ("s1", step("Email", "email", "you@example.com")),
+        ("s2", step("Full name", "name", "Jane Doe")),
+        ("s3", step("Phone", "phone", "+1 555", "Finish")),
+        ("done", [_el("Welcome aboard", rid="com.x:id/done_title"), _tap("com.x:id/start", "Start")]),
+    )
+    assert _page_names(result) == ["CreateAccount", "CreateAccount2", "CreateAccount3", "WelcomeAboard"]
+    names = _case_names(result)
+    assert {"create_account_screen_shows_expected_controls", "rejects_empty_input_on_create_account"} <= set(names)
+    assert not any(n.startswith("email") or n.endswith("_on_email") for n in names), names

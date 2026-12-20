@@ -331,15 +331,16 @@ _SCREEN_ROOT = "screen root"
 _TAG_ROOT = re.compile(r"(?:^|[.:/])([^.:/]+)\.(?:root|screen|page|gate)$")
 # What a root tag says when it names no screen: ``main.root``, ``app.root``.
 _GENERIC_ROOT_WORDS = {"root", "screen", "page", "gate", "main", "content", "container", "fragment", "activity", "app"}
-# A count, amount or date reads as a signed number (``+0.40% today``), a number then a
+# A count, amount or date reads as a signed number (``+0.40% today``), a number then one
 # lowercase word (``4 transactions``), a time (``19:40``) or a day next to a month (``8 Jul``,
 # ``May 2024``) — not a word then a number (``Step 1 of 3``, ``Level 2``, ``iPhone 15``) nor a
-# number led name (``2-Step Verification``, ``3 Ways to Pay``, ``7-Eleven``), which are names.
+# number led name (``2-Step Verification``, ``3 Ways to Pay``, ``3 ways to pay``, ``7-Eleven``),
+# which are names.
 _MONTH = (
     r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
     r"|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
 )
-_COUNT = re.compile(r"^(?:[+\-−]\d|\d[\d.,]*\s+[a-z])")
+_COUNT = re.compile(r"^(?:[+\-−]\d|\d[\d.,]*\s+[a-z]+$)")
 _VALUE = re.compile(rf"\d:\d\d|\b\d{{1,2}}\s+{_MONTH}\b|\b{_MONTH}\.?\s+\d", re.IGNORECASE)
 
 
@@ -451,14 +452,21 @@ def _chrome(result: CrawlResult, app_package: str) -> Chrome:
     master gave. A key inside the screen's own root on more
     than half of them is chrome there too (``_IN_ROOT``): every root spans the window and
     holds the app bar. The entry screen's ``home.root``, still in the tree under every screen
-    pushed over it but their root only on its own, is not. Deterministic: a pure count.
+    pushed over it but their root only on its own, is not. Chrome is on the entry screen too
+    (the first the crawl recorded): app chrome is on the screen the app opens to, while a
+    heading most screens share but the entry does not names a kind of screen the crawl dwelt
+    on — item details, the pages of a settings list — and still names each of them.
+    Deterministic: a pure count.
 
     Also carries every id that is some screen's own root (``_SCREEN_ROOT``), however few the
     screens: :func:`_own` tells the screen beneath an overlay from a header by it."""
     groups: List[tuple[set, set]] = []  # (the first state's shape, every key of all its states)
     screen_roots: set = set()
-    for screen in result.screens.values():
+    entry: set = set()
+    for index, screen in enumerate(result.screens.values()):
         owned = _owned(screen, app_package)
+        if index == 0:
+            entry = set().union(*_screen_keys(owned))
         area = _screen_area(owned)
         screen_roots.update((_SCREEN_ROOT, e.resource_id) for e in owned if _root_like(e) and _spans_screen(e, area))
         shape = _shape(owned)
@@ -471,7 +479,11 @@ def _chrome(result: CrawlResult, app_package: str) -> Chrome:
         else:
             group[1].update(keys | in_root)
     counts: Counter = Counter(key for _, keys in groups for key in keys)
-    shared = {key for key, n in counts.items() if n >= _CHROME_MIN_SCREENS and n > len(groups) * _CHROME_SHARE}
+    shared = {
+        key
+        for key, n in counts.items()
+        if n >= _CHROME_MIN_SCREENS and n > len(groups) * _CHROME_SHARE and key in entry
+    }
     return frozenset(screen_roots | shared)
 
 
@@ -482,7 +494,11 @@ def _own(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> Callable[[C
     Home's own. Text inside another screen's root (the screen beneath, ``_SCREEN_ROOT``) is not
     this screen's; text outside every root (an activity toolbar, a ``header_root``) is, unless
     chrome. A screen whose every text is chrome is the screen the others overlay, and nothing
-    on it is chrome."""
+    on it is chrome. Nor is anything on a form (a screen with an input): past its heading come
+    field labels, helper and error texts, which name a field, not the screen — the heading
+    names a form however many screens share it (a wizard's steps, a sign-in in three states)."""
+    from framework.crawler.classify import classify
+
     root = _screen_root(owned, chrome)
     controls = _controls(owned)
     keys = {key for key in (_chrome_key(e, controls) for e in owned) if key[1]}
@@ -495,7 +511,7 @@ def _own(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> Callable[[C
         and not _contains(r, root)
         and (_SCREEN_ROOT, r.resource_id) in chrome
     ]
-    if keys and keys <= chrome:
+    if (keys and keys <= chrome) or any(classify(e)[0] == "input" for e in owned):
         chrome = frozenset()
 
     def own(e: CrawlElement) -> bool:
