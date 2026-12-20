@@ -9,6 +9,10 @@ Each test pins one false statement a real kit printed:
 (c) "0/0 (0%)" coverage lines for a crawl with nothing to measure;
 (d) "No browsable deeplinks were declared" when the app's manifest was never read;
 (e) the flat pytest header telling a Compose app whose controls all carry ids to add them.
+
+Each fix is held to its own evidence too: a crawler re-launch is no way back, the root of the
+screen beneath a sheet is not the sheet's, a content-desc is not an id, and every manifest of a
+multi-manifest project is read.
 """
 
 import plistlib
@@ -93,6 +97,26 @@ def test_a_screen_with_its_own_root_id_is_a_mobiscout_limitation_not_missing_app
 def test_a_screen_without_any_id_still_gets_the_add_an_id_advice():
     skips = _arrival_skips(_twin_transactions(root=False))
     assert skips and all("give the screen an accessibility id" in r for r in skips), skips
+
+
+def test_a_sheet_over_the_entry_does_not_claim_the_entrys_root_id_as_its_own():
+    # Two bottom sheets with no id of their own over Home: Home's ``home.root`` is still in the
+    # tree beneath them, so it is the root Mobiscout reads — but it is Home's, not the sheet's.
+    home_root = _el(rid="home.root", bounds=(0, 0, 1080, 2220), cls="android.widget.FrameLayout")
+    quick, more = _tap("home.quick", "Quick actions"), _tap("home.more", "More", (0, 1200, 1080, 1300))
+    title = _el("Home", bounds=(55, 121, 561, 219))
+    sheet = [home_root, title, _el("Options", bounds=(55, 1500, 600, 1580)), _tap("", "Apply", (0, 2000, 1080, 2100))]
+    result = _result(
+        ("home", [home_root, title, quick, more]),
+        ("sheet1", list(sheet)),
+        ("sheet2", [*sheet, _el("4 results", bounds=(55, 1600, 600, 1640))]),
+        taps=[("home", quick, "sheet1"), ("home", more, "sheet2")],
+    )
+    skips = _arrival_skips(result)
+    assert skips, "the id-less sheet must leave an arrival unprovable"
+    for reason in skips:
+        assert "home.root" not in reason and "Mobiscout limitation" not in reason, reason
+        assert "give the screen an accessibility id" in reason, reason
 
 
 # ---- (b) ways back the crawl saw count -------------------------------------------------------
@@ -218,6 +242,77 @@ def test_a_failed_return_is_not_recorded():
     assert result.back_returns == [] and result.returns_by_dismiss == []
 
 
+_HOME = (
+    '<hierarchy><node class="android.widget.TextView" text="Home" package="com.x" clickable="false" '
+    'bounds="[0,0][500,90]"/><node class="android.widget.Button" text="Open" resource-id="com.x:id/open" '
+    'package="com.x" clickable="true" bounds="[0,1000][1080,1100]"/></hierarchy>'
+)
+_DONE = (
+    '<hierarchy><node class="android.widget.TextView" text="Setup complete" package="com.x" clickable="false" '
+    'bounds="[0,0][700,90]"/></hierarchy>'
+)
+_EDIT = (
+    '<hierarchy><node class="android.widget.TextView" text="Edit profile" package="com.x" clickable="false" '
+    'bounds="[0,0][700,90]"/><node class="android.widget.Button" text="Cancel" package="com.x" '
+    'clickable="true" bounds="[0,1800][1080,1900]"/></hierarchy>'
+)
+_CRASH = (
+    '<hierarchy><node class="android.widget.TextView" text="com.x keeps stopping" package="android" '
+    'clickable="false" bounds="[0,800][1080,900]"/></hierarchy>'
+)
+_LAUNCHER = (
+    '<hierarchy><node class="android.widget.TextView" text="Phone" package="com.android.launcher" '
+    'clickable="true" bounds="[0,2000][200,2100]"/></hierarchy>'
+)
+
+
+class _RelaunchApp:
+    """Home's "Open" shows ``child``. ``"done"``: a leaf whose Back leaves the app for the
+    launcher. ``"edit"``: a sheet Back leaves open, whose Cancel crashes the app. Either way only
+    the crawler's re-launch lands on Home again — no way back the user has."""
+
+    def __init__(self, child):
+        self.cur, self.child = "home", child
+
+    def page_source(self):
+        return {"home": _HOME, "done": _DONE, "edit": _EDIT, "crash": _CRASH, "launcher": _LAUNCHER}[self.cur]
+
+    def current_package(self):
+        return {"crash": "android", "launcher": "com.android.launcher"}.get(self.cur, PKG)
+
+    def tap(self, x, y):
+        if self.cur == "home" and 1000 <= y <= 1100:
+            self.cur = self.child
+        elif self.cur == "edit" and 1800 <= y <= 1900:
+            self.cur = "crash"
+
+    def back(self):
+        if self.cur == "done":
+            self.cur = "launcher"
+
+    def launch(self, *_a, **_k):
+        self.cur = "home"
+
+    def type_text(self, _text):
+        pass
+
+    def screen_size(self):
+        return (1080, 2200)
+
+    def swipe(self, *_a, **_k):
+        pass
+
+
+@pytest.mark.parametrize("child", ["done", "edit"])
+def test_a_relaunch_onto_the_entry_is_no_way_back(child, tmp_path):
+    result = AppCrawler(_RelaunchApp(child), PKG).crawl()
+    assert len(result.screens) == 2
+    assert result.back_returns == [] and result.returns_by_dismiss == []
+    build_kit(result, {"package": PKG, "output": str(tmp_path), "targets": ["python_pytest"]})
+    md = (tmp_path / "invariants.md").read_text(encoding="utf-8")
+    assert "No structural issues" not in md and "no_return_path" in md, md
+
+
 # ---- (c) nothing to measure is not 0% --------------------------------------------------------
 
 
@@ -280,6 +375,37 @@ def test_android_manifest_read_with_no_deeplinks_says_none_declared(tmp_path):
     assert "No browsable deeplinks were declared" in dl.deeplinks_markdown(uris, PKG, read, "android")
 
 
+_PERMISSION_ONLY = (
+    '<manifest xmlns:android="http://schemas.android.com/apk/res/android">'
+    '<uses-permission android:name="android.permission.INTERNET"/></manifest>'
+)
+_WITH_DEEPLINK = (
+    '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><application><activity>'
+    '<intent-filter><action android:name="android.intent.action.VIEW"/>'
+    '<category android:name="android.intent.category.DEFAULT"/>'
+    '<category android:name="android.intent.category.BROWSABLE"/>'
+    '<data android:scheme="chaosbank" android:host="transfer"/></intent-filter>'
+    "</activity></application></manifest>"
+)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["android/app/src/debug", "android/app/src/profile"],  # Flutter: debug/profile hold only INTERNET
+        ["analytics/src/main"],  # a library module that sorts before the app module
+    ],
+)
+def test_a_deeplink_in_the_main_manifest_is_found_past_a_permission_only_one(tmp_path, extra):
+    main = "android/app/src/main" if extra[0].startswith("android/") else "app/src/main"
+    for rel, text in [(main, _WITH_DEEPLINK), *((d, _PERMISSION_ONLY) for d in extra)]:
+        (tmp_path / rel).mkdir(parents=True)
+        (tmp_path / rel / "AndroidManifest.xml").write_text(text, encoding="utf-8")
+    uris, read = dl.extract_deeplinks_checked({"platform": "android", "source": str(tmp_path)})
+    assert (uris, read) == (["chaosbank://transfer"], True)
+    assert "No browsable" not in dl.deeplinks_markdown(uris, PKG, read, "android")
+
+
 def test_ios_plist_read_with_no_scheme_says_none_declared(tmp_path):
     plist = tmp_path / "Info.plist"
     plist.write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.x"}))
@@ -334,6 +460,35 @@ def test_a_fully_tagged_compose_app_is_not_told_to_add_tags():
 
 def test_an_untagged_compose_app_still_gets_the_tag_advice():
     model, header = _flat_header(_compose(tagged=False))
+    assert not model.stable_ids
+    assert "testTagsAsResourceId" in header
+
+
+def test_a_compose_app_with_only_content_descriptions_still_gets_the_tag_advice():
+    # Icon buttons labelled by contentDescription, no resource-id anywhere: a label is not an id.
+    buttons = [
+        CrawlElement(
+            resource_id="",
+            text="",
+            content_desc=cd,
+            class_name="android.view.View",
+            clickable=True,
+            bounds=(0, i * 100, 1080, i * 100 + 90),
+            package=PKG,
+        )
+        for i, cd in enumerate(["Search", "Notifications", "Profile", "Settings"])
+    ]
+    result = _result(("home", [_el("Home", bounds=(0, 900, 500, 990)), *buttons]), toolkit="compose")
+    model, header = _flat_header(result)
+    assert not model.stable_ids
+    assert "testTagsAsResourceId" in header
+
+
+def test_a_half_tagged_compose_app_still_gets_the_tag_advice():
+    result = _compose(tagged=True)
+    for e in result.screens["home"].elements[1:3]:
+        e.resource_id = ""
+    model, header = _flat_header(result)
     assert not model.stable_ids
     assert "testTagsAsResourceId" in header
 

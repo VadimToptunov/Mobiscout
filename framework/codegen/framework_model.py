@@ -379,12 +379,14 @@ def _navigation_scenarios(pages: List[PageDef], skipped: List[Scenario]) -> List
         )
         if dst.identity is None:
             # Advice to add an id only when the screen lacks one: with its own root id the app
-            # already has the hook, and the gap is Mobiscout's.
+            # already has the hook, and the gap is Mobiscout's. A root it shares with the entry
+            # is the entry's, still in the tree beneath a sheet or overlay — not its own.
+            own_root = dst.root_id if dst.root_id != entry.root_id else ""
             sc.calls, sc.skip = [], (
-                f"The {dst.title} screen already has its own root id `{dst.root_id}`, but Mobiscout found nothing "
+                f"The {dst.title} screen already has its own root id `{own_root}`, but Mobiscout found nothing "
                 "on it that tells it apart from the other screens it mapped, so it cannot prove the tap arrived "
                 "there. This is a Mobiscout limitation, not a missing id in the app."
-                if dst.root_id
+                if own_root
                 else f"Nothing on the {dst.title} screen is distinctive enough to prove the tap arrived there; "
                 "give the screen an accessibility id or a unique title."
             )

@@ -202,16 +202,18 @@ def targetable_ratio(result: "CrawlResult") -> float:
 
 
 def has_stable_ids(result: "CrawlResult") -> bool:
-    """Whether most interactive controls already carry a resource-id or accessibility label —
-    an app that tags its controls, which locator advice must leave alone."""
-    return targetable_ratio(result) >= _TARGETABLE_THRESHOLD
+    """Whether every interactive control the crawl saw carries a resource-id — the hook
+    ``testTagsAsResourceId`` gives a Compose app, so advice to set it would be moot. A
+    content-desc is a label, not an id; False with no control seen (nothing to go by)."""
+    interactive = [e for screen in result.screens.values() for e in screen.interactive()]
+    return bool(interactive) and all((e.resource_id or "").strip() for e in interactive)
 
 
 def compose_locator_advice(toolkit: str, result: "CrawlResult") -> str:
     """The Compose locator guidance, or "" for another toolkit or an already-tagged app."""
     if (toolkit or "").lower() != "compose":
         return ""
-    return "" if has_stable_ids(result) else _COMPOSE_ADVICE
+    return _COMPOSE_ADVICE if targetable_ratio(result) < _TARGETABLE_THRESHOLD else ""
 
 
 def locator_advice(toolkit: str, platform: str, result: "CrawlResult") -> str:

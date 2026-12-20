@@ -239,9 +239,9 @@ class TestModel:
     # UI toolkit of the app under test: native | compose | flutter | hybrid. It
     # changes how elements must be located, so emitters surface the right guidance.
     toolkit: str = "native"
-    # Whether most interactive controls the crawl saw carry a resource-id / accessibility
-    # label (the gate coverage_report.compose_locator_advice uses): such an app already
-    # exposes stable ids, so the kit must not tell it to add them. False when unknown.
+    # Whether every interactive control the crawl saw carries a resource-id
+    # (coverage_report.has_stable_ids): such an app already exposes stable ids, so the kit
+    # must not tell it to add them. False when unknown.
     stable_ids: bool = False
     # App launch arguments used during the crawl (e.g. skip a login gate). Emitted
     # into the driver setup so generated tests start in the same state the crawl did.

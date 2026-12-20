@@ -22,7 +22,7 @@ import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Tuple
 
 from framework.devices.app_metadata import ANDROID_NS as _ANDROID_NS
-from framework.devices.app_metadata import android_manifest as _android_manifest
+from framework.devices.app_metadata import android_manifests as _android_manifests
 from framework.devices.app_metadata import ios_app_plist as _ios_app_plist
 
 
@@ -106,8 +106,8 @@ def extract_deeplinks_checked(config: Dict[str, Any]) -> Tuple[List[str], bool]:
             plist = _ios_app_plist(config)
             read, discovered = bool(plist), deeplinks_from_ios_plist(plist)
         elif platform == "android":
-            manifest = _android_manifest(config)
-            read, discovered = bool(manifest), deeplinks_from_android_manifest(manifest)
+            manifests = _android_manifests(config)  # every manifest: the first may not declare them
+            read, discovered = bool(manifests), [u for m in manifests for u in deeplinks_from_android_manifest(m)]
     except Exception:
         read, discovered = False, []
     return sorted(set(explicit) | set(discovered)), read
