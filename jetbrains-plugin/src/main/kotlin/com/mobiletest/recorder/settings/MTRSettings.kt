@@ -27,7 +27,10 @@ class MTRSettings : PersistentStateComponent<MTRSettings.State> {
     data class State(
         // Defaults for the Generate dialog.
         var targetPlatform: Platform = Platform.ANDROID,
-        var preferredLanguage: Language = Language.PYTHON,
+        // AUTO = no stored choice: the Generate dialog picks from the open project (see
+        // GenerateKitDialog.dialogLanguage). Default values aren't written to the settings file,
+        // so a user who never changed the old PYTHON default reads back as AUTO.
+        var preferredLanguage: Language = Language.AUTO,
         var createNewFramework: Boolean = true,
         var existingFrameworkPath: String = "",
         // Preferred device to auto-boot when nothing is running (else the first candidate).
@@ -40,8 +43,8 @@ class MTRSettings : PersistentStateComponent<MTRSettings.State> {
         var reviewAsked: Boolean = false,
     )
 
-    // Platform.BOTH, Language.SWIFT and Language.GO have no counterpart in the Generate
-    // dialog, so the settings page no longer offers them (see [MTRSettingsConfigurable]).
+    // Platform.BOTH, Language.SWIFT, Language.GO and Language.TYPESCRIPT have no counterpart in
+    // the Generate dialog, so the settings page no longer offers them (see [MTRSettingsConfigurable]).
     // They stay declared because a settings file written before that still names them, and
     // an enum constant the class no longer has is deserialized as null onto a non-null field.
     enum class Platform {
@@ -51,13 +54,16 @@ class MTRSettings : PersistentStateComponent<MTRSettings.State> {
     }
 
     enum class Language {
+        AUTO,
         PYTHON,
         JAVA,
         KOTLIN,
         SWIFT,
         JAVASCRIPT,
         TYPESCRIPT,
-        GO
+        GO,
+        CSHARP,
+        MAESTRO
     }
 
     override fun getState(): State = myState

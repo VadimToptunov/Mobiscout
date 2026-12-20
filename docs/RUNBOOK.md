@@ -65,10 +65,12 @@ Repeat with `--platform ios` for the iOS specs.
 
 ## What you also get every run (alongside the tests)
 
-In the output dir: `inventory.md` (every element + type + locator),
-`graph.mmd`/`graph.json` (the app's interaction graph — opens in the IDE Markdown
-preview), plus an accessibility section. Great for reviewing coverage or writing
-tests by hand.
+In the output dir: `README.md` (what the crawl found, why it stopped, the exact
+commands to run each target with and without its defect tests, and the interaction
+graph — opens in the IDE Markdown preview), `inventory.md` (every element + type +
+locator), `graph.mmd`/`graph.json` (the interaction graph as Mermaid source and JSON),
+`defects.json` (each defect with the test that reproduces it), plus an accessibility
+section. Great for reviewing coverage or writing tests by hand.
 
 ## Other languages
 

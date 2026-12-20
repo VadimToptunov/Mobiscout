@@ -5,6 +5,7 @@ in test_kit_execution.py."""
 import py_compile
 import re
 
+import parse
 import pytest
 
 from framework.codegen.bdd_model import build_bdd_model
@@ -100,13 +101,19 @@ def _step_modules(files):
 
 
 def _feature_steps(files):
-    """Every step line of every feature, keyword stripped."""
-    lines = "\n".join(_features(files).values()).splitlines()
-    return [
-        re.sub(r"^(Given|When|Then|And) ", "", ln.strip())
-        for ln in lines
-        if re.match(r"^\s+(Given|When|Then|And) ", ln)
-    ]
+    """Every step a runner matches, keyword stripped — an Outline step once per Examples
+    row with the row's value substituted (the raw ``"<email>"`` line is never matched, so
+    checking it hid that an empty row had no definition)."""
+    from gherkin.parser import Parser
+    from gherkin.pickles.compiler import Compiler
+    from gherkin.token_scanner import TokenScanner
+
+    steps = []
+    for path, text in _features(files).items():
+        doc = Parser().parse(TokenScanner(text))
+        doc["uri"] = path
+        steps += [step["text"] for pickle in Compiler().compile(doc) for step in pickle["steps"]]
+    return steps
 
 
 def _patterns(files):
@@ -115,9 +122,22 @@ def _patterns(files):
     return re.findall(r"""@(?:given|when|then)\((?:parsers\.parse\()?(["'])(.+?)\1""", source)
 
 
-def _matches(pattern, line):
-    regex = "^" + re.escape(pattern).replace(re.escape('"{value}"'), '"[^"]*"') + "$"
-    return re.match(regex, line) is not None
+def _text_type(files):
+    """The ``Text`` parse type the step modules define, run from the generated source."""
+    for source in _step_modules(files).values():
+        if "def text(value):" in source:
+            start = source.index("def text(value):")
+            namespace = {"re": re}
+            exec(source[start : source.index("\n", source.index("text.pattern"))], namespace)  # noqa: S102
+            return {"Text": namespace["text"]}
+    return {}
+
+
+def _matches(pattern, line, types):
+    """Whether ``line`` matches the step ``pattern`` the way pytest-bdd/Behave match it: with
+    the parse library and the module's own types — so a value the runner cannot capture (an
+    empty one) is a missing definition here too."""
+    return parse.compile(pattern, extra_types=types).parse(line) is not None
 
 
 def test_layout(platform, flavour):
@@ -160,11 +180,12 @@ def test_every_step_has_exactly_one_definition_and_none_is_dead(platform, flavou
     patterns = [p for _, p in _patterns(files)]
     assert len(patterns) == len(set(patterns)), f"duplicate step definitions: {patterns}"
     lines = _feature_steps(files)
+    types = _text_type(files)
     for line in lines:
-        hits = [p for p in patterns if _matches(p, line)]
+        hits = [p for p in patterns if _matches(p, line, types)]
         assert len(hits) == 1, f"{line!r} matches {hits}"
     for p in patterns:
-        assert any(_matches(p, ln) for ln in lines), f"dead step definition: {p!r}"
+        assert any(_matches(p, ln, types) for ln in lines), f"dead step definition: {p!r}"
 
 
 def test_a_label_on_two_screens_gets_a_qualified_step(platform, flavour):

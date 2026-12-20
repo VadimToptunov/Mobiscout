@@ -78,7 +78,9 @@ def test_shortest_paths_and_edge_coverage():
 def test_exports_render():
     g = G.build_graph(_result(), "com.x")
     mm = G.to_mermaid(g)
-    assert "```mermaid" in mm and "flowchart TD" in mm and "N1 -->" in mm
+    # graph.mmd is Mermaid source: a fence there breaks every renderer that reads the file.
+    assert mm.startswith("flowchart TD") and "```" not in mm and "N1 -->" in mm
+    assert G.mermaid_block(g) == f"```mermaid\n{mm}\n```"  # the fenced form, for Markdown
     assert "digraph InteractionGraph" in G.to_dot(g)
     data = json.loads(G.to_json(g))
     assert data["metrics"]["screens"] == 4 and len(data["nodes"]) == 4

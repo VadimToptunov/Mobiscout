@@ -197,7 +197,7 @@ def test_the_kit_reports_the_defects(tmp_path):
     from framework.crawler.pipeline import run_kit
 
     summary = run_kit({"package": APP, "output": str(tmp_path), "max_steps": 40}, driver=CrashyDriver())
-    assert summary["defects"] == 2
+    assert [d["control"] for d in summary["defects"]] == ["Refresh", "Orders"]
     report = (tmp_path / "defects.md").read_text(encoding="utf-8")
     assert "**Refresh**" in report and "crashes the app" in report
     assert "**Orders**" in report and "Something went wrong" in report

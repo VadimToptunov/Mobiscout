@@ -89,7 +89,8 @@ def test_steps_are_one_call_on_a_page_object(platform, lang):
     for path, source in _steps(_kit(platform, lang)).items():
         for smell in ("AppiumBy", "findElement", "Thread.sleep", "WebDriverWait", "LOCATORS"):
             assert smell not in source, f"{smell!r} in {path}"
-        bodies = re.findall(r"\) \{\n(.*?)\n    \}", source, re.S)
+        steps = source.split("    /** A step's quoted value, un-escaped")[0]  # the value helper is not a step
+        bodies = re.findall(r"\) \{\n(.*?)\n    \}", steps, re.S)
         assert bodies, source
         for body in bodies:
             statements = [ln for ln in body.splitlines() if ln.strip()]

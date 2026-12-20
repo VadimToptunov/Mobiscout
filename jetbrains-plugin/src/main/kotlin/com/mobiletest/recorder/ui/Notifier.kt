@@ -25,6 +25,8 @@ import java.io.File
  * a destructive action — still use a dialog.)
  */
 object Notifier {
+    // The group's id — kept stable so users' per-group notification settings survive. Its
+    // display name ("Mobiscout") comes from the bundle key in plugin.xml.
     private const val GROUP = "Mobiscout Framework"
 
     fun info(project: Project?, title: String, message: String, vararg actions: AnAction) =

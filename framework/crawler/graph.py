@@ -26,7 +26,7 @@ from typing import Dict, List, Optional, Tuple
 
 from framework.codegen.ir import ActionType, AssertionType, Selector, Step, TestCase
 from framework.crawler.app_crawler import CrawlElement, CrawlResult, CrawlScreen
-from framework.crawler.models import is_generic_error
+from framework.crawler.models import Finding, is_generic_error
 from framework.crawler.classify import classify
 from framework.crawler.form_values import (
     _ALWAYS_FINANCIAL_LABELS,
@@ -1076,8 +1076,9 @@ def _mm_escape(text: str) -> str:
 
 
 def to_mermaid(graph: InteractionGraph) -> str:
-    """Mermaid flowchart — renders inline on GitHub and in a README."""
-    out = ["```mermaid", "flowchart TD"]
+    """Mermaid flowchart source, as a ``.mmd`` file holds it (no Markdown fence — a
+    renderer or ``mmdc`` reads it as is); :func:`mermaid_block` embeds it in Markdown."""
+    out = ["flowchart TD"]
     for n in graph.nodes:
         top = n.name or f"Screen {n.id}"
         sub = f"{n.toolkit}·{n.platform} · {n.element_count} el"
@@ -1090,8 +1091,13 @@ def to_mermaid(graph: InteractionGraph) -> str:
     for nid in graph.dead_ends():
         out.append(f"    class N{nid} deadend;")
     out.append("    classDef deadend stroke-dasharray: 5 5;")
-    out.append("```")
     return "\n".join(out)
+
+
+def mermaid_block(graph: InteractionGraph) -> str:
+    """The Mermaid flowchart as a fenced Markdown block — renders inline on GitHub and in
+    the IDE's Markdown preview."""
+    return f"```mermaid\n{to_mermaid(graph)}\n```"
 
 
 def to_dot(graph: InteractionGraph) -> str:
@@ -1123,6 +1129,44 @@ def defect_cases(
     Each one FAILS today — it reproduces the bug — and passes once the bug is fixed. A
     finding whose screen or control cannot be reached or located is skipped (reported by
     the caller, never silently turned into a test that cannot fail)."""
+    built = _defect_cases_by_finding(result, app_package, graph)
+    return [(case, f.evidence) for f, case, first in built if first and case is not None]
+
+
+def defect_reports(
+    result: CrawlResult, app_package: str = "", graph: Optional[InteractionGraph] = None
+) -> List[Dict[str, Optional[str]]]:
+    """One record per defect the crawl ran into, in the order it met them — the rows of the
+    kit's ``defects.json``: ``kind``, ``screen`` (its title), ``control`` (the tapped
+    label), ``evidence``, and ``case`` — the description of the test :func:`defect_cases`
+    built for it, or None when it could not build one; plus ``fingerprint``, the screen's, which
+    tells apart two same-titled screens' tests. A repeat of an earlier finding names that
+    finding's test."""
+    from framework.crawler.to_codegen import _chrome, _screen_title
+
+    chrome = _chrome(result, app_package)  # the same title the defect's test is named after
+    out: List[Dict[str, Optional[str]]] = []
+    for f, case, _ in _defect_cases_by_finding(result, app_package, graph):
+        screen = result.screens.get(f.src)
+        out.append(
+            {
+                "kind": f.kind,
+                "screen": (_screen_title(_owned(screen, app_package), chrome) if screen else "") or None,
+                "control": f.element.label or None,
+                "evidence": f.evidence,
+                "case": case.description if case is not None else None,
+                "fingerprint": f.src,
+            }
+        )
+    return out
+
+
+def _defect_cases_by_finding(
+    result: CrawlResult, app_package: str, graph: Optional[InteractionGraph]
+) -> List[Tuple[Finding, Optional[TestCase], bool]]:
+    """``(finding, its test or None, whether that test is first built here)`` for every
+    finding. Two findings of the same kind on the same control of the same screen share one
+    test: the repeat carries it with ``first`` False, so :func:`defect_cases` builds it once."""
     if not result.findings:
         return []
     graph = graph if graph is not None else build_graph(result, app_package)
@@ -1132,18 +1176,24 @@ def defect_cases(
 
     chrome = _chrome(result, app_package)
 
-    out: List[Tuple[TestCase, str]] = []
-    seen = set()
+    out: List[Tuple[Finding, Optional[TestCase], bool]] = []
+    seen: Dict[Tuple[str, str, str], Optional[TestCase]] = {}
     for f in result.findings:
         screen = result.screens.get(f.src)
         steps = _launch_nav_prefix(nav_by_fp, f.src) if screen is not None else None
         if screen is None or steps is None:
+            out.append((f, None, False))
             continue
         owned = _owned(screen, app_package)
         tap = selector_for(f.element, owned, screen.platform)
-        if tap is None or (f.kind, f.src, tap.value) in seen:
+        if tap is None:
+            out.append((f, None, False))
             continue
-        seen.add((f.kind, f.src, tap.value))
+        key = (f.kind, f.src, tap.value)
+        if key in seen:
+            out.append((f, seen[key], False))
+            continue
+        seen[key] = None
         where = _screen_title(owned, chrome) or "the screen"
         label = f.element.label or "the control"
         steps.append(Step(ActionType.TAP, selector=tap, description=f"Tap {label}"))
@@ -1154,6 +1204,7 @@ def defect_cases(
             error_screen = result.screens.get(f.dst or "")
             error_el = _error_element(error_screen, app_package, f.evidence) if error_screen else None
             if error_screen is None or error_el is None:
+                out.append((f, None, False))
                 continue
             outcome = "shows an error"
             steps.append(
@@ -1169,7 +1220,9 @@ def defect_cases(
             f"Tapping {label} on {where} {outcome}. Seen during the crawl: {f.evidence}. "
             "A defect: this test fails until it is fixed."
         )
-        out.append((TestCase(name=name, steps=steps, description=description), f.evidence))
+        case = TestCase(name=name, steps=steps, description=description)
+        seen[key] = case
+        out.append((f, case, True))
     return out
 
 

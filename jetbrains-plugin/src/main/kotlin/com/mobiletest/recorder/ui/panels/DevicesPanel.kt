@@ -33,10 +33,7 @@ class DevicesPanel(
     private val daemonService: MTRDaemonService
 ) {
     private val panel = JPanel(BorderLayout())
-    private val tableModel = DefaultTableModel(
-        arrayOf("ID", "Name", "Platform", "Status"),
-        0
-    )
+    private val tableModel = ReadOnlyTableModel(arrayOf("ID", "Name", "Platform", "Status"))
     private val table = JBTable(tableModel)
     
     init {
@@ -113,7 +110,7 @@ class DevicesPanel(
     }
 
     private inner class ShutdownAction :
-        AnAction("Shutdown", "Shut down the selected device", AllIcons.Actions.Suspend) {
+        AnAction("Shut Down", "Shut down the selected device", AllIcons.Actions.Suspend) {
         override fun getActionUpdateThread() = ActionUpdateThread.EDT
         override fun update(e: AnActionEvent) {
             e.presentation.isEnabled = table.selectedRow >= 0
@@ -236,7 +233,7 @@ class DevicesPanel(
     private fun installBuild() {
         val row = table.selectedRow
         if (row < 0) {
-            Notifier.warn(project, "Install Build", "Select a device first.")
+            Notifier.warn(project, "Install build", "Select a device first.")
             return
         }
         val deviceId = tableModel.getValueAt(row, 0)?.toString().orEmpty()
@@ -265,9 +262,9 @@ class DevicesPanel(
                 val ok = result?.get("ok")?.asBoolean ?: false
                 val detail = result?.get("detail")?.asString ?: "No response from the engine."
                 if (ok) {
-                    Notifier.info(project, "Install Build", "Installed on $deviceId.")
+                    Notifier.info(project, "Install build", "Installed on $deviceId.")
                 } else {
-                    Notifier.error(project, "Install Build", "Install failed: $detail")
+                    Notifier.error(project, "Install build", "Install failed: $detail")
                 }
             }
         }).execute()
@@ -311,7 +308,7 @@ class DevicesPanel(
                 if (labels.isEmpty()) {
                     Notifier.info(
                         project,
-                        "Boot Device",
+                        "Boot device",
                         "No bootable AVDs or shut-down simulators found. Is the engine running?",
                     )
                     return
@@ -346,12 +343,12 @@ class DevicesPanel(
                 val started = get()?.get("started")?.asBoolean ?: false
                 if (started) {
                     Notifier.info(
-                        project, "Boot Device", "Booting $label — it'll appear here once ready (hit Refresh)."
+                        project, "Boot device", "Booting $label — it'll appear here once ready (hit Refresh)."
                     )
                     refreshDevices()
                 } else {
                     val err = get()?.get("error")?.asString ?: error ?: "no response from the engine"
-                    Notifier.error(project, "Boot Device", "Couldn't boot $label: $err")
+                    Notifier.error(project, "Boot device", "Couldn't boot $label: $err")
                 }
             }
         }).execute()
@@ -361,7 +358,7 @@ class DevicesPanel(
     private fun shutdownDevice() {
         val row = table.selectedRow
         if (row < 0) {
-            Notifier.warn(project, "Shutdown", "Select a running device first.")
+            Notifier.warn(project, "Shut down device", "Select a running device first.")
             return
         }
         val deviceId = tableModel.getValueAt(row, 0)?.toString().orEmpty()
@@ -376,13 +373,19 @@ class DevicesPanel(
                 val stopped = get()?.get("stopped")?.asBoolean ?: false
                 if (stopped) refreshDevices()
                 else Notifier.error(
-                    project, "Shutdown", "Couldn't shut down $deviceId: ${get()?.get("error")?.asString ?: error ?: "no response"}"
+                    project, "Shut down device", "Couldn't shut down $deviceId: ${get()?.get("error")?.asString ?: error ?: "no response"}"
                 )
             }
         }).execute()
     }
 
     fun getPanel(): JComponent = panel
+
+    /** The device list is a read-only view: an editable cell let a double-click rewrite a
+     *  device id, which Install / Shut Down then read back and sent to the engine. */
+    internal class ReadOnlyTableModel(columns: Array<String>) : DefaultTableModel(columns, 0) {
+        override fun isCellEditable(row: Int, column: Int): Boolean = false
+    }
 
     private companion object {
         /** The statuses the engine reports for a device that can be crawled right now:

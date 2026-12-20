@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from framework.codegen.bdd_model import BddModel, StepDef, build_bdd_model, render_feature
-from framework.codegen.emitters._java_common import java_str
+from framework.codegen.emitters._escape import make_escaper
 from framework.codegen.emitters._naming import ios_text_xpath, pascal, snake, ua_escape
 from framework.codegen.framework_java import _lower_first, _methods, platform_context
 from framework.codegen.framework_model import Call, FrameworkModel, PageDef, Scenario, repeated
@@ -45,8 +45,9 @@ VERSIONS = {
     "reqnroll": "3.3.4",
 }
 
-# C#'s regular string literal escapes exactly as Java's does (\\ \" \n \t \uXXXX).
-cs_str = java_str
+# C#'s regular string literal escapes as Java's does (\\ \" \n \t \uXXXX) — but C# also counts
+# U+0085, U+2028 and U+2029 as line breaks, which may not appear raw in one ("newline in constant").
+cs_str = make_escaper('"', {"\u0085": "\\u0085", "\u2028": "\\u2028", "\u2029": "\\u2029"})
 
 _MOBILE_BY = {
     SelectorStrategy.ID: "MobileBy.Id",
@@ -266,10 +267,10 @@ def _step_body(bm: BddModel, d: StepDef) -> Tuple[str, Set[str]]:
         return f"Assert.That(new {start}(Session.Driver){chain}.IsDisplayed(), Is.True)", {start}
     expression = {
         "tap": f"{obj}.Tap{el}()",
-        "enter": f"{obj}.Enter{el}(value)",
+        "enter": f"{obj}.Enter{el}(Unescape(value))",
         "enter_long": f"{obj}.Enter{el}({cs_value(d.sample)})",
         "back": f"{obj}.GoBack()",
-        "text_is": f"Assert.That({obj}.{el}Text(), Is.EqualTo(value))",
+        "text_is": f"Assert.That({obj}.{el}Text(), Is.EqualTo(Unescape(value)))",
         "is_displayed": f"Assert.That({obj}.IsDisplayed(), Is.True)",
         "stays": f"Assert.That({obj}.IsDisplayed(), Is.True)",
         "has": f"Assert.That({obj}.Has{el}(), Is.True)",
@@ -280,10 +281,25 @@ def _step_body(bm: BddModel, d: StepDef) -> Tuple[str, Set[str]]:
     return expression, {page.class_name}
 
 
+# Every step class with a value un-escapes it the way bdd_model.step_value escaped it.
+_CS_UNESCAPE = r"""
+    /// <summary>A step's quoted value, un-escaped: \" \\ \n \uXXXX in the feature are " \ a line break and that character.</summary>
+    private static string Unescape(string value) =>
+        System.Text.RegularExpressions.Regex.Replace(value, @"\\(u[0-9a-fA-F]{4}|.)", m => m.Groups[1].Value switch
+        {
+            "n" => "\n",
+            "r" => "\r",
+            var c when c.Length == 5 => ((char)System.Convert.ToInt32(c.Substring(1), 16)).ToString(),
+            var c => c,
+        });
+"""
+
+
 def _steps_class(bm: BddModel, page_name: str) -> str:
     """The Reqnroll step-definition class driving one page."""
     blocks: List[str] = []
-    for d in bm.steps_for(page_name):
+    defs = bm.steps_for(page_name)
+    for d in defs:
         expression, _ = _step_body(bm, d)
         param = "string value" if d.has_param else ""
         blocks.append(
@@ -295,7 +311,10 @@ def _steps_class(bm: BddModel, page_name: str) -> str:
         "namespace MobileTests.StepDefinitions;\n\n"
         f"/// <summary>Steps on the {_xmldoc(title)} screen — each one a call on a page object.</summary>\n"
         f"/// <remarks>{_HEADER}</remarks>\n"
-        f"[Binding]\npublic sealed class {pascal(page_name)}Steps\n{{\n" + "\n".join(blocks) + "}\n"
+        f"[Binding]\npublic sealed class {pascal(page_name)}Steps\n{{\n"
+        + "\n".join(blocks)
+        + (_CS_UNESCAPE if any(d.has_param for d in defs) else "")
+        + "}\n"
     )
 
 

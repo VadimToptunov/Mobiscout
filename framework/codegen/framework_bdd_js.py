@@ -23,6 +23,7 @@ from framework.codegen.bdd_model import BddModel, StepDef, build_bdd_model, rend
 from framework.codegen.emitters._js_common import js_str
 from framework.codegen.emitters._naming import camel, pascal, snake
 from framework.codegen.framework_js import (
+    _jsdoc,
     _kebab,
     _module,
     _var,
@@ -50,18 +51,27 @@ def _statements(bm: BddModel, d: StepDef) -> Tuple[List[str], Set[str]]:
         return [*taps, f"expect(await {var}.isDisplayed()).toBe(true);"], used
     statement = {
         "tap": f"await {var}.tap{pascal(el)}();",
-        "enter": f"await {var}.enter{pascal(el)}(value);",
+        "enter": f"await {var}.enter{pascal(el)}(text(value));",
         "enter_long": f"await {var}.enter{pascal(el)}({js_value(d.sample)});",
         "is_displayed": f"expect(await {var}.isDisplayed()).toBe(true);",
         "stays": f"expect(await {var}.isDisplayed()).toBe(true);",
         "has": f"expect(await {var}.has{pascal(el)}()).toBe(true);",
         "lacks": f"expect(await {var}.lacks{pascal(el)}()).toBe(true);",
-        "text_is": f"expect(await {var}.{camel(el)}Text()).toBe(value);",
+        "text_is": f"expect(await {var}.{camel(el)}Text()).toBe(text(value));",
         "is_enabled": f"expect(await {var}.{camel(el)}IsEnabled()).toBe(true);",
         "app_running": f"expect(await {var}.isAppRunning()).toBe(true);",
         "back": f"await {var}.goBack();",
     }[d.op]
     return [statement], {d.page}
+
+
+# Every step file with a value un-escapes it the way bdd_model.step_value escaped it.
+_JS_TEXT = r"""
+/** A step's quoted value, un-escaped: \" \\ \n \uXXXX in the feature are " \ a line break and that character. */
+const text = (value) =>
+  value.replace(/\\(u[0-9a-fA-F]{4}|.)/g, (_, c) =>
+    c.length === 5 ? String.fromCharCode(parseInt(c.slice(1), 16)) : ({ n: '\n', r: '\r' })[c] ?? c);
+"""
 
 
 def _step_file(bm: BddModel, page_name: str) -> str:
@@ -81,8 +91,12 @@ def _step_file(bm: BddModel, page_name: str) -> str:
     )
     title = bm.fm.page(page_name).title
     return (
-        f"/**\n * Steps on the {title} screen — each one a call on a page object.\n *\n * {_HEADER}\n */\n\n"
-        f"import {{ {', '.join(keywords)} }} from '@wdio/cucumber-framework';\n\n" + pages + "\n" + "\n".join(blocks)
+        f"/**\n * Steps on the {_jsdoc(title)} screen — each one a call on a page object.\n *\n * {_HEADER}\n */\n\n"
+        f"import {{ {', '.join(keywords)} }} from '@wdio/cucumber-framework';\n\n"
+        + pages
+        + (_JS_TEXT if any(d.has_param for d in defs) else "")
+        + "\n"
+        + "\n".join(blocks)
     )
 
 

@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import keyword
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Set, Tuple
 
 from framework.codegen.emitters._naming import pascal, snake
@@ -254,52 +254,87 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
             if sel is None:
                 continue
             # Two elements sharing a label (a header and the button under it) must BOTH stay
-            # drivable — dropping one silently deletes every step that targets it.
+            # drivable — dropping one silently deletes every step that targets it. Unique in
+            # the PascalCase the JVM/JS/C# methods use too: "tier_2" and "tier2" are both Tier2.
             base = _element_key(e)
             key, n = base, 2
-            while key in taken:
+            while pascal(key) in taken:
                 key, n = f"{base}_{n}", n + 1
-            taken.add(key)
+            taken.add(pascal(key))
             elements.append(ElementDef(key=key, selector=sel, role=_role(e), label=_label(e)))
         if not elements:
             continue
         stem, title = _page_stem(i, owned, chrome)
         if stem in _RESERVED_STEMS:  # a screen titled "Base" must not shadow BasePage
             stem = f"{stem}Screen"
-        if stem in stems:  # two screens titled the same -> AccountPage / Account2Page
-            stem = f"{stem}{i}"
+        # Two screens titled the same -> AccountPage / Account2Page; re-checked, since the
+        # numbered stem can itself be taken ("Step 3", "Step", "Step" -> Step3, Step, Step4).
+        candidate, n = stem, i
+        while candidate in stems:
+            candidate, n = f"{stem}{n}", n + 1
+        stem = candidate
         stems.append(stem)
         page = PageDef(name=stem, title=title, elements=elements, fingerprint=fp)
         pages.append(page)
         by_fp[fp] = page
 
-    # Identity: an element distinctive to this page across ALL pages (never shared chrome
-    # such as a logo or app bar, which is on screen before a tap too — asserting it passes
-    # even when the tap navigated nowhere). Prefer the page title; never rest on a
+    # Identity: an element whose locator resolves on this page and on no other the crawl saw
+    # (never shared chrome such as a logo or app bar, which is on screen before a tap too —
+    # asserting it passes even when the tap navigated nowhere). Chosen by LOCATOR, not label:
+    # a unique title located by a toolbar id every screen reuses is found on the next screen
+    # just as well. Its fallbacks that resolve elsewhere are dropped, so self-healing cannot
+    # bind it to a look-alike on another screen — the guarantee graph._non_advance_anchor
+    # gives a "the form did not advance" check. Prefer the page title; never rest on a
     # positional/fragile locator.
-    labels = {p.name: {e.label for e in p.elements if e.label} for p in pages}
+    values = {p.name: {s.value for e in p.elements for s in [e.selector, *e.selector.fallbacks]} for p in pages}
     for page in pages:
-        others: Set[str] = set().union(*(labels[p.name] for p in pages if p is not page)) if len(pages) > 1 else set()
+        elsewhere: Set[str] = set().union(*(values[p.name] for p in pages if p is not page))
         # Never an error message: it is the bug, and the page must still be recognised once
         # the bug is fixed and the message is gone.
         distinctive = [
             e
             for e in page.elements
             if e.label
-            and e.label not in others
+            and e.selector.value not in elsewhere
             and e.selector.score >= _ASSERTABLE_SCORE
             and not is_generic_error(e.label)
         ]
         titled = [e for e in distinctive if e.label == page.title]
         pool = titled or distinctive
         page.identity = pool[0].key if pool else None
+        if pool:
+            sel = pool[0].selector
+            pool[0].selector = replace(sel, fallbacks=[f for f in sel.fallbacks if f.value not in elsewhere])
     return pages, by_fp
+
+
+def _defect_edges(result: CrawlResult) -> List[Tuple[str, CrawlElement, str]]:
+    """The taps (src, element, dst) that landed on a generic error screen — the bug, not a
+    destination: once it is fixed, the tap goes somewhere else."""
+    return [(f.src, f.element, f.dst) for f in result.findings if f.kind == "error_screen" and f.dst]
+
+
+def _defect_screens(result: CrawlResult) -> Set[str]:
+    """Fingerprints only a defect tap reaches. A fingerprint ignores text, so an ordinary page
+    whose label once read "Something went wrong" shares it with that error state: the launch
+    screen, and any screen another tap enters, is a page of the app, not the bug."""
+    defect_edges = _defect_edges(result)
+    entry = next(iter(result.screens), None)
+    entered = {t[2] for t in result.transitions if t[0] != t[2] and tuple(t) not in defect_edges}
+    return {dst for _, _, dst in defect_edges} - entered - {entry}
 
 
 def _wire_navigation(result: CrawlResult, app_package: str, by_fp: Dict[str, PageDef]) -> None:
     """Record, per tappable element, the page its tap opens — so ``tap_x()`` can return the
-    next page object, the way a hand-written POM chains pages."""
-    for from_fp, element, to_fp in result.transitions:
+    next page object, the way a hand-written POM chains pages. Only real taps: a ``probe``
+    (a form submitted invalid to reach its error state) and a ``gate`` (the synthetic auth
+    crossing) are not what tapping the control does, and the tap that hit a defect's error
+    screen is the bug (its ``defect`` test), not navigation."""
+    defect_edges = _defect_edges(result)
+    for transition in result.transitions:
+        if getattr(transition, "kind", "tap") != "tap" or tuple(transition) in defect_edges:
+            continue
+        from_fp, element, to_fp = transition
         src, dst = by_fp.get(from_fp), by_fp.get(to_fp)
         if src is None or dst is None or src is dst:
             continue
@@ -408,9 +443,12 @@ def _flow_scenarios(
                 calls.append(Call(page.name, "enter", el.key, step.text or ""))
                 current = page
             elif step.action is ActionType.ASSERT:
+                call = _assert_call(page, el, step)
+                if call is None:
+                    continue
                 asserted = True
                 current = last_asserted = page
-                calls.append(_assert_call(page, el, step))
+                calls.append(call)
         if not ok or not asserted:
             if skipped is not None:
                 reason = (
@@ -436,16 +474,25 @@ def _flow_scenarios(
     return out
 
 
-def _assert_call(page: PageDef, el: ElementDef, step: Step) -> Call:
-    """An ASSERT step as the page call that checks it."""
+def _assert_call(page: PageDef, el: ElementDef, step: Step) -> Optional[Call]:
+    """An ASSERT step as the page call that checks it — None when it cannot be checked soundly.
+
+    A step whose locator the graph stripped of fallbacks (the non-advance / back anchor: unique
+    to its screen) claims "THIS screen is on display". The page element's self-healing chain
+    would weaken that into "something like it is on display", which the next screen can
+    satisfy — so it is proven by the page's identity (unique by locator, see _build_pages),
+    or not at all."""
     if step.assertion is AssertionType.NOT_VISIBLE:
         return Call(page.name, "lacks", el.key)
     if step.assertion is AssertionType.TEXT_EQUALS and step.expected is not None:
         return Call(page.name, "text_is", el.key, step.expected)
     if step.assertion is AssertionType.ENABLED:
         return Call(page.name, "is_enabled", el.key)
-    if el.key == page.identity:
+    exact = step.selector is not None and not step.selector.fallbacks and bool(el.selector.fallbacks)
+    if el.key == page.identity or (exact and page.identity is not None):
         return Call(page.name, "is_displayed")
+    if exact:
+        return None
     return Call(page.name, "has", el.key)
 
 
@@ -483,7 +530,16 @@ def build_framework_model(result: CrawlResult, model: TestModel, app_package: st
             sc.defect = evidence
             defects.append(sc)
     navigation = _navigation_scenarios(pages, skipped)
+    # Only a defect test may visit a defect's error screen: any other test there asserts the bug.
+    defect_pages = {by_fp[fp].name for fp in _defect_screens(result) if fp in by_fp}
     for sc in navigation + _flow_scenarios(model.cases, pages, skipped) + robustness + defects:
+        if sc.defect is None and any(c.page in defect_pages for c in sc.calls):
+            sc.calls, sc.skip = [], (
+                "It visits the error screen of a recorded defect, so it would pass only while the bug is there; "
+                "the defect's own test covers that screen."
+            )
+            skipped.append(sc)
+            continue
         sig = tuple((c.page, c.op, c.element, c.value) for c in sc.calls)
         if sig in seen_sigs:  # the same test reached two ways — keep one
             continue
