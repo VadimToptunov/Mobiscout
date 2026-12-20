@@ -275,3 +275,88 @@ def test_html_report_lists_the_evidence(tmp_path):
     html = out.read_text(encoding="utf-8")
     assert f"RootBeer root detection library — {MAIN}/security/Guard.kt:6" in html
     assert "Score: 100% from 2 evidence item(s)" in html
+
+
+class TestReviewRegressions:
+    """Review of #680: the evidence-only rule must not lose real checks nor score non-protections."""
+
+    def test_proc_maps_contains_frida_is_a_detected_hook_check(self, tmp_path):
+        # The most common Android Frida check: both of its signals alone are hints, the match is evidence.
+        _tree(
+            tmp_path,
+            {
+                f"{MAIN}/HookCheck.kt": (
+                    "object HookCheck {\n"
+                    '    fun fridaLoaded(): Boolean = File("/proc/self/maps").readLines()'
+                    '.any { it.contains("frida") || it.contains("gadget") }\n'
+                    "}\n"
+                )
+            },
+        )
+        result = RuntimeProtectionAnalyzer().analyze(tmp_path, "android")
+        assert result.hook_detection.detected
+        assert result.hook_detection.evidence == [f"Frida name matched in a string check — {MAIN}/HookCheck.kt:2"]
+        assert "Frida/Xposed hooking" not in [b.method for b in result.bypass_methods]
+
+    def test_frida_16_server_directory_is_an_android_artifact(self, tmp_path):
+        _tree(tmp_path, {f"{MAIN}/HookCheck.kt": 'val f = File("/data/local/tmp/re.frida.server").exists()\n'})
+        result = RuntimeProtectionAnalyzer().analyze(tmp_path, "android")
+        assert result.hook_detection.evidence == [f"Frida artifact name check — {MAIN}/HookCheck.kt:1"]
+
+    def test_ios_dyld_image_name_contains_frida_is_detected(self, tmp_path):
+        _tree(
+            tmp_path,
+            {
+                f"{IOS_APP}/Hooks.swift": (
+                    "func isFridaLoaded() -> Bool {\n"
+                    "    for i in 0..<_dyld_image_count() {\n"
+                    "        if let name = _dyld_get_image_name(i),"
+                    ' String(cString: name).lowercased().contains("frida") { return true }\n'
+                    "    }\n"
+                    "    return false\n"
+                    "}\n"
+                )
+            },
+        )
+        result = RuntimeProtectionAnalyzer().analyze(tmp_path, "ios")
+        assert result.hook_detection.detected
+        assert result.hook_detection.evidence == [f"Frida name matched in a string check — {IOS_APP}/Hooks.swift:3"]
+
+    def test_frida_as_a_plain_word_is_still_only_a_hint(self, tmp_path):
+        _tree(tmp_path, {f"{MAIN}/Names.kt": 'val names = listOf("frida", "anna")\n'})
+        result = RuntimeProtectionAnalyzer().analyze(tmp_path, "android")
+        assert not result.hook_detection.detected
+        assert result.hook_detection.details == "Not detected (weak hints: Frida word mention)"
+
+    def test_a_main_source_class_named_like_a_test_is_app_code(self, tmp_path):
+        # Only test source sets/directories are skipped; a production class may be called *Test.
+        _tree(
+            tmp_path,
+            {
+                f"{MAIN}/security/DeviceIntegrityTest.kt": (
+                    "class DeviceIntegrityTest(private val context: Context) {\n"
+                    "    fun passes(): Boolean = !RootBeer(context).isRooted"
+                    " && !android.os.Debug.isDebuggerConnected()\n"
+                    "}\n"
+                )
+            },
+        )
+        result = RuntimeProtectionAnalyzer().analyze(tmp_path, "android")
+        assert result.root_detection.detected and result.debug_detection.detected
+
+    def test_installer_source_read_alone_is_not_tamper_detection(self, tmp_path):
+        # Play-install checks before an in-app review prompt are not tamper protection.
+        _tree(
+            tmp_path,
+            {
+                f"{MAIN}/Rating.kt": (
+                    "object Rating {\n"
+                    "    fun shouldAskForReview(context: Context): Boolean =\n"
+                    '        context.packageManager.getInstallerPackageName(context.packageName) == "com.android.vending"\n'
+                    "}\n"
+                )
+            },
+        )
+        result = RuntimeProtectionAnalyzer().analyze(tmp_path, "android")
+        assert not result.tamper_detection.detected
+        assert result.tamper_detection.details.startswith("Not detected (weak hints: Installer source read")

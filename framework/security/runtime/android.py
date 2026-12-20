@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import ClassVar, List
 
 from framework.security.runtime.base import (
+    FRIDA_NAME_MATCH,
     BaseProtectionAnalyzer,
     ProtectionCategory,
     ProtectionAnalysis,
@@ -77,9 +78,9 @@ class AndroidProtectionAnalyzer(BaseProtectionAnalyzer):
 
     # Frida/Hook detection patterns
     FRIDA_DETECTION_PATTERNS = {
-        r'"[^"]*\b(?:frida-server|frida-agent|frida-gadget|frida-helper|libfrida|gum-js-loop|linjector)': Signal(
-            "Frida artifact name check", "moderate"
-        ),
+        r'"[^"]*\b(?:frida-server|frida-agent|frida-gadget|frida-helper|libfrida|gum-js-loop|linjector'
+        r"|re\.frida\.server)": Signal("Frida artifact name check", "moderate"),
+        FRIDA_NAME_MATCH: Signal("Frida name matched in a string check", "easy"),
         r"\b27042\b": Signal("Frida default port check", "moderate"),
         r'"de\.robv\.android\.xposed|"[^"]*XposedBridge': Signal("Xposed class/package check", "moderate"),
         r'"com\.saurik\.substrate': Signal("Substrate package check", "moderate"),
@@ -94,7 +95,9 @@ class AndroidProtectionAnalyzer(BaseProtectionAnalyzer):
         r"\bGET_SIGNATURES\b|\bGET_SIGNING_CERTIFICATES\b": Signal("App signature read", "moderate"),
         r"\b(?:signingInfo|getSigningInfo)\b": Signal("Signing info check", "moderate"),
         r"\b(?:checkSignatures|hasSigningCertificate)\s*\(": Signal("Signature verification", "moderate"),
-        r"\b(?:getInstallerPackageName|getInstallSourceInfo)\s*\(": Signal("Installer source check", "moderate"),
+        r"\b(?:getInstallerPackageName|getInstallSourceInfo)\s*\(": Signal(
+            "Installer source read (also used for review/update prompts)", "moderate", weak=True
+        ),
         r'"classes\.dex"': Signal("DEX file check", "moderate"),
         r"\bIntegrityManagerFactory\b|\bStandardIntegrityManager\b": Signal("Play Integrity API", "hard"),
         r"(?i)\bchecksum\b|\bCRC32\b": Signal("Checksum mention (of any data)", "hard", weak=True),

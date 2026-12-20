@@ -79,20 +79,26 @@ class Signal(NamedTuple):
 # pair is an evidence code pattern).
 PatternTable = Mapping[str, Union[Signal, Tuple[str, str]]]
 
+# The literal "frida" (any case) searched for in a string — a loaded-module name from
+# /proc/self/maps or _dyld_get_image_name: ``it.contains("frida")``, ``strstr(name, "frida")``,
+# ``[name containsString:@"frida"]``. The bare word elsewhere is only a hint.
+FRIDA_NAME_MATCH = (
+    r"\b(?:contains|containsString|localizedCaseInsensitiveContains|strstr|strcasestr|indexOf|startsWith"
+    r'|endsWith|hasPrefix|hasSuffix|range|rangeOfString)\s*[(:][^)]*"(?i:frida)"'
+)
+
 _CONFIG_EXTENSIONS = (".xml", ".plist")
-# Test sources and build output are not the app's runtime code.
+# Test sources and build output are not the app's runtime code. Only directories are judged: a
+# production class may be named ``…Test`` (``DeviceIntegrityTest`` under src/main is app code).
 _TEST_DIR = re.compile(
     r"^(?:[Tt]ests?|testing|androidTest\w*|sharedTest|testFixtures|test[A-Z]\w*)$|\w(?:Tests|UITests)$"
 )
-_TEST_FILE = re.compile(r"\w(?:Test|Tests)$")
 _GENERATED_DIRS = {"build", ".gradle", "DerivedData"}
 
 
 def _is_app_source(rel: Path) -> bool:
     """Whether a file (relative to the scanned root) is app code, not tests or build output."""
-    if any(part in _GENERATED_DIRS or _TEST_DIR.search(part) for part in rel.parts[:-1]):
-        return False
-    return not _TEST_FILE.search(rel.stem)
+    return not any(part in _GENERATED_DIRS or _TEST_DIR.search(part) for part in rel.parts[:-1])
 
 
 def _code_lines(text: str, ext: str) -> List[str]:

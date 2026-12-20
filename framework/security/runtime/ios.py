@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import ClassVar, List
 
 from framework.security.runtime.base import (
+    FRIDA_NAME_MATCH,
     BaseProtectionAnalyzer,
     ProtectionCategory,
     ProtectionAnalysis,
@@ -55,6 +56,7 @@ class IOSProtectionAnalyzer(BaseProtectionAnalyzer):
             Signal("Frida artifact name check", "moderate")
         ),
         r'"/usr/(?:lib|sbin)/frida': Signal("Frida file check", "moderate"),
+        FRIDA_NAME_MATCH: Signal("Frida name matched in a string check", "easy"),
         r"\b27042\b": Signal("Frida default port check", "moderate"),
         r"\bIOSSecuritySuite\.(?:amIReverseEngineered|amIRuntimeHooked)": Signal(
             "Instrumentation detection library", "hard"
