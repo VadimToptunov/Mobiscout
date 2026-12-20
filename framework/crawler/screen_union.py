@@ -19,12 +19,13 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, FrozenSet, List, Optional, Set, Tuple
 
 from framework.crawler.models import CrawlElement, CrawlResult, CrawlScreen, is_generic_error
 from framework.crawler.to_codegen import (
     _ASSERTABLE_SCORE,
+    _MEANINGFUL_TYPES,
     _SCREEN_ROOT,
     _VALUE,
     _area,
@@ -129,6 +130,41 @@ class _State:
     title: str  # the screen's own title (T), '' when none or a value
     labels: FrozenSet[Tuple[str, object]]  # label shape, for id-less screens only (M3)
     inputs: FrozenSet[object]  # its fields and choices: normalized ids, or on an id-less screen field ordinals
+    choices: FrozenSet[str]  # normalized ids of its controls that show no value (:func:`_choices`)
+    described: bool  # its ids name its fields and most of its controls (:func:`_described`)
+
+
+def _has_id(e: CrawlElement) -> bool:
+    """Whether an element carries a stable id (:func:`to_codegen._shape`)."""
+    return bool(e.resource_id) and e.resource_id not in (e.text, e.content_desc)
+
+
+def _described(own: List[CrawlElement]) -> bool:
+    """Whether a screen's ids say what it is: every field and choice carries one, and so do at
+    least half of its controls. A screen whose only ids are a navigation-bar title (iOS with no
+    accessibility identifiers) or a wizard's Next and Back shows the same ids on every step of a
+    flow, so two steps read as one screen in two states."""
+    from framework.crawler.classify import classify
+
+    controls = [e for e in own if classify(e)[0] in _MEANINGFUL_TYPES]
+    if any(classify(e)[0] in _FIELDS and not _has_id(e) for e in controls):
+        return False
+    return bool(controls) and sum(map(_has_id, controls)) * 2 >= len(controls)
+
+
+def _choices(owned: List[CrawlElement]) -> FrozenSet[str]:
+    """The ids of a screen's controls that show no value — a segment, a filter, an onboarding
+    card, a button — and are no instance (``row.*``). A list row shows its item's values (a
+    price, an amount, a date), and which rows a list shows is its state; which choices a screen
+    offers is what it is. Read off every element of the app, chrome too: a selected segment can
+    read like the selected tab (``1``), which is chrome."""
+    controls = [e for e in owned if e.clickable and _has_id(e) and not _root_like(e)]
+    return frozenset(
+        _normalize(c.resource_id)
+        for c in controls
+        if not _normalize(c.resource_id).endswith("*")
+        and not any(_data_value(e.text) or _data_value(e.content_desc) for e in owned if e is c or _contains(c, e))
+    )
 
 
 def _label_shape(own: List[CrawlElement]) -> FrozenSet[Tuple[str, object]]:
@@ -175,6 +211,8 @@ def _state(screen: CrawlScreen, app_package: str, chrome: Chrome) -> _State:
         title="" if _data_value(title) else title,
         labels=labels,
         inputs=frozenset(fields & shape) if shape else frozenset(key for key in labels if key[0] == "input"),
+        choices=_choices(owned),
+        described=_described(own),
     )
 
 
@@ -183,17 +221,34 @@ def _jaccard(a: FrozenSet[str], b: FrozenSet[str]) -> float:
     return len(a & b) / len(union) if union else 0.0
 
 
+def _element_key(e: CrawlElement) -> Tuple[object, ...]:
+    """What makes an element the same in two states of a screen: its normalized id, else its
+    class and label, else (a container) its class and place."""
+    if _has_id(e):
+        return ("id", _normalize(e.resource_id))
+    label = (e.text or e.content_desc or "").strip()
+    return ("label", e.class_name, label) if label else ("box", e.class_name, e.bounds)
+
+
 def _over_part(a: _State, b: _State) -> bool:
-    """Whether the ids one state adds to the other cover part of the screen — an error, a dialog,
-    a sheet, a control loaded late — and not most of it: a page pushed over another that keeps
-    the one beneath in its tree adds a whole page of ids, and with no root tag nothing else tells
-    the two apart (its first heading is still the one beneath). A short page pushed over it covers
-    little, but puts its own heading over the title of the one beneath, which a dialog, an error or
-    a sheet leaves in view. A root container spans the window whatever it holds, so what it covers
-    is not counted."""
+    """Whether what one state adds to the other (its new ids, and the texts and containers with
+    none) covers part of the screen — an error, a dialog, a sheet, a control loaded late — and
+    not most of it: a page pushed over another that keeps the one beneath in its tree adds a whole
+    page, and with no root tag nothing else tells the two apart (its first heading is still the
+    one beneath). A short page pushed over it covers little, but puts its own heading over the
+    title of the one beneath, which a dialog, an error or a sheet leaves in view; or it sits in a
+    container of its own that spans the screen, ids or none. A root container spans the window
+    whatever it holds, so what it covers is not counted, nor is a value with no id (a count, an
+    amount): it is the screen's state, not something laid over it."""
     small, large = sorted((a, b), key=lambda s: len(s.shape))
-    extra = large.shape - small.shape
-    added = [e for e in large.own if e.resource_id and _normalize(e.resource_id) in extra and not _root_like(e)]
+    present = {_element_key(e) for e in small.owned}
+    added = [
+        e
+        for e in large.own
+        if _element_key(e) not in present
+        and not _root_like(e)
+        and (_has_id(e) or not (_data_value(e.text) or _data_value(e.content_desc)))
+    ]
     if _screen_area(added) * 2 >= _screen_area(list(large.owned)):
         return False
     titles = [e for e in large.owned if small.title and (e.text or "").strip() == small.title and e not in added]
@@ -225,12 +280,13 @@ def _links(result: CrawlResult, states: Dict[str, _State], chrome: Chrome) -> Li
     same way.
 
     * M1 anchor: one tag root (``transactions.root``), their other ids overlap (jaccard
-      >= 0.3) and they show the same fields and choices (radios, checkboxes, switches) — a list
-      full, empty and searched, never two steps of a wizard that reuse one root and swap them.
-    * M2 edge + variant: a direct probe, tap or back edge, and one shape is the other plus a few
-      ids (``_variants``) over part of the screen (:func:`_over_part`) — a root-less form and its
-      error state, a lazily loaded control, a dialog. A tap counts only if it is not navigation
-      (:func:`_is_navigation`).
+      >= 0.3), they show the same fields (radios, checkboxes, switches too) and one offers the
+      other's choices (:func:`_choices`) — a list full, empty and searched, never two steps of a
+      wizard that reuse one root and swap them.
+    * M2 edge + variant: a direct probe, tap or back edge, both states' ids describe them
+      (:func:`_described`), and one shape is the other plus a few ids (``_variants``) over part
+      of the screen (:func:`_over_part`) — a root-less form and its error state, a lazily loaded
+      control, a dialog. A tap counts only if it is not navigation (:func:`_is_navigation`).
     * M3 id-less form: neither has ids, a probe edge links them, they show as many fields and
       their label shapes are variants — a form with no ids before and after a failed submit; a
       failed submit shows an error, never a new field."""
@@ -245,7 +301,8 @@ def _links(result: CrawlResult, states: Dict[str, _State], chrome: Chrome) -> Li
     for i, a in enumerate(fps):
         for b in fps[i + 1 :]:
             sa, sb = states[a], states[b]
-            if sa.anchor is not None and sa.anchor == sb.anchor and sa.inputs == sb.inputs:
+            nested = sa.choices <= sb.choices or sb.choices <= sa.choices
+            if sa.anchor is not None and sa.anchor == sb.anchor and sa.inputs == sb.inputs and nested:
                 rest = frozenset({_normalize(sa.anchor)})
                 overlap = _jaccard(sa.shape - rest, sb.shape - rest)
                 if overlap >= _ANCHOR_JACCARD:
@@ -261,7 +318,7 @@ def _links(result: CrawlResult, states: Dict[str, _State], chrome: Chrome) -> Li
         if kind == "tap" and element is not None and _is_navigation(element, sa, sb, chrome):
             continue
         if sa.shape and sb.shape and _variants(set(sa.shape), set(sb.shape)):
-            if _over_part(sa, sb):
+            if sa.described and sb.described and _over_part(sa, sb):
                 offer(_M2, src, dst, f"{kind} edge, one state is the other plus a few ids")
         elif kind == "probe" and not sa.shape and not sb.shape and sa.labels and sb.labels:
             if sa.inputs == sb.inputs and _variants(set(sa.labels), set(sb.labels)):
@@ -395,12 +452,15 @@ def analyze(result: CrawlResult, app_package: str, chrome: Optional[Chrome] = No
     to all its states; a group failing either dissolves into one screen per state. Keeping the
     part of it that shares some identity would mean picking a part, and every pick (the first
     state entered, the first crawled) follows crawl order. Identity is read off each member's
-    first snapshot. ``chrome`` defaults to the crawl's own (``to_codegen._chrome``)."""
+    first snapshot. ``chrome`` defaults to the crawl's own (``to_codegen._chrome``), read with
+    the screens after the entry in fingerprint order: it counts each run of variant states once,
+    keyed by the first it meets, so in crawl order a permuted crawl could count other screens."""
     from framework.codegen.framework_model import _defect_screens
 
-    if chrome is None:
-        chrome = _chrome(result, app_package)
     order = list(result.screens)
+    if chrome is None:
+        canonical = replace(result, screens={fp: result.screens[fp] for fp in order[:1] + sorted(order[1:])})
+        chrome = _chrome(canonical, app_package)
     index = {fp: i for i, fp in enumerate(order)}
     states = {fp: _state(screen, app_package, chrome) for fp, screen in result.screens.items()}
     toolkits = {fp: "webview" if screen.hybrid else "native" for fp, screen in result.screens.items()}

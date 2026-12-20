@@ -262,6 +262,39 @@ def test_wizard_steps_of_choices_sharing_a_root_and_heading_stay_apart():
     assert not any(line.startswith("joined") for line in analysis.report)
 
 
+def test_wizard_steps_of_choice_cards_sharing_a_root_and_heading_stay_apart():
+    # The choices are plain clickable views, not radios: no step has a field, and Continue, Skip
+    # and the progress line put the jaccard at 0.33. Each step offers choices the others lack.
+    def card(name, y):
+        return _el(
+            name.title(), rid=f"onboarding.option.{name}", clk=True, bounds=(0, y, 1080, y + 180), cls="ViewGroup"
+        )
+
+    def step(n, *choices):
+        return [
+            _root("onboarding.root"),
+            _el("Personalize your account", bounds=(0, 100, 1080, 200)),
+            _el(f"Step {n} of 3", rid="onboarding.progress", bounds=(0, 220, 1080, 280)),
+            *[card(name, 400 + i * 200) for i, name in enumerate(choices)],
+            _btn("onboarding.next", "Continue", (0, 1800, 1080, 1900)),
+            _btn("onboarding.skip", "Skip", (0, 1950, 1080, 2050)),
+        ]
+
+    welcome = [_root("welcome.root"), _el("Welcome"), _btn("welcome.start", "Get started")]
+    one, two, three = step(1, "employed", "student", "retired"), step(2, "save", "invest"), step(3, "weekly", "never")
+    result = _result(
+        ("welcome", welcome),
+        ("one", one),
+        ("two", two),
+        ("three", three),
+        edges=[("welcome", welcome[2], "one"), ("one", one[-2], "two"), ("two", two[-2], "three")],
+        back=[("two", "one"), ("three", "two")],
+    )
+    analysis = analyze(result, PKG)
+    assert [g.members for g in analysis.groups] == [["welcome"], ["one"], ["two"], ["three"]]
+    assert not any(line.startswith("joined") for line in analysis.report)
+
+
 def test_detail_screens_with_one_layout_but_different_titles_stay_apart():
     def detail(title):
         return [
@@ -393,6 +426,143 @@ def test_a_detail_page_pushed_over_a_list_it_keeps_in_its_tree_is_not_a_state_of
     ]
     result = _result(("list", listing), ("dialog", dialog), edges=[("list", listing[4], "dialog")])
     assert len(analyze(result, PKG).groups) == 1
+
+
+@pytest.mark.parametrize("own_heading", [False, True])
+def test_a_short_detail_page_that_leaves_the_toolbar_title_is_not_a_state_of_the_list(own_heading):
+    # The detail's few ids sit together near the top, and the toolbar still reads "Orders" (no id
+    # on it, none on the detail's heading). Either the detail's id-less container spans the
+    # screen, or its id-less heading sits over the list's title.
+    listing = [
+        _el("Orders", bounds=(40, 60, 600, 140)),
+        _el(rid="orders.list", bounds=(0, 160, 1080, 2000), cls="androidx.recyclerview.widget.RecyclerView"),
+        *[
+            _btn(f"orders.row.o{n}", f"Order {n}", (0, 160 + i * 200, 1080, 350 + i * 200))
+            for i, n in enumerate((1234, 1235, 1236))
+        ],
+        _btn("orders.add", "New order", (800, 1900, 1040, 2000)),
+    ]
+    page = [_el("Order 1234", bounds=(40, 60, 600, 140))] if own_heading else [_root("")]
+    detail = listing + [
+        *page,
+        _el("Delivered", bounds=(40, 200, 1040, 260)),
+        _el("€24.00", rid="order_detail.amount", bounds=(40, 300, 600, 360)),
+        _btn("order_detail.track", "Track", (40, 400, 600, 460)),
+    ]
+    home = [
+        _root("home.root"),
+        _el("Home", bounds=(40, 60, 600, 140)),
+        _btn("home.orders", "Orders", (0, 400, 1080, 500)),
+    ]
+    result = _result(
+        ("home", home),
+        ("list", listing),
+        ("detail", detail),
+        edges=[("home", home[2], "list"), ("list", listing[2], "detail")],
+        back=[("detail", "list")],
+    )
+    assert [g.members for g in analyze(result, PKG).groups] == [["home"], ["list"], ["detail"]]
+
+
+def _ios(cls, name="", label="", value="", bounds=(0, 0, 390, 44)):
+    clickable = cls in ("Button", "TextField", "SecureTextField")
+    return CrawlElement(name, value, label, cls, clickable, bounds)
+
+
+def _nav_bar(title):
+    # WDA reports the navigation bar's name as its title, with no label: it reads as an id.
+    return [_ios("NavigationBar", title, "", "", (0, 47, 390, 91)), _ios("StaticText", title, title, title)]
+
+
+def _ios_text(text, top):
+    return _ios("StaticText", text, text, text, (16, top, 374, top + 30))
+
+
+def _ios_control(cls, label, top):
+    return _ios(cls, label, label, "", (16, top, 374, top + 50))
+
+
+def _ios_sign_in():
+    sign_in = _nav_bar("Sign in") + [
+        _ios_control("TextField", "Email", 140),
+        _ios_control("SecureTextField", "Password", 210),
+        _ios_control("Button", "Forgot password?", 280),
+        _ios_control("Button", "Continue", 680),
+    ]
+    code = _nav_bar("Sign in") + [
+        _ios_text("Enter the 6-digit code we sent you", 140),
+        *[_ios("TextField", "", "Digit", "", (16 + i * 60, 220, 66 + i * 60, 280)) for i in range(6)],
+        _ios_control("Button", "Resend code", 600),
+        _ios_control("Button", "Verify", 680),
+    ]
+    welcome = [_ios_text("Welcome", 200), _ios_control("Button", "Sign in", 600)]
+    screens = [("welcome", welcome), ("sign_in", sign_in), ("code", code)]
+    return screens, [("welcome", welcome[1], "sign_in"), ("sign_in", sign_in[-1], "code")], [("code", "sign_in")]
+
+
+def _ios_send_money():
+    amount = _nav_bar("Send money") + [
+        _ios_text("Amount", 120),
+        _ios_control("TextField", "Amount", 160),
+        _ios_control("TextField", "Recipient", 270),
+        _ios_control("Button", "Continue", 680),
+    ]
+    review = _nav_bar("Send money") + [
+        _ios_text("Review", 120),
+        _ios_text("To Alice Smith", 170),
+        _ios_text("€50.00", 210),
+        _ios_control("Button", "Edit", 600),
+        _ios_control("Button", "Confirm and send", 680),
+    ]
+    done = _nav_bar("Send money") + [_ios_text("Money sent", 320), _ios_control("Button", "Done", 680)]
+    payments = _nav_bar("Payments") + [_ios_control("Button", "Send money", 120)]
+    screens = [("payments", payments), ("amount", amount), ("review", review), ("done", done)]
+    edges = [("payments", payments[2], "amount"), ("amount", amount[-1], "review"), ("review", review[-1], "done")]
+    return screens, edges, [("amount", "payments"), ("review", "amount")]
+
+
+def _android_wizard(step_ids):
+    # Only Next, Back and the progress line carry ids (React Native testIDs on the buttons alone);
+    # the fields have none. ``step_ids`` adds a step container per step: signup.step.1, .2, .3.
+    def step(n, *fields):
+        container = [_el(rid=f"signup.step.{n}", bounds=(0, 350, 1080, 1700), cls="LinearLayout")] if step_ids else []
+        inputs = [_field(text=hint, bounds=(0, 400 + i * 150, 1080, 520 + i * 150)) for i, hint in enumerate(fields)]
+        return [
+            *container,
+            _el("Create account", bounds=(0, 100, 1080, 200)),
+            _el(f"Step {n} of 3", rid="signup.progress", bounds=(0, 220, 1080, 280)),
+            *inputs,
+            _btn("signup.next", "Next", (0, 1800, 540, 1900)),
+            _btn("signup.back", "Back", (540, 1800, 1080, 1900)),
+        ]
+
+    home = [_el("Welcome", bounds=(0, 100, 1080, 200)), _btn("home.signup", "Sign up", (0, 500, 1080, 600))]
+    one, two, three = step(1, "Name", "Email"), step(2, "Password", "Confirm password"), step(3, "Phone")
+    screens = [("home", home), ("one", one), ("two", two), ("three", three)]
+    edges = [("home", home[1], "one"), ("one", one[-2], "two"), ("two", two[-2], "three")]
+    return screens, edges, [("two", "one"), ("three", "two")]
+
+
+@pytest.mark.parametrize(
+    "flow,package",
+    [
+        (_ios_sign_in, ""),
+        (_ios_send_money, ""),
+        (lambda: _android_wizard(step_ids=False), PKG),
+        (lambda: _android_wizard(step_ids=True), PKG),
+    ],
+    ids=["ios-sign-in-to-code", "ios-send-money", "android-wizard", "android-wizard-step-containers"],
+)
+def test_flow_steps_whose_only_ids_are_a_title_or_the_wizard_buttons_stay_apart(flow, package):
+    # Each step shows the same few ids (a navigation-bar title; Next, Back and the progress line),
+    # so one reads as the other plus nothing. Those ids name none of its fields: they do not say
+    # what the screen is.
+    screens, edges, back = flow()
+    platform = {"platform": "ios"} if not package else {}
+    result = _result(*((fp, elements, platform) for fp, elements in screens), edges=edges, back=back)
+    analysis = analyze(result, package)
+    assert [g.members for g in analysis.groups] == [[fp] for fp, _ in screens]
+    assert not any(line.startswith("joined") for line in analysis.report)
 
 
 def test_cards_and_home_with_a_banner_stay_apart():
@@ -679,6 +849,45 @@ def _shuffled(result, rng):
     shuffled.back_returns = rng.sample(result.back_returns, len(result.back_returns))
     shuffled.findings = list(result.findings)
     return shuffled
+
+
+def test_app_chrome_and_so_the_partition_do_not_depend_on_crawl_order():
+    # Statements a < b < c, where a and c are no variants: the app's chrome counts the run of
+    # variant states it meets first as one screen, so a, b, c in crawl order count as two screens
+    # and b, a, c as one. That flips whether the app bar's "MyBank" is chrome, so whether Cards
+    # and its details are titled apart, so whether the tap between them joins them.
+    def bar():
+        return [_el("MyBank", bounds=(0, 0, 1080, 150))]
+
+    def statements(n):
+        rows = [_el(f"Item {i}", rid=f"st.f{i}x", bounds=(0, 300 + i * 100, 1080, 390 + i * 100)) for i in range(n)]
+        return bar() + [_el("Statements", bounds=(0, 200, 1080, 280))] + rows
+
+    def cards(title, *extra):
+        return bar() + [
+            _el(title, bounds=(0, 200, 1080, 280)),
+            _el(rid="cards.list", bounds=(0, 300, 1080, 1500), cls="androidx.recyclerview.widget.RecyclerView"),
+            _btn("cards.row", "Visa 1234", (0, 300, 1080, 450)),
+            _btn("cards.add", "Add card", (0, 1600, 1080, 1700)),
+            *extra,
+        ]
+
+    screens = {
+        "e": bar() + [_el("Home", bounds=(0, 200, 1080, 280)), _btn("home.cards", "Cards")],
+        "a": statements(2),
+        "b": statements(4),
+        "c": statements(8),
+        "r": cards("Cards"),
+        "s": cards("Card details", _btn("cards.freeze", "Freeze", (0, 290, 1080, 380))),
+        "p": [_el("Sign in", bounds=(0, 200, 1080, 280)), _btn("auth.go", "Go")],
+        "q": [_el("Help", bounds=(0, 200, 1080, 280)), _btn("help.chat", "Chat")],
+        "t": [_el("Offers", bounds=(0, 200, 1080, 280)), _btn("offers.claim", "Claim")],
+    }
+    partitions = set()
+    for order in ("eabcrspqt", "ebacrspqt"):
+        result = _result(*((fp, screens[fp]) for fp in order), edges=[("r", screens["r"][3], "s")])
+        partitions.add(frozenset(_partition(analyze(result, PKG))))
+    assert partitions == {frozenset(frozenset({fp}) for fp in "eabcrspqt")}
 
 
 @pytest.mark.parametrize("name", ["android", "ios"])
