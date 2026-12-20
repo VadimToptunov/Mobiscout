@@ -844,19 +844,28 @@ def _significant(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> Lis
     identifiable) plus the actionable elements — not every label, and nothing that would be
     shown on another screen just the same (:func:`_assertable`). A Compose tappable — a
     clickable container with a test tag and its label on a child — classifies as generic, yet
-    it is the control: the bell, an account card, a quick action."""
+    it is the control: the bell, an account card, a quick action. Real controls come first
+    under the cap; such tappables fill what is left of it. A data row is no such tappable: one
+    of many sharing an id (a list's rows) or tagged with a record key (``activity.txn_8f3a2c91``)
+    — a check on it pins one account's data, and an empty list fails it."""
     from framework.crawler.classify import classify
 
     assertable = _assertable(owned, chrome)
     landmark = _title_element(owned, chrome)  # a real title, not the first (maybe paragraph) text
-    tagged = {id(e) for e in _controls(owned) if e.resource_id}
-
-    def actionable(e: CrawlElement) -> bool:
-        kind = classify(e)[0]
-        return kind in _MEANINGFUL_TYPES or (kind == "generic" and id(e) in tagged)
-
-    controls = [e for e in owned if actionable(e) and assertable(e)]
-    return ([landmark] if landmark and assertable(landmark) else []) + controls[:_MAX_SCREEN_ELEMENTS]
+    ids = Counter((e.resource_id or "").strip() for e in owned)
+    tagged = {
+        id(e)
+        for e in _controls(owned)
+        if e.resource_id
+        and ids[e.resource_id.strip()] == 1
+        and not re.search(r"\d{2,}", re.split(r"[./:]", e.resource_id)[-1])
+    }
+    real = [e for e in owned if classify(e)[0] in _MEANINGFUL_TYPES and assertable(e)][:_MAX_SCREEN_ELEMENTS]
+    rest = _MAX_SCREEN_ELEMENTS - len(real)
+    tappables = [e for e in owned if classify(e)[0] == "generic" and id(e) in tagged and assertable(e)][:rest]
+    chosen = {id(e) for e in real + tappables}
+    controls = [e for e in owned if id(e) in chosen]  # in screen order
+    return ([landmark] if landmark and assertable(landmark) else []) + controls
 
 
 def _value_elements(owned: List[CrawlElement]) -> List[CrawlElement]:

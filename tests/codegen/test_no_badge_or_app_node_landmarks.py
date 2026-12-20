@@ -236,3 +236,53 @@ def test_a_tap_that_stays_on_its_screen_never_checks_the_app_node():
     # Markets is still proven by its own heading, not skipped for want of a landmark.
     markets_page = fm.page("Markets")
     assert markets_page.element(markets_page.identity).label == "Markets"
+
+
+def _opened_from_home(rows):
+    """Home, whose History button opens a screen titled "List" holding ``rows``."""
+    button = _el("home.history", "History", True, cls="android.widget.Button")
+    home = CrawlScreen("home", [_el(text="Home", bounds=(40, 100, 400, 160), cls="android.widget.TextView"), button])
+    title = _el(text="List", bounds=(40, 100, 400, 160), cls="android.widget.TextView")
+    result = CrawlResult(screens={"home": home, "list": CrawlScreen("list", [title, *rows])})
+    result.transitions = [Transition("home", button, "list")]
+    return result
+
+
+def _list_checks(rows):
+    result = _opened_from_home(rows)
+    fm = build_framework_model(result, build_test_model(result, _APP), _APP)
+    return {label for _, page, label in _checked(fm) if page == "List"}
+
+
+def _row(rid, y, child_text, cls="android.view.View"):
+    return [
+        _el(rid, "", True, (0, y, 1080, y + 140), cls),
+        _el(text=child_text, bounds=(40, y + 10, 600, y + 70), cls="android.widget.TextView"),
+    ]
+
+
+def test_compose_tappables_never_push_a_real_button_out_of_the_cap():
+    # Nine tagged settings rows above a real "Log out" Button: the rows only fill what the
+    # Button leaves of the cap.
+    rows = [part for i, n in enumerate("abcdefghi") for part in _row(f"settings.{n}", 200 + i * 150, n.upper())]
+    logout = _el("settings.logout", "Log out", True, (40, 1700, 1040, 1800), "android.widget.Button")
+    assert "Log out" in _list_checks([*rows, logout])
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        # Compose rows tagged with a record key: a check pins one account's transactions.
+        [
+            part
+            for i, t in enumerate(("8f3a2c91", "1b77de02", "c0ffee11"))
+            for part in _row(f"txn_{t}", 300 + i * 150, "M")
+        ],
+        # Native rows sharing one id: a check on "the row" fails on an empty list.
+        [part for i in range(5) for part in _row("com.x:id/row", 400 + i * 150, "M", "android.widget.LinearLayout")],
+    ],
+    ids=["record_keyed_tags", "shared_row_id"],
+)
+def test_data_rows_get_no_check(rows):
+    checked = _list_checks(rows)
+    assert not any("txn" in label or "row" in label for label in checked), checked
