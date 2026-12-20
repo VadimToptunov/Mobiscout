@@ -10,6 +10,7 @@ README names the variables to set."""
 import json
 from dataclasses import asdict
 from pathlib import Path
+from typing import List
 
 import pytest
 
@@ -52,9 +53,9 @@ def _node(cls, rid, text="", desc="", password=False, bounds=(0, 0, 300, 60)):
 
 
 class _SignInApp:
-    """login (user + masked password) -> one-time code -> home. Each submit advances; Back
-    returns to the previous screen with what was typed still in its fields, as a real app's
-    form keeps it — a username echoed on screen is crawl data too."""
+    """login (user + masked password) -> one-time code -> home, which greets the user by name.
+    Each submit advances; Back returns to the previous screen with what was typed still in its
+    fields, as a real app's form keeps it — a username echoed on screen is crawl data too."""
 
     def __init__(self):
         self.stack = ["login"]
@@ -83,6 +84,12 @@ class _SignInApp:
             "home": [
                 _node("android.widget.TextView", "title", "Accounts", bounds=(0, 0, 300, 60)),
                 _node("android.widget.Button", "payments", "Payments", bounds=(0, 70, 300, 130)),
+                _node(
+                    "android.widget.TextView",
+                    "greeting",
+                    f"Signed in as {self.typed.get('user', '')}",
+                    bounds=(0, 140, 300, 200),
+                ),
             ],
         }
         return '<hierarchy rotation="0">' + "".join(screens[self.state]) + "</hierarchy>"
@@ -145,9 +152,170 @@ def test_no_kit_file_holds_the_sign_in_the_crawl_used(tmp_path, style):
     readme = (tmp_path / "README.md").read_text(encoding="utf-8")
     if style == "flat":  # the Page-Object kits do not reproduce the sign-in yet (the scenario is skipped)
         assert "MOBISCOUT_LOGIN_PASSWORD" in kit
-        assert "set `MOBISCOUT_LOGIN_USER` and `MOBISCOUT_LOGIN_PASSWORD`" in readme, readme
+        assert "set `MOBISCOUT_LOGIN_USER`, `MOBISCOUT_LOGIN_PASSWORD` and `MOBISCOUT_OTP_SECRET`" in readme, readme
+        _assert_every_runner_signs_in(tmp_path, readme)
     for target in summary["targets"]:
         assert (tmp_path / target).is_dir()
+
+
+def _assert_every_runner_signs_in(kit: Path, readme: str) -> None:
+    """The sign-in the crawl passed — user, password, one-time code — reproduced by each runner,
+    from the variables, never stepped over."""
+    flow = (kit / "python_pytest" / "test_crawl_flow.py").read_text(encoding="utf-8")
+    assert '_credential("MOBISCOUT_LOGIN_USER")' in flow and '_one_time_code("MOBISCOUT_OTP_SECRET")' in flow
+    # Maestro and Espresso cannot use the other targets' XPath: they find the fields by name.
+    maestro = (kit / "maestro" / "accounts_screen_shows_expected_controls.yaml").read_text(encoding="utf-8")
+    assert "SKIPPED type" not in maestro, maestro
+    assert 'id: ".*(user).*"\n- inputText: ${MOBISCOUT_LOGIN_USER}' in maestro, maestro
+    assert 'id: ".*(password).*"\n- inputText: ${MOBISCOUT_LOGIN_PASSWORD}' in maestro, maestro
+    assert "Maestro cannot compute it from MOBISCOUT_OTP_SECRET" in maestro, maestro  # said, not dropped
+    espresso = (kit / "kotlin_espresso" / "mobiscout" / "CrawlFlowTest.kt").read_text(encoding="utf-8")
+    assert "SKIPPED" not in espresso, espresso
+    assert 'withResourceName(containsString("user"))' in espresso
+    assert 'typeText(credential("MOBISCOUT_LOGIN_USER"))' in espresso
+    assert 'typeText(oneTimeCode("MOBISCOUT_OTP_SECRET"))' in espresso
+    # ...and the README's run commands pass them to the runners that do not read the environment.
+    assert 'maestro test -e MOBISCOUT_LOGIN_USER="$MOBISCOUT_LOGIN_USER"' in readme, readme
+    assert "Maestro cannot compute the one-time code" in readme, readme
+    assert "-Pandroid.testInstrumentationRunnerArguments.MOBISCOUT_OTP_SECRET=..." in readme, readme
+
+
+class _Capture:
+    """Stands in for mitmdump: writes what a capture of this sign-in holds — the sign-in
+    request's body (the password), and responses that echo the user."""
+
+    instructions = "fake capture"
+
+    def __init__(self, path: Path):
+        self.captured = str(path)
+
+
+def _sign_in_har() -> str:
+    def entry(method, url, body, response):
+        request = {"method": method, "url": url, "headers": [], "queryString": []}
+        if body is not None:
+            request["postData"] = {"mimeType": "application/json", "text": json.dumps(body)}
+        content = {"mimeType": "application/json", "text": json.dumps(response)}
+        return {"request": request, "response": {"status": 200, "headers": [], "content": content}}
+
+    return json.dumps(
+        {
+            "log": {
+                "entries": [
+                    entry("POST", "https://api.x.com/login", {"username": USER, "password": PASSWORD}, {"user": USER}),
+                    entry("GET", "https://api.x.com/me", None, {"user": USER, "name": "Ann"}),
+                ]
+            }
+        }
+    )
+
+
+@pytest.mark.parametrize("source", ["captured", "passed"])
+def test_the_network_traffic_in_the_kit_holds_no_sign_in(tmp_path, monkeypatch, source):
+    # With network capture on, the HAR lands in the kit and the mocks replay it: the sign-in
+    # request carries the password, the responses the user. A HAR passed in (--har) feeds the
+    # same mocks, and is the user's own file: read redacted, left as it is.
+    import contextlib
+
+    import framework.crawler.pipeline as pipeline
+
+    out = tmp_path / "kit"
+    config = {
+        "package": "com.x",
+        "app_activity": ".Main",
+        "targets": ["python_pytest"],
+        "style": "flat",
+        "output": str(out),
+        "waypoints": _gates(),
+    }
+    if source == "captured":
+
+        @contextlib.contextmanager
+        def _capture(cfg):
+            har = Path(cfg["output"]) / "network.har"
+            har.parent.mkdir(parents=True, exist_ok=True)
+            har.write_text(_sign_in_har(), encoding="utf-8")
+            yield _Capture(har)
+
+        monkeypatch.setattr(pipeline, "network_capture_for", _capture)
+        config["capture_network"] = True
+    else:
+        passed = tmp_path / "traffic.har"
+        passed.write_text(_sign_in_har(), encoding="utf-8")
+        config["har"] = str(passed)
+    summary = run_kit(config, driver=_SignInApp())
+    assert (out / "mock" / "recordings.json").is_file()  # the traffic was used
+    _assert_no_secret(out, summary)
+    mocks = (out / "mock" / "recordings.json").read_text(encoding="utf-8")
+    assert "<MOBISCOUT_LOGIN_USER>" in mocks and "Ann" in mocks  # only the credential is replaced
+    if source == "captured":
+        assert "<MOBISCOUT_LOGIN_PASSWORD>" in (out / "network.har").read_text(encoding="utf-8")
+    else:
+        assert PASSWORD in passed.read_text(encoding="utf-8")  # the user's own file is untouched
+
+
+# RFC 6238 Appendix B: the SHA-1 seed "12345678901234567890" (base32 below) and the published
+# 8-digit codes at these times — a kit types the last 6 digits.
+_RFC6238_SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+_RFC6238 = {59: "94287082", 1111111109: "07081804", 1111111111: "14050471", 1234567890: "89005924",
+            2000000000: "69279037", 20000000000: "65353130"}  # fmt: skip
+
+
+def _expected_codes() -> List[str]:
+    return [code[-6:] for code in _RFC6238.values()]
+
+
+def test_the_python_kits_one_time_code_matches_rfc_6238():
+    from framework.codegen.emitters._python_common import TOTP_CODE
+
+    scope: dict = {}
+    exec(TOTP_CODE, scope)  # noqa: S102 - our own generated helper
+    assert [scope["_totp"](_RFC6238_SECRET, t) for t in _RFC6238] == _expected_codes()
+    assert scope["_totp"](_RFC6238_SECRET.lower()[:8] + " " + _RFC6238_SECRET[8:], 59) == "287082"  # as typed
+
+
+@pytest.mark.parametrize("language", ["js", "java", "kotlin"])
+def test_each_kit_languages_one_time_code_matches_rfc_6238(tmp_path, language):
+    # The same generator, in every language a kit is written in, run by that language.
+    import shutil
+    import subprocess
+
+    from framework.codegen.emitters import _java_common, _js_common, _kotlin_common
+
+    times = list(_RFC6238)
+    if language == "js":
+        tool = shutil.which("node")
+        source = tmp_path / "totp.js"
+        source.write_text(
+            _js_common.TOTP_CODE + f"console.log({times}.map(t => totp('{_RFC6238_SECRET}', t)).join(','));\n"
+        )
+        command = [tool, str(source)]
+    elif language == "java":
+        tool = shutil.which("java")
+        source = tmp_path / "Totp.java"
+        longs = ", ".join(f"{t}L" for t in times)
+        source.write_text(
+            "class Totp {\n" + _java_common.TOTP_CODE + "public static void main(String[] a) {\n"
+            f"    StringBuilder out = new StringBuilder();\n"
+            f'    for (long t : new long[]{{{longs}}}) out.append(out.length() > 0 ? "," : "").append('
+            f'totp("{_RFC6238_SECRET}", t));\n'
+            "    System.out.println(out);\n}\n}\n"
+        )
+        command = [tool, str(source)]  # the single-file source launcher
+    else:
+        tool = shutil.which("kotlinc")
+        source = tmp_path / "totp.kts"
+        longs = ", ".join(f"{t}L" for t in times)
+        source.write_text(
+            _kotlin_common.TOTP_CODE
+            + f'println(listOf({longs}).joinToString(",") {{ totp("{_RFC6238_SECRET}", it) }})\n'
+        )
+        command = [tool, "-script", str(source)]
+    if tool is None:
+        pytest.skip(f"no {language} toolchain")
+    proc = subprocess.run(command, capture_output=True, text=True, timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip().splitlines()[-1] == ",".join(_expected_codes()), proc.stdout
 
 
 def test_a_cross_platform_kit_holds_no_sign_in_either(tmp_path):
@@ -205,3 +373,18 @@ def test_the_readme_names_the_variables_and_how_each_runner_takes_them():
 
     plain = "\n".join(_run_section(["android"], ["maestro"], [], {}, {}, None))
     assert "MOBISCOUT_LOGIN" not in plain and "maestro test maestro" in plain
+
+
+def test_the_readme_says_what_the_authenticator_secret_is_and_that_maestro_cannot_use_it():
+    from framework.crawler.kit_readme import _run_section, kit_credentials
+
+    flow = "# SKIPPED one-time code — Maestro cannot compute it from MOBISCOUT_OTP_SECRET: ..."
+    assert kit_credentials({"maestro": {"f.yaml": "${MOBISCOUT_LOGIN_USER} " + flow}}) == {
+        "maestro": ["MOBISCOUT_LOGIN_USER", "MOBISCOUT_OTP_SECRET"]
+    }
+    creds = {"maestro": ["MOBISCOUT_LOGIN_USER", "MOBISCOUT_OTP_SECRET"], "python_pytest": ["MOBISCOUT_OTP_SECRET"]}
+    lines = "\n".join(_run_section(["android"], ["maestro"], [], {}, {}, None, credentials=creds))
+    assert "`MOBISCOUT_OTP_SECRET` is the authenticator's base32 secret" in lines, lines
+    # Maestro is not handed a secret it cannot use; the README says its flows stop there.
+    assert 'maestro test -e MOBISCOUT_LOGIN_USER="$MOBISCOUT_LOGIN_USER" maestro' in lines, lines
+    assert "Maestro cannot compute the one-time code" in lines

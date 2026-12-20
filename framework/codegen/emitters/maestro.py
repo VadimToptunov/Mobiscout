@@ -10,7 +10,8 @@ about the few concepts Maestro has no equivalent for.
   * one flow file per test case (``<case>.yaml``), each with an ``appId`` header
   * ID / ACCESSIBILITY_ID -> ``id:``  (Maestro's id matches resource-id / a11y id)
   * TEXT                  -> ``text:``
-  * XPATH / CLASS_NAME    -> no equivalent; the step is annotated as skipped
+  * XPATH / CLASS_NAME    -> no equivalent; the step is annotated as skipped (a sign-in
+                             field is located by an ``id:`` regex of its hints instead)
   * WAIT                  -> ``extendedWaitUntil`` (Maestro also auto-waits)
   * PRESS_KEY             -> Maestro's own key names (DEL -> Backspace); the keys
                              it doesn't have are annotated as skipped
@@ -138,7 +139,14 @@ def _render_step(step: Step) -> List[str]:  # noqa: C901 — one clause per acti
 
 
 def _render_target_action(step: Step, a: ActionType) -> List[str]:
+    if step.otp:
+        # Maestro flows cannot compute an HMAC, so they cannot type a one-time code.
+        return [f"# SKIPPED one-time code — Maestro cannot compute it from {step.env}: the flow stops at this screen"]
     block = _selector_block(step.selector, "    ")
+    if block is None and step.hints:
+        # A sign-in field: Maestro's id is a regex, so match the words that name it, as the
+        # other targets' XPath does.
+        block = [f"    id: {_yaml_str('.*(' + '|'.join(re.escape(h) for h in step.hints) + ').*')}"]
     if block is None:
         return [f"# SKIPPED {a.value} — Maestro has no selector for this ({_strat(step.selector)})"]
     verb = {ActionType.TAP: "tapOn", ActionType.LONG_PRESS: "longPressOn", ActionType.TYPE: "tapOn"}[a]

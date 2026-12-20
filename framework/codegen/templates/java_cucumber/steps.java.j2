@@ -284,6 +284,30 @@ public class {{ class_name }} {
         });
         settle();
     }
+{% if otp(model) %}
+
+    /**
+     * The current one-time code for the authenticator secret in the environment variable
+     * {@code name}: the kit stores neither the secret nor a code. Not set, the scenario fails
+     * here and names the variable to set.
+     */
+    @When("I enter the one-time code from {word} into {string}")
+    public void iEnterTheOneTimeCodeFromInto(String name, String target) {
+        String secret = System.getenv(name);
+        if (secret == null) {
+            throw new IllegalStateException(
+                "Set " + name + " to the test account's value (see the kit README); the kit does not store it.");
+        }
+        String code = totp(secret, System.currentTimeMillis() / 1000L);
+        onElement(target, e -> {
+            e.sendKeys(code);
+            return null;
+        });
+        settle();
+    }
+
+{{ totp_code | indent(4, true) }}
+{% endif %}
 {% endif %}
 
     @When("I tap {string}")

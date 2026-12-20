@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Dict
 
-from framework.codegen.emitters._js_common import js_str, selector_array
+from framework.codegen.emitters._js_common import TOTP_CODE, js_str, selector_array
 from framework.codegen.emitters._naming import ua_escape
 from framework.codegen.emitters._naming import kebab
 from framework.codegen.emitters.base import Emitter
@@ -33,6 +33,7 @@ class JsWebdriverIOEmitter(Emitter):
         self.env.filters["selector_array"] = lambda sel: selector_array(sel, self._platform)
         self.env.filters["ua_escape"] = ua_escape
         self.env.filters["js_str"] = js_str
+        self.env.globals["totp_code"] = TOTP_CODE
         self.env.filters["keycode"] = keycode
 
     def emit(self, model: TestModel) -> Dict[str, str]:

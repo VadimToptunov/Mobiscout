@@ -71,7 +71,10 @@ def _model(platform="android"):
     res.transitions = [("login", _el(button, "Sign in", rid="signin", platform=platform), "catalog")]
     # Behind a sign-in, so its test types the credentials from the environment (the helper compiles too).
     res.gated = {"catalog"}
-    sign_in = [{"action": "fill", "data": {"fields": {"user": "u", "password": "p"}, "submit": "Sign in"}}]
+    sign_in = [
+        {"action": "fill", "data": {"fields": {"user": "u", "password": "p"}, "submit": "Sign in"}},
+        {"action": "totp", "data": {"secret": "JBSWY3DPEHPK3PXP", "submit": "Verify"}},  # the code generator too
+    ]
     return build_test_model(res, app_package="com.x", app_activity=None if ios else ".Main", waypoints=sign_in)
 
 

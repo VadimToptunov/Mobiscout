@@ -31,16 +31,19 @@ from framework.crawler.locator_check import resolves_to
 from framework.crawler.models import is_generic_error
 
 
-def _auth_field_selector(hint: str, platform: str) -> Selector:
-    """A best-effort locator for a login/gate input by its hint (username / password
+def _auth_field_selector(hints: List[str], platform: str) -> Selector:
+    """A best-effort locator for a login/gate input by its hints (username / password
     / code) — an id/label/text substring match, the same fuzz the crawl used. Low
     score: it's a generated-auth convenience, flagged fragile for a human to firm up."""
-    h = hint.strip()
-    if platform == "ios":
-        value = f"//*[contains(@name,'{h}') or contains(@label,'{h}') or contains(@value,'{h}')]"
-    else:
-        value = f"//*[contains(@resource-id,'{h}') or contains(@content-desc,'{h}') or contains(@text,'{h}')]"
-    return Selector(SelectorStrategy.XPATH, value, score=0.4, description=f"{h} field")
+    attrs = ("@name", "@label", "@value") if platform == "ios" else ("@resource-id", "@content-desc", "@text")
+    words = [h.strip() for h in hints]
+    value = "//*[" + " or ".join(f"contains({a},'{h}')" for h in words for a in attrs) + "]"
+    return Selector(SelectorStrategy.XPATH, value, score=0.4, description=f"{words[0]} field")
+
+
+# The variable the crawl reads the authenticator secret from (--otp-secret's fallback); a kit
+# reads it too, and computes the current code from it.
+OTP_SECRET_ENV = "MOBISCOUT_OTP_SECRET"
 
 
 def credential_env(hint: str) -> str:
@@ -58,7 +61,9 @@ def waypoints_to_steps(waypoints: Optional[List[Any]], platform: str = "android"
     dicts (from config) or Waypoint objects.
 
     A filled value is a credential, and kits are committed: each field's step types an
-    environment variable (:func:`credential_env`) at run time, never the value itself."""
+    environment variable (:func:`credential_env`) at run time, never the value itself — and a
+    one-time code is computed at run time from ``MOBISCOUT_OTP_SECRET``, the secret the crawl
+    read it from."""
     steps: List[Step] = []
     for wp in waypoints or []:
         action = wp.get("action") if isinstance(wp, dict) else getattr(wp, "action", None)
@@ -68,17 +73,35 @@ def waypoints_to_steps(waypoints: Optional[List[Any]], platform: str = "android"
                 steps.append(
                     Step(
                         ActionType.TYPE,
-                        selector=_auth_field_selector(str(hint), platform),
+                        selector=_auth_field_selector([str(hint)], platform),
                         env=credential_env(str(hint)),
+                        hints=[str(hint)],
                         description=f"Enter {hint}",
                     )
                 )
+        elif action == "totp":
+            # The crawl types the code into the field named "otp" (or "code"): so does the kit.
+            hints = [str(data.get("field") or "otp"), "code"]
+            steps.append(
+                Step(
+                    ActionType.TYPE,
+                    selector=_auth_field_selector(hints, platform),
+                    env=OTP_SECRET_ENV,
+                    otp=True,
+                    hints=hints,
+                    description="Enter the one-time code",
+                )
+            )
+        if action in ("fill", "totp"):
             submit = data.get("submit")
             if submit:
+                # Each gate's submit its own BDD target: one name for both would locate the second
+                # by the first's label.
+                name = "submit" if action == "fill" else "code submit"
                 steps.append(
                     Step(
                         ActionType.TAP,
-                        selector=Selector(SelectorStrategy.TEXT, str(submit), description="submit"),
+                        selector=Selector(SelectorStrategy.TEXT, str(submit), description=name),
                         description=f"Tap {submit}",
                     )
                 )

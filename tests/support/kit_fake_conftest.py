@@ -153,6 +153,8 @@ class _Driver:
                 return False
             if "password" in v and len(text) < 4:
                 return False
+            if "otp" in v and not (text.isdigit() and len(text) == 6):
+                return False  # a one-time code is 6 digits
         return True
 
     def _check(self):

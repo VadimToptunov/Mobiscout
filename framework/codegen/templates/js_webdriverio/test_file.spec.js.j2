@@ -112,6 +112,15 @@ function credential(name) {
     return value;
 }
 
+{% if otp(model) %}
+// The current one-time code for the authenticator secret in the environment variable `name`:
+// the kit stores neither the secret nor a code.
+function oneTimeCode(name) {
+    return totp(credential(name), Date.now() / 1000);
+}
+
+{{ totp_code }}
+{% endif %}
 {% endif %}
 // Reset app state before each test so cases stay independent — one WebdriverIO
 // session is shared across the file, so without this a test would inherit whatever
@@ -143,7 +152,7 @@ describe({{ model.name | js_str }}, () => {
 {% elif step.action.value == "tap" %}
         await (await find({{ step.selector | selector_array }})).click();
 {% elif step.action.value == "type" %}
-        await (await find({{ step.selector | selector_array }})).setValue({% if step.env %}credential({{ step.env | js_str }}){% else %}{{ step.text | js_str }}{% endif %});
+        await (await find({{ step.selector | selector_array }})).setValue({% if step.otp %}oneTimeCode({{ step.env | js_str }}){% elif step.env %}credential({{ step.env | js_str }}){% else %}{{ step.text | js_str }}{% endif %});
 {% elif step.action.value == "swipe" %}
 {% if model.platform.value == "ios" %}
         await driver.execute('mobile: swipe', { direction: {{ (step.direction or "up") | js_str }} });

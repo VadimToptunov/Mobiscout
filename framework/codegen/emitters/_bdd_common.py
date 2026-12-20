@@ -105,6 +105,9 @@ def phrase(step: Step, type_param: Optional[str] = None) -> str:
     a = step.action
     if a is ActionType.LAUNCH:
         return "the app is launched"
+    if a is ActionType.TYPE and step.otp:
+        # An authenticator gate: the code is computed from the secret's variable when it runs.
+        return f'I enter the one-time code from {step.env} into "{gherkin_quote(target_key(step.selector))}"'
     if a is ActionType.TYPE and step.env:
         # A sign-in value the kit reads from the environment at run time — only its name
         # is written down. (Never an Examples column: a table cell would hold the value.)

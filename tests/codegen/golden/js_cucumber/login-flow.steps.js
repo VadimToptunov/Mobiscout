@@ -14,6 +14,7 @@ const APP_PACKAGE = 'com.example.app';
 const LOCATORS = {
     'user_field': ['android=new UiSelector().resourceId("user_field")', '//input[1]'],
     'password_field': ['android=new UiSelector().resourceId("password_field")'],
+    'otp_field': ['android=new UiSelector().resourceId("otp_field")'],
     'login_btn': ['~login_btn'],
     'Welcome': ['android=new UiSelector().text("Welcome")'],
 };
@@ -118,6 +119,41 @@ When('I enter the value of {word} into {string}', async (name, target) => {
         throw new Error(`Set ${name} to the test account's value (see the kit README); the kit does not store it.`);
     }
     await (await find(target)).setValue(value);
+    await settle();
+});
+
+// The current one-time code (RFC 6238: HMAC-SHA1, 30 s, 6 digits) for a base32 secret.
+function totp(base32Secret, epochSeconds) {
+    const key = [];
+    let buffer = 0;
+    let bits = 0;
+    for (const c of base32Secret.toUpperCase().replace(/[\s=-]/g, '')) {
+        const v = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.indexOf(c);
+        if (v < 0) {
+            throw new Error('The one-time-code secret is not base32.');
+        }
+        buffer = ((buffer << 5) | v) & 0xffff;
+        bits += 5;
+        if (bits >= 8) {
+            key.push((buffer >> (bits - 8)) & 0xff);
+            bits -= 8;
+        }
+    }
+    const counter = Buffer.alloc(8);
+    counter.writeBigUInt64BE(BigInt(Math.floor(epochSeconds / 30)));
+    const h = require('crypto').createHmac('sha1', Buffer.from(key)).update(counter).digest();
+    const code = (h.readUInt32BE(h[h.length - 1] & 0x0f) & 0x7fffffff) % 1000000;
+    return String(code).padStart(6, '0');
+}
+
+// The current one-time code for the authenticator secret in the environment variable `name`:
+// the kit stores neither the secret nor a code. Not set, the scenario fails here and names it.
+When('I enter the one-time code from {word} into {string}', async (name, target) => {
+    const secret = process.env[name];
+    if (secret === undefined) {
+        throw new Error(`Set ${name} to the test account's value (see the kit README); the kit does not store it.`);
+    }
+    await (await find(target)).setValue(totp(secret, Date.now() / 1000));
     await settle();
 });
 

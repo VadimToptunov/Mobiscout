@@ -11,6 +11,9 @@
  */
 package mobiscout
 
+{% if credentials(model) %}
+import android.widget.EditText
+{% endif %}
 import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.Espresso.pressBack
 import androidx.test.espresso.action.ViewActions.click
@@ -33,7 +36,13 @@ import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.ext.junit.rules.ActivityScenarioRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
 {% if credentials(model) %}
+import androidx.test.espresso.matcher.ViewMatchers.isAssignableFrom
+import androidx.test.espresso.matcher.ViewMatchers.withHint
+import androidx.test.espresso.matcher.ViewMatchers.withResourceName
 import androidx.test.platform.app.InstrumentationRegistry
+import org.hamcrest.Matchers.allOf
+import org.hamcrest.Matchers.anyOf
+import org.hamcrest.Matchers.containsString
 {% endif %}
 import org.hamcrest.Matchers.equalTo
 import org.junit.Rule
@@ -62,6 +71,15 @@ class {{ class_name }} {
         InstrumentationRegistry.getArguments().getString(name)
             ?: error("Pass $name: -Pandroid.testInstrumentationRunnerArguments.$name=... (the kit does not store it)")
 
+{% if otp(model) %}
+    /**
+     * The current one-time code for the authenticator secret passed as the argument [name]:
+     * the kit stores neither the secret nor a code.
+     */
+    private fun oneTimeCode(name: String): String = totp(credential(name), System.currentTimeMillis() / 1000L)
+
+{{ totp_code | indent(4, true) }}
+{% endif %}
 {% endif %}
 {% for case in cases %}
     @Test

@@ -16,7 +16,7 @@ from typing import Dict
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from framework.codegen.emitters._escape import single_line
-from framework.codegen.ir import TestModel, env_inputs
+from framework.codegen.ir import TestModel, env_inputs, uses_otp
 
 # normpath collapses the ``emitters/../templates`` hop to ``codegen/templates`` — a
 # real directory. Without it, a frozen/onefile build (PyInstaller) can't resolve the
@@ -46,6 +46,8 @@ class Emitter(ABC):
         # The variables a kit reads its sign-in values from: a template renders the lookup
         # helper only when the model types one, so a kit without a login carries none.
         self.env.globals["credentials"] = env_inputs
+        # ...and whether one of them is an authenticator secret, whose code generator it renders.
+        self.env.globals["otp"] = uses_otp
         self._register_filters()
 
     def _register_filters(self) -> None:

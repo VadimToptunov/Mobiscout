@@ -126,6 +126,20 @@ When('I enter the value of {word} into {string}', async (name, target) => {
     await (await find(target)).setValue(value);
     await settle();
 });
+{% if otp(model) %}
+
+{{ totp_code }}
+// The current one-time code for the authenticator secret in the environment variable `name`:
+// the kit stores neither the secret nor a code. Not set, the scenario fails here and names it.
+When('I enter the one-time code from {word} into {string}', async (name, target) => {
+    const secret = process.env[name];
+    if (secret === undefined) {
+        throw new Error(`Set ${name} to the test account's value (see the kit README); the kit does not store it.`);
+    }
+    await (await find(target)).setValue(totp(secret, Date.now() / 1000));
+    await settle();
+});
+{% endif %}
 {% endif %}
 
 When('I tap {string}', async (target) => {

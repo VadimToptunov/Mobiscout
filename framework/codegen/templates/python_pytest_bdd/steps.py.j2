@@ -238,6 +238,23 @@ def _enter_credential(driver, name, target):
         )
     _on_element(driver, target, lambda e: e.send_keys(value))
     _settle(driver)
+{% if otp(model) %}
+
+
+{{ totp_code }}
+
+@when(parsers.parse('I enter the one-time code from {name} into "{target}"'))
+def _enter_one_time_code(driver, name, target):
+    """The current one-time code for the authenticator secret in the environment variable ``name``:
+    the kit stores neither the secret nor a code. Not set, the scenario fails here and names it."""
+    secret = os.environ.get(name)
+    if secret is None:
+        pytest.fail(
+            f"Set {name} to the test account's value (see the kit README); the kit does not store it.", pytrace=False
+        )
+    _on_element(driver, target, lambda e: e.send_keys(_totp(secret, time.time())))
+    _settle(driver)
+{% endif %}
 {% endif %}
 
 

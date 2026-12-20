@@ -146,8 +146,10 @@ _READS_APPIUM_SERVER = frozenset(
 _WDIO_STARTS_APPIUM = frozenset({"js_webdriverio", "js_cucumber"})
 
 _TEST_NAME_TAIL = r"(?![A-Za-z0-9_])"
-# The variables a kit reads the crawl's sign-in values from (see to_codegen.credential_env).
-_CREDENTIAL_VAR = re.compile(r"\bMOBISCOUT_LOGIN_[A-Z0-9_]+")
+# The variables a kit reads the crawl's sign-in values from (see to_codegen.credential_env), and
+# the authenticator secret it computes a one-time code from (to_codegen.OTP_SECRET_ENV).
+_CREDENTIAL_VAR = re.compile(r"\bMOBISCOUT_(?:LOGIN_[A-Z0-9_]+|OTP_SECRET)\b")
+_OTP_SECRET = "MOBISCOUT_OTP_SECRET"
 
 
 def _write(path: Path, content: str) -> None:
@@ -608,11 +610,17 @@ def _credential_lines(credentials: Dict[str, List[str]]) -> List[str]:
     if not names:
         return []
     listed = " and ".join(", ".join(f"`{n}`" for n in names).rsplit(", ", 1))
-    return [
+    lines = [
         f"- The sign-in the crawl passed: set {listed} to the test account's "
         f"value{'s' if len(names) > 1 else ''}. The kit does not store "
         f"{'them' if len(names) > 1 else 'it'}: a test that signs in fails, naming the variable, when it is not set."
     ]
+    if _OTP_SECRET in names:
+        lines.append(
+            f"- `{_OTP_SECRET}` is the authenticator's base32 secret (the key behind its QR code): "
+            "a test computes the current one-time code from it."
+        )
+    return lines
 
 
 def _folders(targets: Sequence[str]) -> str:
@@ -636,11 +644,13 @@ def _target_commands(target: str, framework: bool, defect_count: int, credential
         command = _FLAT_RUN.get(target)
         if command is None:
             return lines + [_FLAT_NOTE.format(target=target), ""]
-        if target == "maestro" and credentials:
-            command = command.replace(
-                "maestro test", "maestro test " + " ".join(f'-e {n}="${n}"' for n in credentials), 1
-            )
-        return lines + ["```bash", command.format(target=target), "```", ""]
+        passed = [n for n in credentials if n != _OTP_SECRET]
+        if target == "maestro" and passed:
+            command = command.replace("maestro test", "maestro test " + " ".join(f'-e {n}="${n}"' for n in passed), 1)
+        lines += ["```bash", command.format(target=target), "```", ""]
+        if target == "maestro" and _OTP_SECRET in credentials:
+            lines += ["Maestro cannot compute the one-time code: its flows behind it stop at the code screen.", ""]
+        return lines
     commands = [f"cd {target}", *run.get("setup", [])]
     if defect_count and run.get("without_defects"):
         width = max(len(run["without_defects"]), len(run["defects_only"]))

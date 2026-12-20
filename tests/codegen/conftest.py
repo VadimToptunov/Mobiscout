@@ -51,6 +51,14 @@ def login_model() -> TestModel:
                         description="Enter password",
                     ),
                     Step(
+                        ActionType.TYPE,
+                        # An authenticator gate: the code is computed from the secret's variable.
+                        selector=Selector(SelectorStrategy.ID, "otp_field", score=0.9),
+                        env="MOBISCOUT_OTP_SECRET",
+                        otp=True,
+                        description="Enter the one-time code",
+                    ),
+                    Step(
                         ActionType.TAP,
                         selector=Selector(SelectorStrategy.ACCESSIBILITY_ID, "login_btn", score=0.95),
                         description="Tap login",
