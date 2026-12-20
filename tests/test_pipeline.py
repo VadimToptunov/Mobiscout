@@ -2,10 +2,12 @@
 crawler driver so the whole crawl→kit path runs without a device."""
 
 import json
+from pathlib import Path
 
 import pytest
 
 import framework.crawler.pipeline as pipeline
+from framework.crawler.models import CrawlResult
 from framework.crawler.pipeline import build_kit, run_kit
 from tests.test_crawler import APP, FakeDriver
 
@@ -287,13 +289,30 @@ def test_android_crash_needs_a_serial():
     assert pipeline._collect_crashes({"platform": "android", "package": "com.x.App"}, 0.0) == []
 
 
-def test_android_crash_collected_from_logcat_buffer(monkeypatch):
-    """Android crashes come from logcat's crash buffer: a fatal exception for the
-    app is aggregated into one <package>-logcat-crash.txt artifact."""
+# The crash buffer of a real gate run (2026-12-20): three FATAL EXCEPTIONs, all of them
+# the uiautomator dump tool's own ("Timeout while connecting UiAutomation"), none the app's.
+_FOREIGN_FATALS = (Path(__file__).parent / "fixtures" / "logcat" / "foreign_fatals_uiautomator.txt").read_text(
+    encoding="utf-8"
+)
+_GATE_APP = "com.vadimtoptunov.chaosbank_android"
+
+
+def _app_fatal(pid, process=_GATE_APP, at="12-20 14:16:02.001"):
+    """A logcat ``-v time`` Java crash entry the way AndroidRuntime writes it for an app process."""
+    return "".join(
+        f"{at} E/AndroidRuntime({pid:>5}): {line}\n"
+        for line in (
+            "FATAL EXCEPTION: main",
+            f"Process: {process}, PID: {pid}",
+            "java.lang.IllegalStateException: transfer amount is null",
+            "\tat com.vadimtoptunov.chaosbank.TransferViewModel.submit(TransferViewModel.kt:42)",
+        )
+    )
+
+
+def _fake_logcat(monkeypatch, logcat):
     import subprocess
     from types import SimpleNamespace
-
-    logcat = "08-08 21:00:00.000 E/AndroidRuntime: FATAL EXCEPTION: main\n  com.acme.app crashed\n"
 
     def fake_run(cmd, **kw):
         assert cmd[:3] == ["adb", "-s", "emulator-5554"]
@@ -301,11 +320,72 @@ def test_android_crash_collected_from_logcat_buffer(monkeypatch):
         return SimpleNamespace(stdout=logcat, returncode=0)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    got = pipeline._collect_crashes({"platform": "android", "package": "com.acme.app", "udid": "emulator-5554"}, 0.0)
-    assert len(got) == 1
-    name, data = got[0]
-    assert name == "com.acme.app-logcat-crash.txt"
-    assert b"FATAL EXCEPTION" in data
+
+
+def _android_crashes_of(logcat, monkeypatch, package=_GATE_APP):
+    _fake_logcat(monkeypatch, logcat)
+    return pipeline._collect_crashes({"platform": "android", "package": package, "udid": "emulator-5554"}, 0.0)
+
+
+def test_android_crash_of_another_process_is_not_the_apps(monkeypatch):
+    """G3: logcat's crash buffer holds every process's crashes, and it always starts with
+    "beginning of crash" — the old filter therefore kept anything, and uiautomator's own
+    crashes landed in crashes/ as "the app crashed"."""
+    assert "beginning of crash" in _FOREIGN_FATALS and _FOREIGN_FATALS.count("FATAL EXCEPTION") == 3
+    assert _android_crashes_of(_FOREIGN_FATALS, monkeypatch) == []
+
+
+def test_android_crash_keeps_only_the_apps_entry(monkeypatch):
+    got = _android_crashes_of(_FOREIGN_FATALS + _app_fatal(9001), monkeypatch)
+    assert [name for name, _ in got] == [f"{_GATE_APP}-logcat-crash-9001.txt"]
+    text = got[0][1].decode("utf-8")
+    assert f"Process: {_GATE_APP}, PID: 9001" in text and "TransferViewModel.kt:42" in text
+    assert "UiAutomation" not in text and "( 8264)" not in text  # the foreign crashes stay out
+
+
+def test_android_crash_counts_each_crashed_app_process(monkeypatch):
+    logcat = _app_fatal(9001) + _FOREIGN_FATALS + _app_fatal(9002, process=f"{_GATE_APP}:sync")
+    names = [name for name, _ in _android_crashes_of(logcat, monkeypatch)]
+    assert names == [f"{_GATE_APP}-logcat-crash-9001.txt", f"{_GATE_APP}-logcat-crash-9002.txt"]
+
+
+def test_android_crash_of_a_package_sharing_the_prefix_is_not_the_apps(monkeypatch):
+    # com.x.app.debug is another installed app, not a process of com.x.app.
+    assert _android_crashes_of(_app_fatal(9003, process=f"{_GATE_APP}.debug"), monkeypatch) == []
+
+
+def test_android_crash_needs_the_package(monkeypatch):
+    # Without the package there is no telling whose crash it is: report none, not all.
+    _fake_logcat(monkeypatch, _app_fatal(9001))
+    assert pipeline._collect_crashes({"platform": "android", "udid": "emulator-5554"}, 0.0) == []
+
+
+def test_run_kit_counts_only_app_crashes(tmp_path, monkeypatch):
+    """The summary QA reads ("crashes: N") and the crashes/ folder agree with the app."""
+    config = {"package": _GATE_APP, "platform": "android", "udid": "emulator-5554", "targets": ["python_pytest"]}
+    monkeypatch.setattr(pipeline, "_crawl", lambda config, driver, cancel: CrawlResult())
+
+    _fake_logcat(monkeypatch, _FOREIGN_FATALS)
+    clean = run_kit({**config, "output": str(tmp_path / "clean")})
+    assert clean["crashes"] == 0
+    assert not (tmp_path / "clean" / "crashes").exists()
+
+    _fake_logcat(monkeypatch, _FOREIGN_FATALS + _app_fatal(9001))
+    crashed = run_kit({**config, "output": str(tmp_path / "crashed")})
+    assert crashed["crashes"] == 1
+    assert [f.name for f in (tmp_path / "crashed" / "crashes").iterdir()] == [f"{_GATE_APP}-logcat-crash-9001.txt"]
+
+
+def test_ios_crash_report_of_another_app_with_the_same_name_is_skipped(tmp_path, monkeypatch):
+    """The iOS path matches reports by executable name; the header's bundle id decides."""
+    home = tmp_path / "home"
+    reports = home / "Library" / "Logs" / "DiagnosticReports"
+    reports.mkdir(parents=True)
+    (reports / "ChaosBank-2026-12-20-000001.ips").write_text('{"bundleID":"com.other.ChaosBank"}\n{}')
+    (reports / "ChaosBank-2026-12-20-000002.ips").write_text('{"bundleID":"com.acme.ChaosBank"}\n{}')
+    monkeypatch.setattr(pipeline.Path, "home", staticmethod(lambda: home))
+    got = pipeline._collect_crashes({"platform": "ios", "package": "com.acme.ChaosBank"}, 0.0)
+    assert [name for name, _ in got] == ["ChaosBank-2026-12-20-000002.ips"]
 
 
 def test_android_no_crash_when_buffer_clean(monkeypatch):

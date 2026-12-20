@@ -395,6 +395,15 @@ class AdbCrawlerDriver:
             self._try_run("shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1")
         return started or self._foreground_within(package, tries)
 
+    def relaunch(self, package: str, tries: int = 8) -> bool:
+        """Stop ``package`` and launch it again, so the launch args reach a fresh start.
+
+        ``am start`` on an app that is already running only brings its task to the front
+        and drops the intent extras; force-stopping it first makes the start a cold one.
+        Returns whether the app reached the foreground."""
+        self._try_run("shell", "am", "force-stop", package)
+        return self.launch(package, tries)
+
     def _foreground_within(self, package: str, tries: int) -> bool:
         """Poll until ``package`` is the foreground app, so a slow cold start isn't a failure."""
         for _ in range(tries):
