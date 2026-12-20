@@ -116,6 +116,28 @@ def is_generic_error(text: str) -> bool:
     return any(k in lowered for k in GENERIC_ERROR_TEXTS)
 
 
+# Every value CrawlResult.stop_reason takes: the crawl ran out of things to try, hit its step
+# budget, its wall-clock budget, went too long without a new screen, lost the device, or was
+# cancelled.
+STOP_REASONS = ("explored", "step_budget", "time_budget", "novelty_plateau", "device_error", "cancelled")
+
+# Which reason tells the story when several apply: a cancel, then a device error (each also
+# sets ended_early), then a budget, then "explored".
+_STOP_RANK = {
+    "explored": 0,
+    "step_budget": 1,
+    "time_budget": 1,
+    "novelty_plateau": 1,
+    "device_error": 2,
+    "cancelled": 3,
+}
+
+
+def outranks(reason: Optional[str], current: Optional[str]) -> bool:
+    """Whether stop reason ``reason`` replaces ``current`` (None: no reason yet)."""
+    return _STOP_RANK.get(reason or "", -1) > _STOP_RANK.get(current or "", -1)
+
+
 @dataclass
 class Finding:
     """A defect the crawl ran into — codegen turns each into a test that reproduces it and
@@ -155,6 +177,10 @@ class CrawlResult:
     # as we got" — otherwise a kit built from 6 of 40 screens is reported as a finished
     # one, and its coverage numbers read as the app's real shape.
     ended_early: Optional[str] = None
+    # Why the crawl stopped — one of STOP_REASONS — or None for a result no crawl produced
+    # (a fixture, a source graph). "explored" is the only one that means the crawl ran out
+    # of things to try; every other one means more of the app is likely unexplored.
+    stop_reason: Optional[str] = None
     # Defects the crawl ran into (see Finding), in the order it met them.
     findings: List["Finding"] = field(default_factory=list)
     # (child_fp, parent_fp) pairs where a plain Back returned from the child to the parent —

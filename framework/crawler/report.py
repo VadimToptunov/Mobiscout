@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from framework.crawler.app_crawler import CrawlElement, CrawlResult, CrawlScreen
 from framework.crawler.classify import classify
-from framework.crawler.graph import build_graph, to_mermaid
+from framework.crawler.graph import build_graph, mermaid_block
 from framework.crawler.to_codegen import audit_accessibility, selector_for
 
 if TYPE_CHECKING:
@@ -115,7 +115,7 @@ def inventory_markdown(result: CrawlResult, app_package: str = "", graph: Option
         if graph.unreachable():
             out.append(f"- **Unreachable**: {', '.join('Screen ' + str(i) for i in graph.unreachable())}")
         out.append("")
-        out.append(to_mermaid(graph))
+        out.append(mermaid_block(graph))
         out.append("")
 
     findings = audit_accessibility(result, app_package)
