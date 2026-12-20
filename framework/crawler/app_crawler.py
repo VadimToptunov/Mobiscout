@@ -39,7 +39,9 @@ from framework.crawler.models import (
     CrawlResult,
     CrawlerDriver,
     CrawlScreen,
+    ExtraState,
     Finding,
+    MAX_EXTRA_STATES,
     Transition,
     is_generic_error,
     outranks,
@@ -252,6 +254,17 @@ class AppCrawler:
         """Tag a just-recorded screen as behind-auth if a gate has been passed."""
         if self._passed_gate:
             result.gated.add(fingerprint)
+
+    @staticmethod
+    def _note_extra_state(result: CrawlResult, fingerprint: str, kind: str, snapshot: CrawlScreen) -> None:
+        """Keep ``snapshot`` as another state of the recorded screen ``fingerprint``, unless
+        the screen isn't recorded, already holds MAX_EXTRA_STATES, or has this exact snapshot."""
+        screen = result.screens.get(fingerprint)
+        if screen is None or len(screen.extra_states) >= MAX_EXTRA_STATES:
+            return
+        if snapshot.elements == screen.elements or any(s.elements == snapshot.elements for s in screen.extra_states):
+            return
+        screen.extra_states.append(ExtraState(kind, snapshot.elements))
 
     # A gate screen may be re-fired this many times total — enough to re-auth after
     # a session drops us back on login a few times, not enough for a fill that never
@@ -826,10 +839,11 @@ class AppCrawler:
             return False
         return True
 
-    def _reveal_more(self, frame: "_Frame", exclude_nav: bool) -> Deque[CrawlElement]:
+    def _reveal_more(self, frame: "_Frame", exclude_nav: bool, result: CrawlResult) -> Deque[CrawlElement]:
         """Scroll down and return app elements newly brought on screen (not already
         seen on this frame). Off-screen content — long lists, below-the-fold links —
-        is the single biggest thing a tap-only crawl misses.
+        is the single biggest thing a tap-only crawl misses. The scrolled snapshot is kept
+        as an extra state of the frame's screen.
 
         Also re-checks the revealed screen for a money field and makes the frame
         *sticky*-money: a screen whose amount field sits below the fold would
@@ -839,6 +853,7 @@ class AppCrawler:
         if not self._scroll("down") or not self._on_app():
             return fresh
         screen = parse_screen(self.driver.page_source())
+        self._note_extra_state(result, frame.fingerprint, "scroll", screen)
         frame.money = frame.money or self._money_screen(screen)
         for element in self._own_interactive(screen, exclude_nav=exclude_nav):
             key = self._element_key(element)
@@ -995,6 +1010,7 @@ class AppCrawler:
             return False  # unreadable state — don't fill blind
         result.transitions.append(Transition(screen.fingerprint, submit, outcome.fingerprint, kind="probe"))
         if outcome.fingerprint == screen.fingerprint:
+            self._note_extra_state(result, screen.fingerprint, "probe", outcome)  # the form showing its error
             return True  # rejected inline, still on the form
         result.screens.setdefault(outcome.fingerprint, outcome)  # error / next state
         self._note_screen(result, outcome.fingerprint)
@@ -1074,7 +1090,7 @@ class AppCrawler:
             return False
         frame.scrolls += 1
         result.steps += 1
-        fresh = self._reveal_more(frame, exclude_nav)
+        fresh = self._reveal_more(frame, exclude_nav, result)
         if not fresh:
             return False
         frame.todo.extend(fresh)

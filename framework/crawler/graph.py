@@ -543,7 +543,9 @@ def multi_step_cases(
     maximal = path_set - non_maximal
 
     # Name/describe journeys by the screens they reach, not opaque node ids.
-    from framework.crawler.to_codegen import _screen_title, _slug
+    from framework.crawler.to_codegen import _chrome, _screen_title, _slug
+
+    chrome = _chrome(result, app_package)
 
     scored: List[Tuple[tuple, TestCase]] = []
     seen_paths = set()
@@ -586,7 +588,7 @@ def multi_step_cases(
             steps.extend(fs)
             steps.append(Step(ActionType.TAP, selector=tap, description=f"Tap {edge.label}"))
             taps.append(edge.label)
-            dest_title = _screen_title(_owned(result.screens[to_fp], app_package))
+            dest_title = _screen_title(_owned(result.screens[to_fp], app_package), chrome)
             reached = f"On the {dest_title} screen" if dest_title else f"Reached screen {edge.dst}"
             steps.append(
                 Step(
@@ -608,7 +610,7 @@ def multi_step_cases(
         titles = []
         for n in node_path:
             screen = result.screens.get(fp_of[n])
-            titles.append((_screen_title(_owned(screen, app_package)) if screen else "") or f"screen {n}")
+            titles.append((_screen_title(_owned(screen, app_package), chrome) if screen else "") or f"screen {n}")
         via = f" through {', '.join(titles[1:-1])}" if len(titles) > 2 else ""
         story = f"The journey from {titles[0]}{via} to {titles[-1]}"
         # Name the journey after the controls it taps, so it reads like a story:
@@ -618,7 +620,7 @@ def multi_step_cases(
         # (journey_to_checkout), then the path. (_screen_title/_slug hoisted above.)
         tap_slugs = [s for s in (_slug(t) for t in taps) if s and not s.startswith("android_")]
         dest_screen = result.screens.get(fp_of[node_path[-1]])
-        dest_title = _slug(_screen_title(_owned(dest_screen, app_package))) if dest_screen else ""
+        dest_title = _slug(_screen_title(_owned(dest_screen, app_package), chrome)) if dest_screen else ""
         if len(tap_slugs) >= 2:
             journey = f"journey_from_{tap_slugs[0]}_to_{tap_slugs[-1]}"
         elif tap_slugs:
@@ -800,7 +802,9 @@ def fuzz_form_cases(
     nav_by_fp = _form_nav_context(result, app_package, graph)
     locator_values = _locator_values(result, app_package)
 
-    from framework.crawler.to_codegen import _screen_title, _slug
+    from framework.crawler.to_codegen import _chrome, _screen_title, _slug
+
+    chrome = _chrome(result, app_package)
 
     cases: List[TestCase] = []
     for target_fp, screen in result.screens.items():
@@ -823,7 +827,7 @@ def fuzz_form_cases(
         if nav is None:
             continue
 
-        title = _slug(_screen_title(_owned(screen, app_package))) or _slug(submit.label or "") or "form"
+        title = _slug(_screen_title(_owned(screen, app_package), chrome)) or _slug(submit.label or "") or "form"
         for payload, kind in _FUZZ_PAYLOADS:
             steps = list(nav)
             steps.extend(_fuzz_form_steps(screen, app_package, payload))
@@ -863,7 +867,9 @@ class _Form:
 
 def _reachable_forms(result: CrawlResult, app_package: str, graph: InteractionGraph) -> List[_Form]:
     """Every screen with a submittable form the tests can reach, in crawl order."""
-    from framework.crawler.to_codegen import _screen_title, _slug
+    from framework.crawler.to_codegen import _chrome, _screen_title, _slug
+
+    chrome = _chrome(result, app_package)
 
     nav_by_fp = _form_nav_context(result, app_package, graph)
     locator_values = _locator_values(result, app_package)
@@ -877,7 +883,7 @@ def _reachable_forms(result: CrawlResult, app_package: str, graph: InteractionGr
         if submit_sel is None or nav is None:
             continue
         anchor = _non_advance_anchor(fp, screen, app_package, submit, locator_values)
-        title = _slug(_screen_title(_owned(screen, app_package))) or _slug(submit.label or "") or "form"
+        title = _slug(_screen_title(_owned(screen, app_package), chrome)) or _slug(submit.label or "") or "form"
         forms.append(_Form(fp, screen, submit_sel, submit.label or "form", anchor, nav, title))
     return forms
 
@@ -990,7 +996,9 @@ def back_navigation_cases(
     nav_by_fp = _form_nav_context(result, app_package, graph)
     locator_values = _locator_values(result, app_package)
 
-    from framework.crawler.to_codegen import _screen_title, _slug
+    from framework.crawler.to_codegen import _chrome, _screen_title, _slug
+
+    chrome = _chrome(result, app_package)
 
     cases: List[TestCase] = []
     for child_fp, parent_fp in result.back_returns:
@@ -1002,8 +1010,8 @@ def back_navigation_cases(
         back = _unique_anchor(parent_fp, parent, app_package, locator_values)
         if here is None or back is None:
             continue  # nothing can prove which screen is on display
-        child_title = _screen_title(_owned(child, app_package)) or "the screen"
-        parent_title = _screen_title(_owned(parent, app_package)) or "the previous screen"
+        child_title = _screen_title(_owned(child, app_package), chrome) or "the screen"
+        parent_title = _screen_title(_owned(parent, app_package), chrome) or "the previous screen"
         steps = [
             *nav,
             Step(ActionType.ASSERT, selector=here, assertion=AssertionType.VISIBLE, description=f"On {child_title}"),
@@ -1134,15 +1142,16 @@ def defect_reports(
     built for it, or None when it could not build one; plus ``fingerprint``, the screen's, which
     tells apart two same-titled screens' tests. A repeat of an earlier finding names that
     finding's test."""
-    from framework.crawler.to_codegen import _screen_title
+    from framework.crawler.to_codegen import _chrome, _screen_title
 
+    chrome = _chrome(result, app_package)  # the same title the defect's test is named after
     out: List[Dict[str, Optional[str]]] = []
     for f, case, _ in _defect_cases_by_finding(result, app_package, graph):
         screen = result.screens.get(f.src)
         out.append(
             {
                 "kind": f.kind,
-                "screen": (_screen_title(_owned(screen, app_package)) if screen else "") or None,
+                "screen": (_screen_title(_owned(screen, app_package), chrome) if screen else "") or None,
                 "control": f.element.label or None,
                 "evidence": f.evidence,
                 "case": case.description if case is not None else None,
@@ -1163,7 +1172,9 @@ def _defect_cases_by_finding(
     graph = graph if graph is not None else build_graph(result, app_package)
     nav_by_fp = _form_nav_context(result, app_package, graph)
 
-    from framework.crawler.to_codegen import _screen_title, _slug
+    from framework.crawler.to_codegen import _chrome, _screen_title, _slug
+
+    chrome = _chrome(result, app_package)
 
     out: List[Tuple[Finding, Optional[TestCase], bool]] = []
     seen: Dict[Tuple[str, str, str], Optional[TestCase]] = {}
@@ -1183,7 +1194,7 @@ def _defect_cases_by_finding(
             out.append((f, seen[key], False))
             continue
         seen[key] = None
-        where = _screen_title(owned) or "the screen"
+        where = _screen_title(owned, chrome) or "the screen"
         label = f.element.label or "the control"
         steps.append(Step(ActionType.TAP, selector=tap, description=f"Tap {label}"))
         if f.kind == "crash":
@@ -1231,11 +1242,13 @@ def findings_markdown(result: CrawlResult, app_package: str = "") -> str:
     if not result.findings:
         out.append("None: no tap crashed the app or led to a generic error screen.")
         return "\n".join(out) + "\n"
-    from framework.crawler.to_codegen import _screen_title
+    from framework.crawler.to_codegen import _chrome, _screen_title
+
+    chrome = _chrome(result, app_package)
 
     for f in result.findings:
         screen = result.screens.get(f.src)
-        where = (_screen_title(_owned(screen, app_package)) if screen else "") or "a screen"
+        where = (_screen_title(_owned(screen, app_package), chrome) if screen else "") or "a screen"
         what = "crashes the app" if f.kind == "crash" else "shows an error"
         out.append(f"- 🔴 Tapping **{f.element.label or 'a control'}** on **{where}** {what} — {f.evidence}.")
     out += ["", "Each has a test marked `defect` in the kit: it fails until the bug is fixed."]
