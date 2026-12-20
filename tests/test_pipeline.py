@@ -388,6 +388,32 @@ def test_ios_crash_report_of_another_app_with_the_same_name_is_skipped(tmp_path,
     assert [name for name, _ in got] == ["ChaosBank-2026-12-20-000002.ips"]
 
 
+def _app_native_crash(process=_GATE_APP):
+    """A native (SIGSEGV) crash as logcat ``-v time`` shows it: libc's line under the app's
+    PID, then the tombstone, which crash_dump logs under its own PID."""
+    return (
+        "12-20 14:20:01.123 F/libc    ( 9100): Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0"
+        " in tid 9100 (n.chaosbank_android), pid 9100 (n.chaosbank_android)\n"
+        f"12-20 14:20:01.300 F/DEBUG   ( 9150): Cmdline: {process}\n"
+        f"12-20 14:20:01.300 F/DEBUG   ( 9150): pid: 9100, tid: 9100, name: n.chaosbank_android  >>> {process} <<<\n"
+        "12-20 14:20:01.300 F/DEBUG   ( 9150): signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0\n"
+        "12-20 14:20:01.301 F/DEBUG   ( 9150):       #00 pc 0000000000012345  /data/app/lib/arm64/libchaos.so\n"
+    )
+
+
+@pytest.mark.parametrize("foreign", ["", _FOREIGN_FATALS], ids=["alone", "next-to-foreign-fatals"])
+def test_android_native_crash_of_the_app_is_kept(foreign, monkeypatch):
+    """A native crash has no ``Process: <pkg>, PID:`` line; its tombstone names the app."""
+    got = _android_crashes_of(foreign + _app_native_crash(), monkeypatch)
+    assert [name for name, _ in got] == [f"{_GATE_APP}-logcat-crash-9150.txt"]
+    text = got[0][1].decode("utf-8")
+    assert "libchaos.so" in text and "UiAutomation" not in text
+
+
+def test_android_native_crash_of_a_package_sharing_the_prefix_is_not_the_apps(monkeypatch):
+    assert _android_crashes_of(_app_native_crash(process=f"{_GATE_APP}.debug"), monkeypatch) == []
+
+
 def test_android_no_crash_when_buffer_clean(monkeypatch):
     import subprocess
     from types import SimpleNamespace

@@ -4,6 +4,8 @@ Launch args (intent extras that skip a gate, a test mode) only reach a fresh sta
 crawler used to launch the app only when it was NOT in the foreground, so a crawl begun on
 an already-open app explored it without them — the Android counterpart of iOS #277."""
 
+import pytest
+
 import framework.crawler.adb_driver as adb
 import framework.crawler.pipeline as pipeline
 from framework.crawler.adb_driver import AdbCrawlerDriver
@@ -87,3 +89,32 @@ def test_adb_relaunch_force_stops_then_starts_with_the_launch_args(monkeypatch):
     stop = calls.index(("shell", "am", "force-stop", "com.x"))
     start = calls.index(("shell", "am", "start", "-n", "com.x/com.x.MainActivity", *_EXTRAS))
     assert stop < start
+
+
+def test_adb_relaunch_leaves_the_open_app_alone_when_the_args_are_ios_ones(monkeypatch):
+    # A cross-platform kit copies the IDE's "iOS launch args" into the Android config too;
+    # `am start` rejects "-MyAppStartUnlocked" as an unknown option, so a force-stop would
+    # leave the app closed and the Android side of the kit empty.
+    calls = []
+    d = AdbCrawlerDriver(launch_args=["-MyAppStartUnlocked", "1"])
+    monkeypatch.setattr(d, "_run", lambda *args: calls.append(args) or "")
+    monkeypatch.setattr(d, "current_package", lambda: "com.x")
+
+    assert d.relaunch("com.x") is True
+    assert not [c for c in calls if c[:2] == ("shell", "am")]  # neither force-stop nor start
+
+
+@pytest.mark.parametrize(
+    "args, am",
+    [
+        (_EXTRAS, True),
+        (["--ez", "APP_START_UNLOCKED", "true"], True),
+        (["-a", "android.intent.action.VIEW", "-d", "bank://home"], True),
+        (["--activity-clear-task"], True),
+        (["-MyAppStartUnlocked", "1"], False),
+        (["--uitesting"], False),
+        (["-AppleLanguages", "(en)"], False),
+    ],
+)
+def test_am_start_options_are_told_from_ios_launch_args(args, am):
+    assert adb._are_am_start_options(args) is am

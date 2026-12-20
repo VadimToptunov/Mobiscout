@@ -64,6 +64,25 @@ def _encode_text(text: str) -> str:
     return "'" + text.replace(" ", "%s").replace("'", "'\\''") + "'"
 
 
+# The options `am start` takes (AOSP Intent.parseCommandArgs and the activity-start ones);
+# it answers any other "-x" token with "Error: Unknown option" and starts nothing.
+_AM_SHORT_OPTIONS = frozenset(
+    {"-a", "-d", "-t", "-i", "-c", "-e", "-n", "-p", "-f", "-D", "-N", "-W", "-P", "-R", "-S"}
+)
+_AM_LONG_OPTION = re.compile(
+    r"--(?:e(?:s|sn|i|u|cn|ia|ial|l|la|lal|f|fa|fal|d|da|dal|sa|sal|z)|activity-[a-z-]+|grant-[a-z-]+|receiver-[a-z-]+"
+    r"|(?:in|ex)clude-stopped-packages|debug-log-resolution|selector|user|display|windowingMode|activityType|task"
+    r"|start-profiler|sampling|streaming|attach-agent|track-allocation)"
+)
+
+
+def _are_am_start_options(args: List[str]) -> bool:
+    """Whether launch ``args`` are ``am start`` options (``--ez APP_START_UNLOCKED true``)
+    rather than iOS launch arguments (``-MyAppStartUnlocked 1``, ``--uitesting``)."""
+    first = args[0] if args else ""
+    return first in _AM_SHORT_OPTIONS or bool(_AM_LONG_OPTION.fullmatch(first))
+
+
 class AdbCrawlerDriver:
     """CrawlerDriver implemented with adb shell commands."""
 
@@ -400,7 +419,12 @@ class AdbCrawlerDriver:
 
         ``am start`` on an app that is already running only brings its task to the front
         and drops the intent extras; force-stopping it first makes the start a cold one.
+        Args that are not ``am start`` options (the IDE's iOS launch args, copied into the
+        Android config of a cross-platform kit) are rejected by ``am`` and the app would
+        never come back, so then the running app is left as it is.
         Returns whether the app reached the foreground."""
+        if not _are_am_start_options(self._launch_args):
+            return self.current_package() == package
         self._try_run("shell", "am", "force-stop", package)
         return self.launch(package, tries)
 

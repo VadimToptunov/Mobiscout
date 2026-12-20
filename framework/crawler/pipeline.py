@@ -659,14 +659,17 @@ def _app_crash_logs(text: str, package: str) -> Dict[str, List[str]]:
     The buffer holds every process's fatal exception, not just the app's: on a busy
     emulator the uiautomator dump tool's own ("Timeout while connecting UiAutomation")
     land there too, and kept whole they read as "the app crashed". A Java crash names
-    its process in a ``Process: <name>, PID: <pid>`` line; the app's processes are the
-    package and its ``<package>:<suffix>`` ones."""
+    its process in a ``Process: <name>, PID: <pid>`` line; a native one (NDK, Flutter,
+    Hermes) is a tombstone, logged under crash_dump's PID, that names it as
+    ``Cmdline: <name>`` and ``>>> <name> <<<``. The app's processes are the package and
+    its ``<package>:<suffix>`` ones."""
     by_pid: Dict[str, List[str]] = {}
     for line in text.splitlines():
         match = _LOGCAT_PID.match(line)
         if match:
             by_pid.setdefault(match.group(1), []).append(line)
-    own = re.compile(rf"\bProcess: {re.escape(package)}(?::[^,\s]+)?, PID: ")
+    name = rf"{re.escape(package)}(?::[^,\s<]+)?"
+    own = re.compile(rf"\bProcess: {name}, PID: |\bCmdline: {name}\s*$|>>> {name} <<<")
     return {pid: lines for pid, lines in by_pid.items() if any(own.search(line) for line in lines)}
 
 
