@@ -441,3 +441,23 @@ def test_a_kit_with_no_appium_target_says_nothing_of_the_appium_device():
 
     lines = "\n".join(_run_section(["android"], ["maestro"], [], {}, {}, None, udid="emulator-5554"))
     assert "MOBISCOUT_UDID" not in lines, lines
+
+
+def test_the_readme_states_the_launch_args_the_tests_start_the_app_with(tmp_path):
+    # Live Android gate 2026-12-20: the kit never passed the crawl's intent extras, so every
+    # test opened on the sign-in the crawl had skipped. The README says which ones the tests use.
+    _run(tmp_path, process_args=["--es", "START_UNLOCKED", "true"], targets=["python_pytest", "maestro"])
+    readme = (tmp_path / "README.md").read_text(encoding="utf-8")
+    assert "the `am start` options `--es START_UNLOCKED true`" in readme, readme
+    assert "again each time they restart the app" in readme
+    assert "- The tests in `maestro/` start the app without them." in readme
+
+
+def test_the_readme_says_what_a_restart_cannot_resend():
+    from framework.crawler.kit_readme import _run_section
+
+    args = {"android": ["--es", "START_UNLOCKED", "true", "-d", "bank://home"]}
+    lines = "\n".join(_run_section(["android"], ["python_pytest"], ["python_pytest"], {}, {}, None, launch_args=args))
+    assert "re-sends the intent extras only: `-d bank://home` applies when the session opens" in lines, lines
+    plain = "\n".join(_run_section(["android"], ["python_pytest"], ["python_pytest"], {}, {}, None))
+    assert "crawl started the app with" not in plain, plain

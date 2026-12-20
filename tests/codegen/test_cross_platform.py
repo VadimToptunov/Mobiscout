@@ -4,6 +4,7 @@ MOBISCOUT_PLATFORM=android against the Android app and =ios against the iOS app 
 red when either breaks; what only one platform does (Back) runs there and is skipped, with the
 reason, on the other."""
 
+import json
 import os
 import subprocess
 import sys
@@ -19,11 +20,15 @@ from framework.codegen.framework_python import render_python
 from framework.crawler.to_codegen import build_test_model
 from tests.codegen.test_kit_execution import (
     _CONFTEST,
+    LAUNCH,
+    LAUNCH_ARGS,
     _fake_app,
     _ios_login_catalog,
     _run_pytest,
     _run_python_bdd,
     _shared_chrome,
+    launches,
+    needs_launch_args,
 )
 
 _APPS = {"android": ("com.x", ".Main"), "ios": ("com.x.ios", None)}
@@ -41,11 +46,17 @@ def _crawls():
     return {"android": android, "ios": _ios_login_catalog()}
 
 
-def _merged():
+def _merged(launch_args=False):
+    """The merged model; ``launch_args``: each platform's crawl started the app with them."""
     models = {}
     for platform, result in _crawls().items():
         app_id, activity = _APPS[platform]
-        model = build_test_model(result, app_package=app_id, app_activity=activity)
+        model = build_test_model(
+            result,
+            app_package=app_id,
+            app_activity=activity,
+            launch_args=LAUNCH_ARGS[platform] if launch_args else None,
+        )
         models[platform] = build_framework_model(result, model, app_id)
     return merge_platform_models(models)
 
@@ -135,6 +146,22 @@ def test_one_bdd_kit_runs_green_on_each_platform(flavour, platform, tmp_path, mo
     assert broken.returncode != 0, f"{flavour} on {platform} passed with navigation broken:\n{broken.stdout}"
 
 
+@pytest.mark.parametrize("platform", ["android", "ios"])
+def test_one_pytest_kit_starts_each_platform_with_its_launch_args(platform, tmp_path, monkeypatch):
+    # Each platform's crawl had its own launch arguments: the session and every relaunch on
+    # the platform this run drives carry that platform's.
+    kit = _write(render_python(_merged(launch_args=True)), tmp_path / "kit")
+    caps_file = tmp_path / "caps.jsonl"
+    monkeypatch.setenv("MOBISCOUT_PLATFORM", platform)
+    monkeypatch.setenv("MOBISCOUT_FAKE_CAPS", str(caps_file))
+    proc = _run_pytest(kit, needs_launch_args(_fake(platform), platform), verbose=True)
+    assert proc.returncode == 0, f"{platform}:\n{proc.stdout}\n{proc.stderr}"
+    ((cap, value),) = LAUNCH[platform]["caps"].items()
+    assert all(json.loads(line).get(cap) == value for line in caps_file.read_text(encoding="utf-8").splitlines())
+    relaunched = launches(kit / "_fake_app.json.launch.log")
+    assert relaunched and all(r["ok"] for r in relaunched), relaunched
+
+
 # --- the other languages: the same one-kit-both-platforms contract ---------------------------
 
 
@@ -175,6 +202,31 @@ def test_one_webdriverio_kit_runs_green_on_each_platform(flavour, platform, tmp_
     assert broken.returncode != 0, f"{flavour} on {platform} passed with navigation broken:\n{broken.stdout}"
 
 
+@pytest.mark.parametrize("flavour", ["mocha", "cucumber"])
+@pytest.mark.parametrize("platform", ["android", "ios"])
+def test_one_webdriverio_kit_starts_each_platform_with_its_launch_args(flavour, platform, tmp_path, monkeypatch):
+    from framework.codegen.framework_bdd_js import render_js_cucumber
+    from framework.codegen.framework_js import render_js
+    from tests.codegen import test_framework_bdd_js, test_framework_js
+
+    if test_framework_js._NODE is None:
+        pytest.skip("node not available")
+    render, run = (
+        (render_js, test_framework_js._run) if flavour == "mocha" else (render_js_cucumber, test_framework_bdd_js._run)
+    )
+    kit = tmp_path / flavour
+    test_framework_js._write(kit, render(_merged(launch_args=True)))
+    caps_file = tmp_path / "caps.json"
+    monkeypatch.setenv("MOBISCOUT_PLATFORM", platform)
+    monkeypatch.setenv("MOBISCOUT_FAKE_CAPS", str(caps_file))
+    proc = run(kit, needs_launch_args(_js_fake(platform), platform))
+    assert proc.returncode == 0, f"{flavour} on {platform}:\n{proc.stdout}\n{proc.stderr}"
+    ((cap, value),) = LAUNCH[platform]["caps"].items()
+    assert all(c.get(cap) == value for c in json.loads(caps_file.read_text(encoding="utf-8")))
+    relaunched = launches(kit / "fake-app.json.launch.log")
+    assert relaunched and all(r["ok"] for r in relaunched), relaunched
+
+
 @pytest.mark.skipif(not os.environ.get("MOBISCOUT_REAL_COMPILE"), reason="needs Maven/Gradle/.NET + network")
 @pytest.mark.parametrize(
     "target", ["java_testng", "java_cucumber", "kotlin_appium", "kotlin_cucumber", "csharp_nunit", "csharp_reqnroll"]
@@ -192,12 +244,13 @@ def test_one_jvm_or_dotnet_kit_runs_green_on_each_platform(target, tmp_path):
         pytest.skip(f"{name} not installed")
     render = {**page_kit._TARGET_FRAMEWORKS, **page_kit.FRAMEWORK_ONLY_TARGETS}[target]
     kit = tmp_path / target
-    for rel, content in render(_merged()).items():
+    # Each platform's crawl started the app with its own launch arguments.
+    for rel, content in render(_merged(launch_args=True)).items():
         path = kit / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
     for platform, broken in (("android", False), ("ios", False), ("ios", True)):
-        with FakeAppiumServer(_fake(platform, broken)) as server:
+        with FakeAppiumServer(needs_launch_args(_fake(platform, broken), platform)) as server:
             env = {**os.environ, "MOBISCOUT_APPIUM_SERVER": server.url, "MOBISCOUT_PLATFORM": platform}
             proc = subprocess.run([tool, *args], cwd=kit, capture_output=True, text=True, timeout=900, env=env)
             assert not server.unknown, server.unknown
@@ -206,3 +259,10 @@ def test_one_jvm_or_dotnet_kit_runs_green_on_each_platform(target, tmp_path):
             assert proc.returncode != 0, f"{target} on {platform} passed with navigation broken:\n{out}"
         else:
             assert proc.returncode == 0, f"{target} failed on a healthy {platform} app:\n{out}"
+            # The session and every relaunch carried this platform's launch arguments.
+            ((cap, value),) = LAUNCH[platform]["caps"].items()
+            requested = [
+                {**c.get("alwaysMatch", {}), **(c.get("firstMatch") or [{}])[0]} for c in server.session_requests
+            ]
+            assert requested and all(c.get(cap) == value for c in requested), requested
+            assert server.launches and all(r["ok"] for r in server.launches), server.launches

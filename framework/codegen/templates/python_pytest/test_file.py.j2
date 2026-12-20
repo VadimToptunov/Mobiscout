@@ -268,6 +268,11 @@ def _make_driver():
 {% if model.app_activity %}
     options.app_activity = {{ model.app_activity | py_str }}
 {% endif %}
+{% if model.launch_args %}
+    # Launch arguments used during the crawl (intent extras, e.g. skip a login gate) — pass them
+    # so the test starts in the same state the flow was recorded in.
+    options.set_capability("optionalIntentArguments", {{ model.launch_args | join(" ") | py_str }})
+{% endif %}
 {% endif %}
     options.set_capability("noReset", False)
 {% if model.platform.value == "android" %}
@@ -315,14 +320,41 @@ def _reset_app(drv):
         # app instead of failing.
         drv.execute_script(
             "mobile: startActivity",
+{% if model.launch_args %}
+            {
+                "intent": {{ (model.app_package ~ "/" ~ model.app_activity) | py_str }},
+                # The crawl's launch arguments, again: a relaunch without them opens the gate they skip.
+                "extras": [{% for extra in model.launch_args | intent_extras %}[{% for v in extra %}{{ v | py_str }}{% if not loop.last %}, {% endif %}{% endfor %}]{% if not loop.last %}, {% endif %}{% endfor %}],
+            },
+{% else %}
             {"intent": {{ (model.app_package ~ "/" ~ model.app_activity) | py_str }}},
+{% endif %}
+        )
+{% elif model.launch_args %}
+        # The crawl's launch arguments, again: a relaunch without them opens the gate they skip.
+        drv.execute_script(
+            "mobile: startActivity",
+            {
+                "package": {{ model.app_package | py_str }},
+                "action": "android.intent.action.MAIN",
+                "categories": "android.intent.category.LAUNCHER",
+                "extras": [{% for extra in model.launch_args | intent_extras %}[{% for v in extra %}{{ v | py_str }}{% if not loop.last %}, {% endif %}{% endfor %}]{% if not loop.last %}, {% endif %}{% endfor %}],
+            },
         )
 {% else %}
         drv.execute_script("mobile: activateApp", {"appId": {{ model.app_package | py_str }}})
 {% endif %}
 {% else %}
         drv.execute_script("mobile: clearApp", {"bundleId": {{ model.app_package | py_str }}})
+{% if model.launch_args %}
+        # The crawl's launch arguments, again: a relaunch without them opens the gate they skip.
+        drv.execute_script(
+            "mobile: launchApp",
+            {"bundleId": {{ model.app_package | py_str }}, "arguments": [{% for a in model.launch_args %}{{ a | py_str }}{% if not loop.last %}, {% endif %}{% endfor %}]},
+        )
+{% else %}
         drv.execute_script("mobile: activateApp", {"bundleId": {{ model.app_package | py_str }}})
+{% endif %}
 {% endif %}
     except Exception:
         pass  # older driver, or an app that can't be cleared — run against live state

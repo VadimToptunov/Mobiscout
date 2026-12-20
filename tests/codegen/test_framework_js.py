@@ -217,3 +217,43 @@ def test_a_dead_session_costs_one_test_not_the_rest_of_the_run(platform, tmp_pat
     conf.write_text(conf.read_text(encoding="utf-8").replace("await ensureAlive();", ""), encoding="utf-8")
     out = _run(tmp_path, app).stdout
     assert "PASS: Welcome back screen" not in out, out
+
+
+def _launch_kit(platform, render=render_js):
+    """The kit for a crawl that started the app with launch arguments."""
+    from tests.codegen.test_kit_execution import LAUNCH_ARGS
+
+    res = _result(platform)
+    model = build_test_model(
+        res,
+        app_package="com.x",
+        app_activity=None if platform == "ios" else ".Main",
+        launch_args=LAUNCH_ARGS[platform],
+    )
+    return res, render(build_framework_model(res, model, "com.x"))
+
+
+def check_launch_args(platform, tmp_path, monkeypatch, render, run):
+    """The kit asks for its session with the crawl's launch arguments and relaunches the app
+    with them before every test (or scenario): green on an app that opens on a gate without
+    them, red on one that needs other launch arguments."""
+    from tests.codegen.test_kit_execution import LAUNCH, launches, needs_launch_args, other_launch_args
+
+    result, files = _launch_kit(platform, render)
+    _write(tmp_path, files)
+    caps_file = tmp_path / "caps.json"
+    monkeypatch.setenv("MOBISCOUT_FAKE_CAPS", str(caps_file))
+    healthy = run(tmp_path, needs_launch_args(_fake_app(result, _package(platform)), platform))
+    assert healthy.returncode == 0, f"the kit opened on the gate:\n{healthy.stdout}\n{healthy.stderr}"
+    ((cap, value),) = LAUNCH[platform]["caps"].items()
+    assert all(c.get(cap) == value for c in json.loads(caps_file.read_text(encoding="utf-8"))), caps_file.read_text()
+    relaunched = launches(tmp_path / "fake-app.json.launch.log")
+    assert relaunched and all(r["ok"] for r in relaunched), relaunched
+    other = needs_launch_args(_fake_app(result, _package(platform)), platform, other_launch_args(platform))
+    proc = run(tmp_path, other)
+    assert proc.returncode != 0, f"passed on an app it never got past the gate of:\n{proc.stdout}"
+
+
+@pytest.mark.skipif(_NODE is None, reason="node not available")
+def test_the_session_and_every_relaunch_carry_the_crawls_launch_args(platform, tmp_path, monkeypatch):
+    check_launch_args(platform, tmp_path, monkeypatch, render_js, _run)

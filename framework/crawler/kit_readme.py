@@ -19,6 +19,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from framework.codegen.launch_args import non_extra_args
 from framework.crawler.coverage_report import describe_stop_reason
 
 # A target's rendered files: target id -> {kit-relative path under the target: content}.
@@ -312,10 +313,12 @@ def write_kit_docs(
     scaffold_readme: Optional[str] = None,
     tests_elsewhere: bool = False,
     udid: Optional[str] = None,
+    launch_args: Sequence[str] = (),
 ) -> Tuple[List[Dict[str, Optional[str]]], Optional[str]]:
     """Write ``defects.json`` and ``README.md`` into the kit at ``out``; returns the defect
     records (kit-relative) and the kit-relative path of the test to open first. Call it last:
-    the README lists the reports already in ``out``. ``udid``: the device the crawl ran on."""
+    the README lists the reports already in ``out``. ``udid``: the device the crawl ran on;
+    ``launch_args``: the launch arguments it started the app with."""
     from framework.crawler.graph import defect_reports, mermaid_block
 
     defects = defect_records(defect_reports(result, package, graph), fm, rendered)
@@ -337,6 +340,7 @@ def write_kit_docs(
         tests_elsewhere=tests_elsewhere,
         udid=udid,
         credentials=kit_credentials(rendered),
+        launch_args=launch_args,
     )
     _write(out / "README.md", readme)
     return defects, primary_test(rendered, fm)
@@ -360,10 +364,12 @@ def kit_readme(
     tests_elsewhere: bool = False,
     udid: Optional[str] = None,
     credentials: Optional[Dict[str, List[str]]] = None,
+    launch_args: Sequence[str] = (),
 ) -> str:
     """The kit's ``README.md`` for a single-platform crawl. ``defect_tests``: how many defect
     tests each target holds (see :func:`defect_tests`); ``udid``: the device the crawl ran on;
-    ``credentials``: the sign-in variables each target reads (see :func:`kit_credentials`)."""
+    ``credentials``: the sign-in variables each target reads (see :func:`kit_credentials`);
+    ``launch_args``: the launch arguments the crawl started the app with."""
     stop = getattr(result, "stop_reason", None)
     found = []
     if stop:
@@ -395,7 +401,15 @@ def kit_readme(
         ]
     else:
         lines += _run_section(
-            [platform], targets, framework_targets, defect_tests, errors, scaffold_readme, udid, credentials
+            [platform],
+            targets,
+            framework_targets,
+            defect_tests,
+            errors,
+            scaffold_readme,
+            udid,
+            credentials,
+            {platform: list(launch_args)},
         )
     lines += _not_covered_section(coverage, not_generated)
     lines += ["## Interaction graph", "", mermaid, ""]
@@ -414,10 +428,12 @@ def cross_platform_readme(
     errors: Dict[str, str],
     out: Path,
     credentials: Optional[Dict[str, List[str]]] = None,
+    launch_args: Optional[Dict[str, List[str]]] = None,
 ) -> str:
     """The ``README.md`` of a cross-platform kit: one suite for both platforms, each
     platform's reports (and its own README, with its graph) under ``platforms/<platform>/``.
-    ``credentials``: the sign-in variables each target reads (see :func:`kit_credentials`)."""
+    ``credentials``: the sign-in variables each target reads (see :func:`kit_credentials`);
+    ``launch_args``: per platform, the launch arguments its crawl started the app with."""
     packages = " + ".join(f"`{s['package']}`" for s in platforms.values())
     found = []
     for platform, summary in platforms.items():
@@ -445,7 +461,9 @@ def cross_platform_readme(
         defects_md=[f"platforms/{p}/defects.md" for p in platforms if any(d.get("platform") == p for d in defects)],
     )
     lines += ["## Run the tests", ""]
-    lines += _run_section(list(platforms), targets, targets, defect_tests, errors, None, credentials=credentials)
+    lines += _run_section(
+        list(platforms), targets, targets, defect_tests, errors, None, credentials=credentials, launch_args=launch_args
+    )
     if not_generated:
         lines += [
             "## Not covered",
@@ -515,9 +533,11 @@ def _run_section(
     scaffold_readme: Optional[str],
     udid: Optional[str] = None,
     credentials: Optional[Dict[str, List[str]]] = None,
+    launch_args: Optional[Dict[str, List[str]]] = None,
 ) -> List[str]:
     """Prerequisites, then the exact commands for each written target. ``udid``: the device the
-    crawl ran on, if known; ``credentials``: the sign-in variables each target reads."""
+    crawl ran on, if known; ``credentials``: the sign-in variables each target reads;
+    ``launch_args``: per platform, the launch arguments the crawl started the app with."""
     credentials = credentials or {}
     if not targets and not errors:
         return ["No tests were generated: the crawl found no screen with a locatable element (see `inventory.md`).", ""]
@@ -533,6 +553,7 @@ def _run_section(
         lines += _device_lines(platforms, udid)
     if len(platforms) > 1:
         lines.append("- `MOBISCOUT_PLATFORM=android` or `MOBISCOUT_PLATFORM=ios` picks the platform the suite runs on.")
+    lines += _launch_lines(launch_args or {}, targets)
     lines += _credential_lines(credentials)
     lines.append("")
     for target in targets:
@@ -600,6 +621,32 @@ def _device_lines(platforms: Sequence[str], udid: Optional[str]) -> List[str]:
             f"  export MOBISCOUT_UDID={udid}",
             "  ```",
         ]
+    return lines
+
+
+def _launch_lines(launch_args: Dict[str, List[str]], targets: Sequence[str]) -> List[str]:
+    """The launch arguments the crawl started the app with, per platform, and where the tests
+    pass them: without them the app opens on the screen they let the crawl skip."""
+    appium = [t for t in targets if t in _READS_APPIUM_SERVER or t in _WDIO_STARTS_APPIUM]
+    lines = []
+    for platform, args in launch_args.items():
+        if not args or not appium:
+            continue
+        on = f"{_platform_label(platform)}: the" if len(launch_args) > 1 else "The"
+        kind = "process arguments" if platform == "ios" else "`am start` options"
+        lines.append(
+            f"- {on} crawl started the app with the {kind} `{' '.join(args)}`. The Appium tests "
+            "pass them when the session opens and again each time they restart the app, so every test "
+            "starts where the crawl did."
+        )
+        if platform == "android" and non_extra_args(args):
+            lines.append(
+                f"  A restart re-sends the intent extras only: `{' '.join(non_extra_args(args))}` "
+                "applies when the session opens."
+            )
+    others = [t for t in targets if t not in appium]
+    if lines and others:
+        lines.append(f"- The tests in {_folders(others)} start the app without them.")
     return lines
 
 

@@ -131,6 +131,9 @@ object Session {
             .setAppActivity({{ apps["android"].app_activity | kotlin_str }})
 {% endif %}
             .setNoReset(true) // keep app data; each test restarts the app itself
+{% if apps["android"].launch_args %}
+        options.setCapability("appium:optionalIntentArguments", {{ apps["android"].launch_args | join(" ") | kotlin_str }})
+{% endif %}
         options.setCapability("appium:disableWindowAnimation", true) // animations only cost time
         device().forEach { (capability, value) -> options.setCapability(capability, value) } // which device: see device()
         return AndroidDriver(url, options).apply {
@@ -228,6 +231,9 @@ object Session {
             .setAppActivity({{ app_activity | kotlin_str }})
 {% endif %}
             .setNoReset(true) // keep app data; each test restarts the app itself
+{% if launch_args %}
+        options.setCapability("appium:optionalIntentArguments", {{ launch_args | join(" ") | kotlin_str }})
+{% endif %}
         options.setCapability("appium:disableWindowAnimation", true) // animations only cost time
         device().forEach { (capability, value) -> options.setCapability(capability, value) } // which device: see device()
         return AndroidDriver(URI.create(server).toURL(), options).apply {

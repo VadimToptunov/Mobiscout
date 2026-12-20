@@ -59,7 +59,7 @@ def pytest_collection_modifyitems(config, items):
 {% endif %}
 
 
-{{ session.session_class("multi" if multi else platform) }}
+{{ session.session_class("multi" if multi else platform, (apps.values() | selectattr("launch_args") | list) if multi else launch_args) }}
 
 @pytest.fixture(scope="session")
 def _appium_session():

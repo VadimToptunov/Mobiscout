@@ -73,6 +73,9 @@ def _options():
 {% if app_activity %}
     options.app_activity = {{ app_activity | py_str }}
 {% endif %}
+{% if launch_args %}
+    options.set_capability("appium:optionalIntentArguments", {{ launch_args | join(" ") | py_str }})
+{% endif %}
     # Window animations only cost time in a test run.
     options.set_capability("appium:disableWindowAnimation", True)
 {% endif %}
@@ -81,11 +84,41 @@ def _options():
     for capability, value in _device().items():
         options.set_capability(capability, value)
     return options
+{% if launch_args %}
+
+
+def _launch(driver):
+    """Start the app with the launch arguments the crawl used. A plain activate_app starts it
+    without them, and the app opens on the screen they let the crawl skip (a sign-in gate)."""
+    {{ launch_call(platform, app_package, app_activity, launch_args) }}
+{% endif %}
 {% endmacro %}
+
+{# The statement that starts the app with its launch arguments, on ``driver``. #}
+{% macro launch_call(platform, app_id, app_activity, launch_args) -%}
+{% if platform == "ios" -%}
+driver.execute_script("mobile: launchApp", {"bundleId": APP, "arguments": {{ launch_args | py_list }}})
+{%- else -%}
+driver.execute_script(
+        "mobile: startActivity",
+        {
+{% if app_activity %}
+            "component": {{ (app_id ~ "/" ~ app_activity) | py_str }},
+{% else %}
+            "package": APP,
+            "action": "android.intent.action.MAIN",
+            "categories": "android.intent.category.LAUNCHER",
+{% endif %}
+            "extras": [{% for extra in launch_args | intent_extras %}{{ extra | py_list }}{% if not loop.last %}, {% endif %}{% endfor %}],
+        },
+    )
+{%- endif %}
+{%- endmacro %}
 
 {% macro idle_settings(platform) %}{% if platform == "multi" %}{"android": {"waitForIdleTimeout": 100}, "ios": {"waitForIdleTimeout": 0, "animationCoolOffTimeout": 0}}[PLATFORM]{% elif platform == "ios" %}{"waitForIdleTimeout": 0, "animationCoolOffTimeout": 0}{% else %}{"waitForIdleTimeout": 100}{% endif %}{% endmacro %}
 
-{% macro session_class(platform) %}
+{# ``relaunch``: start the app with ``_launch`` (its launch arguments), not activate_app. #}
+{% macro session_class(platform, relaunch=False) %}
 class Session:
     """The Appium session the whole run shares, reopened if it died.
 
@@ -104,7 +137,11 @@ class Session:
             driver.terminate_app(APP)
         except Exception:
             pass  # the app was not running
+{% if relaunch %}
+        _launch(driver)
+{% else %}
         driver.activate_app(APP)
+{% endif %}
         return driver
 
     def close(self):
@@ -169,6 +206,9 @@ def _options():
 {% if apps["android"].app_activity %}
         options.app_activity = {{ apps["android"].app_activity | py_str }}
 {% endif %}
+{% if apps["android"].launch_args %}
+        options.set_capability("appium:optionalIntentArguments", {{ apps["android"].launch_args | join(" ") | py_str }})
+{% endif %}
         # Window animations only cost time in a test run.
         options.set_capability("appium:disableWindowAnimation", True)
     # Keep the app's data between tests; each test restarts the app itself (below).
@@ -176,5 +216,16 @@ def _options():
     for capability, value in _device().items():
         options.set_capability(capability, value)
     return options
+{% if apps.values() | selectattr("launch_args") | list %}
+
+
+def _launch(driver):
+    """Start the app with the launch arguments the crawl used. A plain activate_app starts it
+    without them, and the app opens on the screen they let the crawl skip (a sign-in gate)."""
+    if PLATFORM == "ios":
+        {{ launch_call("ios", apps["ios"].app_id, None, apps["ios"].launch_args) if apps["ios"].launch_args else "driver.activate_app(APP)" }}
+    else:
+        {{ (launch_call("android", apps["android"].app_id, apps["android"].app_activity, apps["android"].launch_args) | indent(4)) if apps["android"].launch_args else "driver.activate_app(APP)" }}
+{% endif %}
 {% endmacro %}
 

@@ -80,6 +80,11 @@ public class {{ class_name }} {
 {% if model.app_activity %}
         options.setAppActivity({{ model.app_activity | java_str }});
 {% endif %}
+{% if model.launch_args %}
+        // Launch arguments used during the crawl (intent extras, e.g. skip a login gate) — pass them
+        // so the test starts in the same state the flow was recorded in.
+        options.setCapability("optionalIntentArguments", {{ model.launch_args | join(" ") | java_str }});
+{% endif %}
         device().forEach(options::setCapability); // which device: see device()
         driver = new AndroidDriver(new URL(SERVER), options);
 {% endif %}

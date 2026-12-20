@@ -32,6 +32,7 @@ from framework.codegen.emitters._escape import make_escaper
 from framework.codegen.emitters._naming import ios_text_xpath, pascal, snake, ua_escape
 from framework.codegen.framework_java import _lower_first, _methods, platform_context
 from framework.codegen.framework_model import Call, FrameworkModel, PageDef, Scenario, repeated
+from framework.codegen.launch_args import intent_extras
 from framework.codegen.ir import FLUTTER_STRATEGIES, Selector, SelectorStrategy, unsupported_flutter
 
 _TEMPLATES = os.path.join(os.path.dirname(__file__), "templates", "framework", "csharp")
@@ -107,6 +108,7 @@ def _env() -> Environment:
         cs_str_list=lambda vs: ", ".join(cs_str(v) for v in vs),
         xmldoc=_xmldoc,
         by_items=_by_items,
+        intent_extras=intent_extras,
     )
     return env
 

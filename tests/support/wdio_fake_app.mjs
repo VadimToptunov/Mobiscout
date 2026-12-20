@@ -6,10 +6,15 @@
 //                                     "transitions": [[from, selector, to], ...],
 //                                     "crashes": [[screen, selector], ...],  // tapping it kills the app
 //                                     "backWorks": bool,  // false: Back does nothing (iOS)
-//                                     "sessionKillers": [[screen, selector], ...]}  // kills the SESSION:
+//                                     "sessionKillers": [[screen, selector], ...],  // kills the SESSION:
 //                                     every command fails until reloadSession()
+//                                     "launch": {"script": "mobile: ...", "params": {...}},
+//                                     "gate": screen}  // an app that needs launch arguments: a
+//                                     relaunch of the stopped app opens on `gate` unless it is
+//                                     `script` with `params` (activateApp never is). Each relaunch
+//                                     is logged to $MOBISCOUT_FAKE_APP.launch.log as {"how", "ok"}
 
-import { readFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 
 export function installFakeApp() {
     const model = JSON.parse(readFileSync(process.env.MOBISCOUT_FAKE_APP, 'utf8'));
@@ -67,6 +72,17 @@ export function installFakeApp() {
             this.current = this.start;
             this.typed.clear();
         },
+        // Start the stopped app the way `how` does; a running app just comes to the front.
+        relaunch(how, params) {
+            if (this.running) return;
+            const wanted = how === model.launch.script ? model.launch.params : null;
+            const ok =
+                wanted !== null &&
+                Object.entries(wanted).every(([k, v]) => JSON.stringify(params?.[k]) === JSON.stringify(v));
+            appendFileSync(`${process.env.MOBISCOUT_FAKE_APP}.launch.log`, `${JSON.stringify({ how, ok })}\n`);
+            this.reset();
+            if (!ok) this.current = model.gate;
+        },
     };
 
     class FakeElement {
@@ -106,7 +122,14 @@ export function installFakeApp() {
             }
             throw new Error('waitUntil condition not met');
         },
-        async execute() {},
+        async execute(script, params) {
+            if (!model.launch) return;
+            if (script === 'mobile: terminateApp' || script === 'mobile: clearApp') app.running = false;
+            if (['mobile: launchApp', 'mobile: startActivity', 'mobile: activateApp'].includes(script)) {
+                app.check();
+                app.relaunch(script, params);
+            }
+        },
         async getWindowSize() {
             return { width: 1080, height: 1920 };
         },
@@ -114,10 +137,13 @@ export function installFakeApp() {
             return false;
         },
         async hideKeyboard() {},
-        async terminateApp() {},
+        async terminateApp() {
+            app.running = false;
+        },
         async activateApp() {
             app.check();
-            app.reset();
+            if (model.launch) app.relaunch('activateApp', {});
+            else app.reset();
         },
         async reloadSession() {
             app.dead = false;

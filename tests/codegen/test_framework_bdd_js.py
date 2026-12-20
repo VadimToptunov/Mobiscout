@@ -14,7 +14,7 @@ import pytest
 from framework.codegen.framework_bdd_js import render_js_cucumber
 from framework.codegen.framework_model import build_framework_model
 from framework.crawler.to_codegen import build_test_model
-from tests.codegen.test_framework_js import _fake_app, _package, _result, _write
+from tests.codegen.test_framework_js import _fake_app, _package, _result, _write, check_launch_args
 
 _RUNNER = Path(__file__).parent.parent / "support" / "wdio_cucumber_fake_runner.mjs"
 _NODE = shutil.which("node")
@@ -111,3 +111,8 @@ def test_an_undefined_step_fails_the_run(platform, tmp_path):
     feature.write_text(text.replace("Given I am on the", "Given I stand on the", 1), encoding="utf-8")
     proc = _run(tmp_path, _fake_app(result, _package(platform)))
     assert proc.returncode == 1 and "undefined step" in proc.stdout, proc.stdout
+
+
+@pytest.mark.skipif(_NODE is None, reason="node not available")
+def test_the_session_and_every_relaunch_carry_the_crawls_launch_args(platform, tmp_path, monkeypatch):
+    check_launch_args(platform, tmp_path, monkeypatch, render_js_cucumber, _run)

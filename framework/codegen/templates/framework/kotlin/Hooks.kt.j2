@@ -1,3 +1,4 @@
+{% import "_launch.j2" as launch %}
 {% if multi %}
 package mobiscout.support
 
@@ -29,7 +30,7 @@ class Hooks {
         } catch (ignored: RuntimeException) {
             // the app was not running
         }
-        Session.apps.activateApp(Session.APP)
+        {{ launch.relaunch("Session.driver", "Session.APP", "Session.apps.activateApp(Session.APP)", None, None, None, None, apps) | indent(8) }}
     }
 }
 {% else %}
@@ -52,7 +53,7 @@ class Hooks {
         } catch (ignored: RuntimeException) {
             // the app was not running
         }
-        Session.driver.activateApp(Session.APP)
+        {{ launch.relaunch("Session.driver", "Session.APP", "Session.driver.activateApp(Session.APP)", "ios" if ios else "android", app_package, app_activity, launch_args, {}) | indent(8) }}
     }
 }
 {% endif %}
