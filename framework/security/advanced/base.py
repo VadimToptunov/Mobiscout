@@ -117,7 +117,8 @@ class SecretPattern:
         validators: Optional[List[Callable]] = None,
     ) -> None:
         self.name = name
-        self.pattern = re.compile(pattern, re.IGNORECASE | re.MULTILINE)
+        # Case-sensitive: a token format is defined by its case; a label pattern opts in with (?i).
+        self.pattern = re.compile(pattern, re.MULTILINE)
         self.severity = severity
         self.entropy_threshold = entropy_threshold
         self.validators = validators or []

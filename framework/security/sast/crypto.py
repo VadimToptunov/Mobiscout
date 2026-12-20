@@ -54,12 +54,14 @@ class CryptoAnalyzer:
     # strings.xml, and ``\bMD5\b`` a method or variable merely named ``md5``.
     ALGO_PATTERN_OVERRIDES = {
         # ``.md5()`` / ``.sha1()`` with no argument: Okio ``ByteString.md5()``, CryptoSwift
-        # ``String.md5()``; ``'crypto-js/md5'``: the crypto-js per-hash module.
+        # ``String.md5()``; ``'crypto-js/md5'``: the crypto-js per-hash module; ``md5.convert(``:
+        # Dart ``package:crypto``.
         "MD5": r"[\"']md5(?:with\w+)?[\"']|\bhashlib\.md5\b|\bhashes\.MD5\s*\(|\bInsecure\.MD5\b|\bMD5\.new\s*\("
-        r"|\bCryptoJS\.MD5\b|\bHashing\.md5\s*\(|\bDigestUtils\.md5\w*\s*\(|\.md5\s*\(\s*\)|[\"']crypto-js/md5[\"']",
+        r"|\bCryptoJS\.MD5\b|\bHashing\.md5\s*\(|\bDigestUtils\.md5\w*\s*\(|\.md5\s*\(\s*\)|[\"']crypto-js/md5[\"']"
+        r"|\bmd5\.convert\s*\(",
         "SHA1": r"[\"']sha[-_]?1(?:with\w+)?[\"']|\bhashlib\.sha1\b|\bhashes\.SHA1\s*\(|\bInsecure\.SHA1\b"
         r"|\bSHA1?\.new\s*\(|\bCryptoJS\.SHA1\b|\bHashing\.sha1\s*\(|\bDigestUtils\.sha1?(?:Hex)?\s*\("
-        r"|\.sha1\s*\(\s*\)|[\"']crypto-js/sha1[\"']",
+        r"|\.sha1\s*\(\s*\)|[\"']crypto-js/sha1[\"']|\bsha1\.convert\s*\(",
         "DES": r"[\"']des(?:/[^\"'\s]*)?[\"']|[\"']des-(?:cbc|ecb|cfb\d*|ofb)[\"']|\bDES\.new\s*\(|\bCryptoJS\.DES\b"
         r"|\bDESKeySpec\b",
         "3DES": r"[\"'](?:desede|tripledes|3des)(?:/[^\"'\s]*)?[\"']|[\"']des-ede3?(?:-\w+)?[\"']|\bDES3\.new\s*\("
@@ -68,8 +70,9 @@ class CryptoAnalyzer:
         "CC_MD5": r"\bCC_MD5\w*",
         "CC_SHA1": r"\bCC_SHA1\w*",
         # HMAC built on MD5 / SHA1 (also caught by the hash rules when the hash is named alone).
-        "HmacSHA1": r"[\"']hmac-?sha-?1[\"']|\bkCCHmacAlgSHA1\b|\bCryptoJS\.HmacSHA1\b",
-        "HmacMD5": r"[\"']hmac-?md5[\"']|\bkCCHmacAlgMD5\b|\bCryptoJS\.HmacMD5\b",
+        # ``Hmac(sha1, key)``: Dart ``package:crypto``.
+        "HmacSHA1": r"[\"']hmac-?sha-?1[\"']|\bkCCHmacAlgSHA1\b|\bCryptoJS\.HmacSHA1\b|\bHmac\s*\(\s*sha1\b",
+        "HmacMD5": r"[\"']hmac-?md5[\"']|\bkCCHmacAlgMD5\b|\bCryptoJS\.HmacMD5\b|\bHmac\s*\(\s*md5\b",
     }
 
     # Hashes, unlike ciphers, are also used for plain fingerprints (cache keys, file names,
@@ -87,7 +90,6 @@ class CryptoAnalyzer:
         | {("with", "rsa"), ("with", "dsa"), ("with", "ecdsa")}
     )
     _IDENT = re.compile(r"\w+")
-    _IDENT_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
     # An HMAC construct on the line (``HMAC<Insecure.SHA1>``, ``hmac.new(k, m, hashlib.sha1)``,
     # ``Mac.getInstance``), not a mere ``hmacKey`` name.
     _HMAC_USE = re.compile(
@@ -121,11 +123,14 @@ class CryptoAnalyzer:
         r'nonce\s*=\s*["\'][0-9a-fA-F]+["\']',
     ]
 
-    # Per-key-rule confirmation, run (Python ``re``) only on lines the batched scan flagged.
-    # The Rust RegexSet has no lookbehind, so the exclusion lives here: rule 0's bare
-    # ``key:`` alternative also matched every Swift/ObjC ``forKey: "..."`` argument label
-    # (UserDefaults / NSCoder / KVC) — a storage key name, not a cryptographic key.
-    KEY_CONFIRM = {0: re.compile(r"(?<!for)" + KEY_PATTERNS[0], re.IGNORECASE)}
+    # Key rules whose hit is only a candidate: the line's ``name = "value"`` assignments are then
+    # judged by the value's shape and the identifier (see ``_key_kind``), because on real apps
+    # these regexes mostly match key NAMES (UserDefaults / preference / Bundle / analytics keys).
+    LABELLED_KEY_RULES = (0, 1)
+    # Dart: a bare ``key:`` named argument names a widget or controller
+    # (``YoutubePlayerController(key: 'youtube-player')``), and a value holding ``$`` interpolation
+    # (``'$resourceId$suffix'``) is built at run time — neither is key material (see ``_key_kind``).
+    DART_KEY_ARGUMENT = re.compile(r"""(?<![\w$'"])key\s*:\s*['"][^'"\n]*['"]""")
 
     # Regex rules as ordered pattern STRINGS, so the whole scan runs through ONE batched
     # native.scan_lines call (RegexSet — one pass, files in parallel) instead of a re.search
@@ -145,7 +150,7 @@ class CryptoAnalyzer:
             cls._patterns, cls._algo_meta = pats, meta
         return pats, meta
 
-    def _findings(self, file_path: str, content: str, hits: Dict[int, set]) -> List[SASTFinding]:
+    def _findings(self, file_path: str, content: str, hits: Dict[int, set], in_test: bool) -> List[SASTFinding]:
         """Build findings for one file from its precomputed regex hits (``{line: {rule_idx}}``)
         plus the inline case-insensitive substring insecure-random check. The emission order is
         identical to the per-line scan: weak-algorithm, then insecure-random, then hardcoded-key,
@@ -155,6 +160,7 @@ class CryptoAnalyzer:
         markup = Path(file_path).suffix.lower() in self._MARKUP_SUFFIXES
         lines = content.splitlines()
         imported = self._imported_hash_calls(content, lines, meta)
+        dart = file_path.lower().endswith(".dart")
         findings: List[SASTFinding] = []
         for i, line in enumerate(lines, 1):
             line_hits = set(hits.get(i, ())) | imported.get(i, set())
@@ -185,11 +191,15 @@ class CryptoAnalyzer:
                         )
                     )
 
-            # Hardcoded keys (regex rules, indices after the algo rules).
+            # Hardcoded keys (regex rules, indices after the algo rules). The labelled rules judge
+            # the same assignments, so a line they hit is one finding however many of them hit.
             for ki in range(len(self.KEY_PATTERNS)):
-                confirm = self.KEY_CONFIRM.get(ki)
-                if (n_algo + ki) in line_hits and (confirm is None or confirm.search(line)):
+                if (n_algo + ki) in line_hits and ki not in self.LABELLED_KEY_RULES:
                     findings.append(self._hardcoded_key(file_path, i, line))
+            if any(n_algo + ki in line_hits for ki in self.LABELLED_KEY_RULES):
+                kind = self._key_kind(line, in_test, dart)
+                if kind is not None:
+                    findings.append(self._hardcoded_key(file_path, i, line, kind))
         return findings
 
     @classmethod
@@ -256,7 +266,7 @@ class CryptoAnalyzer:
     @classmethod
     def _is_security_word(cls, ident: str) -> bool:
         """Whether identifier ``ident`` names a security value (see ``_SECURITY_WORDS``)."""
-        words = [w.lower() for w in cls._IDENT_WORD.findall(ident)]
+        words = patterns.identifier_words(ident)
         return (
             any(stem in w for w in words for stem in cls._SECURITY_STEMS)
             or any(w in cls._SECURITY_WORDS or w.startswith(cls._SECURITY_PREFIXES) for w in words)
@@ -280,12 +290,69 @@ class CryptoAnalyzer:
                     out.setdefault(i, set()).add(ai)
         return out
 
+    @classmethod
+    def _key_kind(cls, line: str, in_test: bool, dart: bool = False) -> "str | None":
+        """How a labelled-key hit on ``line`` is reported, judged per ``name = "value"`` assignment
+        (the most severe wins); ``None`` when no assignment on the line holds a key:
+
+        - ``google``: an AIza Google API key (public by design);
+        - ``key``: the value looks like key material (``patterns.looks_like_key_material``) or a raw
+          cipher key (``patterns.is_raw_cipher_key``: ``key = "MySecretKey12345"``), or a
+          word-like value under an identifier that names a secret (a ``DB_PASSWORD`` holding
+          correct-horse: a real password can be words);
+        - ``setting``: the identifier names a secret but the constant names a stored setting
+          (``PASSWORD_KEY = "user_password_pref"``, see ``patterns.names_a_setting``);
+        - ``test``: a ``key`` in test code (fixtures, test vectors: not shipped).
+
+        Not a key: a value under a key-NAME identifier that reads as a name or message
+        (``lastModifiedKey = "lastModified"``, ``forInfoDictionaryKey: "AppGroup"``,
+        ``NSLocalizedDescriptionKey: "HTTP error"``, ``key = "topic-$topicId"``), and in ``dart``
+        a widget ``key:`` argument or an interpolated value (see ``DART_KEY_ARGUMENT``)."""
+        kinds = []
+        if dart:
+            line = cls.DART_KEY_ARGUMENT.sub("", line)
+        for name, value in patterns.assignments(line):
+            if not patterns.names_a_key(name) or len(value) < 8 or (dart and "$" in value):
+                continue
+            if patterns.is_google_api_key(value):
+                kinds.append("google")
+            elif patterns.looks_like_key_material(value) or patterns.is_raw_cipher_key(value):
+                kinds.append("test" if in_test else "key")
+            elif not patterns.names_a_secret(name):
+                continue
+            elif patterns.names_a_setting(f'{name} = "{value}"'):
+                kinds.append("setting")
+            else:
+                kinds.append("test" if in_test else "key")
+        return min(kinds, key=["key", "test", "setting", "google"].index, default=None)
+
     @staticmethod
-    def _hardcoded_key(file_path: str, line_number: int, line: str) -> SASTFinding:
-        """A hardcoded-key finding; ``low`` for a Google API key (public by design, protected by
-        its restrictions) and ``low``, "possible" for a constant naming a stored setting
-        (``PASSWORD_KEY = "user_password_pref"``, see ``patterns.names_a_setting``)."""
-        if patterns.is_google_api_key(patterns.assignment(line)[1]):
+    def _hardcoded_key(file_path: str, line_number: int, line: str, kind: str = "") -> SASTFinding:
+        """A hardcoded-key finding of ``kind`` (see ``_key_kind``; the unlabelled iv / nonce rules
+        pass none and are judged here): ``low`` for a Google API key (public by design, protected
+        by its restrictions), ``low``, "possible" for a constant naming a stored setting
+        (``PASSWORD_KEY = "user_password_pref"``, see ``patterns.names_a_setting``) and ``low`` in
+        test code."""
+        if not kind:
+            kind = "google" if patterns.is_google_api_key(patterns.assignment(line)[1]) else "key"
+            kind = "setting" if kind == "key" and patterns.names_a_setting(line) else kind
+        if kind == "test":
+            return SASTFinding(
+                vulnerability_type=VulnerabilityType.HARDCODED_KEY,
+                severity=Severity.LOW,
+                title="Hardcoded key in test code",
+                description="A key-like value is hardcoded in a test source (a fixture or test vector). "
+                "Test code does not ship in the app.",
+                file_path=file_path,
+                line_number=line_number,
+                code_snippet=line.strip()[:100],
+                recommendation="Nothing to do if this is a test fixture; if it is a real credential, "
+                "rotate it and load it from the test environment instead",
+                cwe_id="CWE-321",
+                owasp_category="M10: Insufficient Cryptography",
+                metadata={"confidence": "possible"},
+            )
+        if kind == "google":
             return SASTFinding(
                 vulnerability_type=VulnerabilityType.HARDCODED_KEY,
                 severity=Severity.LOW,
@@ -300,7 +367,7 @@ class CryptoAnalyzer:
                 cwe_id="CWE-321",
                 owasp_category="M10: Insufficient Cryptography",
             )
-        if patterns.names_a_setting(line):
+        if kind == "setting":
             return SASTFinding(
                 vulnerability_type=VulnerabilityType.HARDCODED_KEY,
                 severity=Severity.LOW,
@@ -329,22 +396,25 @@ class CryptoAnalyzer:
             owasp_category="M10: Insufficient Cryptography",
         )
 
-    def analyze(self, file_path: Path) -> List[SASTFinding]:
-        """Analyze one file for cryptographic weaknesses."""
+    def analyze(self, file_path: Path, root: Optional[Path] = None) -> List[SASTFinding]:
+        """Analyze one file for cryptographic weaknesses. Whether it is test code is judged on its
+        path below ``root`` (the scanned directory; by default, its file name)."""
         try:
             content = file_path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as e:
             logger.debug("SAST crypto: skipped %s: %s", file_path, e)
             return []
         hits = regex_hits([content], self._rules()[0], True)[0]
-        return self._findings(str(file_path), content, hits)
+        return self._findings(
+            str(file_path), content, hits, patterns.is_test_path(patterns.path_below(file_path, root))
+        )
 
-    def analyze_files(self, files: List["tuple[Path, str]"]) -> List[SASTFinding]:
+    def analyze_files(self, files: List["tuple[Path, str]"], root: Optional[Path] = None) -> List[SASTFinding]:
         """Batch many ``(path, content)`` through ONE native.scan_lines call (RegexSet, parallel
         over files); identical findings to calling :meth:`analyze` on each, but one pass total."""
         contents = [content for _path, content in files]
         per_file = regex_hits(contents, self._rules()[0], True)
         out: List[SASTFinding] = []
         for (path, content), hits in zip(files, per_file):
-            out.extend(self._findings(str(path), content, hits))
+            out.extend(self._findings(str(path), content, hits, patterns.is_test_path(patterns.path_below(path, root))))
         return out

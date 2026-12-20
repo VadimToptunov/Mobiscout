@@ -121,7 +121,9 @@ class TestAnalyzeCategory:
 class TestPlatformAnalyzeSource:
     def test_android_source_analysis_uses_shared_logic(self, tmp_path):
         (tmp_path / "Sec.java").write_text(
-            "if (isRooted()) return;\nCertificatePinner p = new CertificatePinner();\n", encoding="utf-8"
+            # A real RootBeer call: a bare isRooted() name is only a hint now (body unseen).
+            "if (new RootBeer(ctx).isRooted()) return;\nCertificatePinner p = new CertificatePinner();\n",
+            encoding="utf-8",
         )
         analyses = AndroidProtectionAnalyzer().analyze_source(tmp_path)
 

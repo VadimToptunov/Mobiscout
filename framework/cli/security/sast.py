@@ -20,13 +20,16 @@ from framework.cli.security.base import (
     validate_path,
     create_progress_context,
     exit_with_severity,
+    exit_without_findings,
+    print_unread,
     save_json_report,
 )
 
 
-def _fail_if_nothing_scanned(files_scanned: int, source_path: Path) -> None:
-    """An empty scan is not a clean pass: say so and exit non-zero."""
+def _fail_if_nothing_scanned(files_scanned: int, source_path: Path, unread: Dict[str, int]) -> None:
+    """An empty scan is not a clean pass: list what was left unread, say so and exit non-zero."""
     if files_scanned == 0:
+        print_unread(unread, "SAST")
         console.print(
             f"[red]✗[/red] No analyzable source files found in {source_path} — nothing was scanned, "
             "so this is NOT a clean result."
@@ -37,7 +40,10 @@ def _fail_if_nothing_scanned(files_scanned: int, source_path: Path) -> None:
 @security.command()
 @click.argument("source_path", type=Path)
 @click.option(
-    "--language", "-l", type=click.Choice(["python", "java", "kotlin", "swift", "javascript", "all"]), default="all"
+    "--language",
+    "-l",
+    type=click.Choice(["python", "java", "kotlin", "swift", "javascript", "dart", "all"]),
+    default="all",
 )
 @click.option("--output", "-o", type=Path, help="Output report path")
 @output_format("json", "sarif", "html")
@@ -83,7 +89,7 @@ def sast(
             task = progress.add_task("Running SAST analysis...", total=None)
             result = analyzer.analyze(
                 source_path,
-                language=language if language != "all" else "auto",
+                language=language,
                 enable_taint=taint,
                 enable_crypto=crypto,
             )
@@ -91,14 +97,15 @@ def sast(
     except ValueError as e:  # an app binary / unknown language: nothing analyzable
         console.print(f"[red]✗[/red] {e}")
         raise SystemExit(1)
-    _fail_if_nothing_scanned(result.files_scanned, source_path)
+    _fail_if_nothing_scanned(result.files_scanned, source_path, result.not_analysed)
 
     console.print()
     console.print(Panel.fit("SAST Analysis Results", style="bold green"))
 
     if not result.findings:
-        console.print("[green]✓[/green] No vulnerabilities found!")
-        raise SystemExit(0)
+        exit_without_findings(
+            "No vulnerabilities found", result.files_scanned, result.not_analysed, source_path, "SAST"
+        )
 
     by_type: Dict[str, List] = {}
     for vuln in result.findings:
@@ -134,6 +141,7 @@ def sast(
         if vuln.taint_flow:
             console.print(f"    [dim]Taint Flow:[/dim] {vuln.taint_flow.source} -> {vuln.taint_flow.sink}")
         console.print()
+    print_unread(result.not_analysed, "SAST")
 
     if output:
         write_report(
@@ -176,13 +184,18 @@ def taint(source_path: Path, output: Optional[Path]) -> None:
     except ValueError as e:  # an app binary: nothing analyzable
         console.print(f"[red]✗[/red] {e}")
         raise SystemExit(1)
-    _fail_if_nothing_scanned(result.files_scanned, source_path)
+    _fail_if_nothing_scanned(result.files_scanned, source_path, result.not_analysed)
 
     taint_vulns = [v for v in result.findings if v.taint_flow]
 
     if not taint_vulns:
-        console.print("[green]✓[/green] No taint flow vulnerabilities found!")
-        raise SystemExit(0)
+        exit_without_findings(
+            "No taint flow vulnerabilities found",
+            result.files_scanned,
+            result.not_analysed,
+            source_path,
+            "taint",
+        )
 
     console.print(f"\n[red]Found {len(taint_vulns)} taint flow issue(s)[/red]\n")
 
@@ -206,6 +219,7 @@ def taint(source_path: Path, output: Optional[Path]) -> None:
         )
         console.print(panel)
         console.print()
+    print_unread(result.not_analysed, "taint")
 
     if output:
         data = [v.to_dict() for v in taint_vulns]

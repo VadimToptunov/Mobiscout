@@ -5,13 +5,13 @@ Commands: runtime, protections
 """
 
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Tuple
 
 import click
 from rich.panel import Panel
 from rich.table import Table
 
-from framework.security.runtime_protection import RuntimeProtectionAnalyzer
+from framework.security.runtime_protection import ProtectionStatus, RuntimeProtectionAnalyzer
 from framework.cli.rich_output import output_format, write_report
 from framework.cli.security.base import (
     security,
@@ -20,6 +20,24 @@ from framework.cli.security.base import (
     create_progress_context,
     exit_with_severity,
 )
+
+# Evidence lines printed per protection; the JSON/HTML report has all of them.
+_EVIDENCE_SHOWN = 5
+
+
+def _print_evidence(protections: List[Tuple[str, ProtectionStatus]]) -> None:
+    """Print the evidence each detected protection was scored from: a score is never shown alone."""
+    detected = [(name, p) for name, p in protections if p.detected]
+    if not detected:
+        return
+    console.print("\n[bold]Evidence:[/bold]")
+    for name, protection in detected:
+        console.print(f"  [cyan]{name}[/cyan]")
+        for line in protection.evidence[:_EVIDENCE_SHOWN]:
+            console.print(f"    • {line}", markup=False)
+        hidden = len(protection.evidence) - _EVIDENCE_SHOWN
+        if hidden > 0:
+            console.print(f"    … {hidden} more in the -o report")
 
 
 @security.command(name="runtime")
@@ -90,16 +108,8 @@ def runtime(
             status = "[red]Missing[/red]"
             strength = "[dim]-[/dim]"
 
-        protection_table.add_row(
-            name,
-            status,
-            strength,
-            (
-                protection.details[:30] + "..."
-                if protection.details and len(protection.details) > 30
-                else (protection.details or "-")
-            ),
-        )
+        # Not truncated: "Not detected (weak hints: …)" is the point of the row.
+        protection_table.add_row(name, status, strength, protection.details or "-")
 
     console.print(protection_table)
 
@@ -109,6 +119,7 @@ def runtime(
         console.print(f"\n[bold]Protection Score:[/bold] [yellow]{result.not_analysed}[/yellow]")
         failed = True
     else:
+        _print_evidence(protections)
         detected_count = sum(1 for _, p in protections if p.detected)
         score = (detected_count / len(protections)) * 100
         failed = score < 40

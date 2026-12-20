@@ -569,6 +569,26 @@ def test_okio_cryptoswift_and_crypto_js_hashes_are_uses(tmp_path):
     assert _weak(_sast_file(js)) == [(1, "MD5", Severity.HIGH), (3, "MD5", Severity.HIGH)]
 
 
+def test_dart_package_crypto_hashes_are_uses(tmp_path):
+    # SAST reads Dart (#677): package:crypto's md5 / sha1 / Hmac are uses, graded like any other.
+    auth = _write(
+        tmp_path / "lib" / "auth.dart",
+        """
+        String hashPassword(String password) => md5.convert(utf8.encode(password)).toString();
+        final mac = Hmac(sha1, secretBytes);
+        """,
+    )
+    cache = _write(
+        tmp_path / "lib" / "cache.dart",
+        """
+        String cacheName(String url) => sha1.convert(utf8.encode(url)).toString();
+        final md5Label = 'md5 of the file';
+        """,
+    )
+    assert _weak(_sast_file(auth)) == [(1, "MD5", Severity.HIGH), (2, "HmacSHA1", Severity.LOW)]
+    assert _weak(_sast_file(cache)) == [(1, "SHA1", Severity.LOW)]
+
+
 def test_pins_passcodes_signatures_otps_sessions_and_key_derivation_are_security_uses(tmp_path):
     uses = [
         'fun hashPin(pin: String) = MessageDigest.getInstance("MD5").digest(pin.toByteArray())',

@@ -7,6 +7,7 @@ from html import escape
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 
+from framework.security import coverage
 from framework.security.sast.base import (
     Severity,
     SASTFinding,
@@ -41,7 +42,7 @@ _DEFAULT_EXCLUDES = [
     "DerivedData",
 ]
 _DEFAULT_EXCLUDE_PREFIXES = ("cmake-build-",)
-_SOURCE_EXTENSIONS = {".py", ".java", ".kt", ".swift", ".m", ".h", ".js", ".ts", ".xml", ".plist"}
+_SOURCE_EXTENSIONS = {".py", ".java", ".kt", ".swift", ".m", ".h", ".js", ".ts", ".dart", ".xml", ".plist"}
 _SPECIAL_FILES = ("AndroidManifest.xml", "Info.plist")
 # ``language`` -> the source extensions it selects ("auto" = every analyzable file). The
 # platform's config files come with it: Android XML for java/kotlin, ObjC + plists for swift.
@@ -51,6 +52,7 @@ _LANGUAGE_EXTENSIONS = {
     "kotlin": {".kt", ".xml"},
     "swift": {".swift", ".m", ".h", ".plist"},
     "javascript": {".js", ".ts"},
+    "dart": {".dart"},
 }
 # SARIF ``properties.security-severity`` from our severity scale, on GitHub code scanning's
 # CVSS-like bands (>= 9.0 critical, 7.0-8.9 high, 4.0-6.9 medium, 0.1-3.9 low).
@@ -68,6 +70,11 @@ _BINARY_SUFFIXES = {".apk", ".aab", ".ipa"}
 def _is_app_binary(path: Path) -> bool:
     """True for an app archive (.apk/.aab/.ipa, or any zip) — not source SAST can read."""
     return path.suffix.lower() in _BINARY_SUFFIXES or zipfile.is_zipfile(path)
+
+
+def _has_rules(path: Path) -> bool:
+    """Whether SAST has rules for ``path``'s language (whatever ``language`` was selected)."""
+    return path.name in _SPECIAL_FILES or path.suffix.lower() in _SOURCE_EXTENSIONS
 
 
 def _language_accepts(path: Path, language: str) -> bool:
@@ -238,10 +245,8 @@ class SASTAnalyzer:
         return []
 
     @staticmethod
-    def _collect_files(
-        directory: Path, recursive: bool, exclude_patterns: Optional[List[str]], language: str
-    ) -> List[Path]:
-        """The files under ``directory`` that SAST analyzes.
+    def _walk(directory: Path, recursive: bool, exclude_patterns: Optional[List[str]]) -> List[Path]:
+        """The files under ``directory`` SAST looks at, whatever their language.
 
         An exclude entry drops a file when it equals one of the file's path components
         RELATIVE to ``directory`` — so a checkout under ``/builds/...`` (every GitLab CI job)
@@ -256,8 +261,15 @@ class SASTAnalyzer:
         return [
             p
             for p in directory.glob("**/*" if recursive else "*")
-            if p.is_file() and not excluded(p.relative_to(directory).parts) and _language_accepts(p, language)
+            if p.is_file() and not excluded(p.relative_to(directory).parts)
         ]
+
+    @classmethod
+    def _collect_files(
+        cls, directory: Path, recursive: bool, exclude_patterns: Optional[List[str]], language: str
+    ) -> List[Path]:
+        """The files under ``directory`` that SAST analyzes (see :meth:`_walk`)."""
+        return [p for p in cls._walk(directory, recursive, exclude_patterns) if _language_accepts(p, language)]
 
     def analyze_directory(
         self,
@@ -291,7 +303,7 @@ class SASTAnalyzer:
             except (OSError, UnicodeDecodeError):
                 loaded.append((path, None))
         scan_input = [(p, c) for p, c in loaded if c is not None]
-        crypto_by = _group_by_path(self.crypto_analyzer.analyze_files(scan_input)) if enable_crypto else {}
+        crypto_by = _group_by_path(self.crypto_analyzer.analyze_files(scan_input, root)) if enable_crypto else {}
         api_by = _group_by_path(self.api_analyzer.analyze_files(scan_input))
 
         mobile = _is_mobile_project(file_paths)
@@ -419,7 +431,8 @@ class SASTAnalyzer:
 
         Args:
             source_path: Path to file or directory to analyze
-            language: Target language (auto, python, java, kotlin, swift, javascript)
+            language: Target language (auto, python, java, kotlin, swift, javascript, dart); "all"
+                is "auto", recorded as requested
             enable_taint: Enable taint analysis
             enable_crypto: Enable cryptographic weakness detection
             recursive: Recursively analyze directories
@@ -427,12 +440,15 @@ class SASTAnalyzer:
 
         Returns:
             SASTResult with findings and metadata. ``files_scanned == 0`` means nothing was
-            analyzed — callers must not present that as a clean result.
+            analyzed — callers must not present that as a clean result. ``not_analysed`` counts,
+            by extension, the source files of a language SAST has no rules for.
 
         Raises:
             ValueError: for an unknown ``language``, or an app binary (.apk/.aab/.ipa) as
                 ``source_path`` — SAST reads source, so it would analyze nothing in one.
         """
+        requested = language
+        language = "auto" if language == "all" else language
         if language != "auto" and language not in _LANGUAGE_EXTENSIONS:
             raise ValueError(f"Unsupported language {language!r}; choose auto or one of {sorted(_LANGUAGE_EXTENSIONS)}")
         if source_path.is_file() and _is_app_binary(source_path):
@@ -444,22 +460,28 @@ class SASTAnalyzer:
 
         findings: List[SASTFinding] = []
         files_scanned = 0
+        not_analysed: Dict[str, int] = {}
 
         if source_path.is_file():
-            # A file named explicitly is analyzed whatever its extension — unless a language was chosen.
-            if language == "auto" or _language_accepts(source_path, language):
+            # A file named explicitly is analyzed whatever its extension — unless a language was
+            # chosen, or it is source in a language SAST has no rules for (counted, not analyzed).
+            not_analysed = coverage.split_by_reads([source_path], _has_rules)[1]
+            if not not_analysed and (language == "auto" or _language_accepts(source_path, language)):
                 findings = self.analyze_file(source_path, enable_taint=enable_taint, enable_crypto=enable_crypto)
                 files_scanned = 1
         elif source_path.is_dir():
-            file_paths = self._collect_files(source_path, recursive, exclude_patterns, language)
+            walked = self._walk(source_path, recursive, exclude_patterns)
+            file_paths = [p for p in walked if _language_accepts(p, language)]
             findings = self._analyze_paths(file_paths, enable_taint, enable_crypto, source_path)
             files_scanned = len(file_paths)
+            not_analysed = coverage.split_by_reads(walked, _has_rules)[1]
 
         return SASTResult(
             findings=findings,
             source_path=str(source_path),
-            language=language,
+            language=requested,
             files_scanned=files_scanned,
+            not_analysed=not_analysed,
         )
 
     def export_html(self, result: SASTResult, output_path: Path) -> None:

@@ -5,7 +5,7 @@ import logging
 from datetime import datetime
 from html import escape
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from framework.security.advanced.base import (
     OWASPMobileTop10,
@@ -13,6 +13,7 @@ from framework.security.advanced.base import (
     SecurityVulnerability,
 )
 
+from framework.security import coverage
 from framework.security.advanced.secrets import HardcodedSecretsScanner
 from framework.security.advanced.pinning import CertificatePinningAnalyzer
 from framework.security.advanced.binary import BinarySecurityAnalyzer
@@ -98,12 +99,14 @@ class AdvancedSecurityScanner:
         exts = _SOURCE_GLOBS.get(platform, _SOURCE_GLOBS["android"])
         has_source = any(next(project_dir.rglob(ext), None) is not None for ext in exts)
         no_source = f"no {'/'.join(e[1:] for e in exts)} files under {project_dir}"
+        files = coverage.files_under(project_dir)
 
         # 1. Hardcoded secrets scan (a check that read no file found nothing because it read nothing)
         if self.secrets_scanner.reads_any(project_dir):
             logger.info("Scanning for hardcoded secrets...")
             self.all_vulnerabilities.extend(self.secrets_scanner.scan_directory(project_dir))
             self.checks_run.append("Hardcoded secrets")
+            self._note_unread("Hardcoded secrets", files, self.secrets_scanner.reads)
         else:
             self.not_analysed.append(("Hardcoded secrets", f"no source or config file it reads under {project_dir}"))
 
@@ -115,6 +118,7 @@ class AdvancedSecurityScanner:
             else:
                 self.all_vulnerabilities.extend(self.cert_analyzer.analyze_ios(project_dir))
             self.checks_run.append("Certificate pinning")
+            self._note_unread("Certificate pinning", files, lambda p: self.cert_analyzer.reads(p, platform))
         else:
             self.not_analysed.append(("Certificate pinning", no_source))
 
@@ -124,6 +128,7 @@ class AdvancedSecurityScanner:
             self.all_vulnerabilities.extend(self.privacy_checker.check_pii_logging(project_dir))
             self.all_vulnerabilities.extend(self.privacy_checker.check_tracking_sdks(project_dir))
             self.checks_run.append("Privacy compliance")
+            self._note_unread("Privacy compliance", files, lambda p: self.privacy_checker.reads(p, project_dir))
         else:
             self.not_analysed.append(("Privacy compliance", f"no source, Gradle file or Podfile under {project_dir}"))
 
@@ -132,6 +137,7 @@ class AdvancedSecurityScanner:
             logger.info("Analyzing root/jailbreak detection...")
             self.all_vulnerabilities.extend(self.root_analyzer.analyze(project_dir, platform))
             self.checks_run.append("Root/jailbreak detection")
+            self._note_unread("Root/jailbreak detection", files, lambda p: self.root_analyzer.reads(p, platform))
         else:
             self.not_analysed.append(("Root/jailbreak detection", no_source))
 
@@ -140,6 +146,7 @@ class AdvancedSecurityScanner:
             logger.info("Analyzing secure coding practices...")
             self.all_vulnerabilities.extend(self.code_analyzer.analyze(project_dir))
             self.checks_run.append("Secure coding")
+            self._note_unread("Secure coding", files, self.code_analyzer.reads)
         else:
             self.not_analysed.append(("Secure coding", f"no source file under {project_dir}"))
 
@@ -149,6 +156,13 @@ class AdvancedSecurityScanner:
         self.scan_end_time = datetime.now()
 
         return self.generate_report()
+
+    def _note_unread(self, check: str, files: List[Path], reads: Callable[[Path], bool]) -> None:
+        """Record under ``not_analysed`` the source files, by language, a ``check`` that ran did
+        not read (it has no rules for them): its result covers only the files it read."""
+        unread = coverage.split_by_reads(files, reads)[1]
+        if unread:
+            self.not_analysed.append((f"{check} (in part)", "no rules for " + ", ".join(coverage.describe(unread))))
 
     def _binary_checks(self, apk_files: List[Path], so_files: List[Path]) -> None:
         """Run the APK (apktool) and native-library (readelf) checks on each file.
