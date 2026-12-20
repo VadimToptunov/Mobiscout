@@ -325,7 +325,10 @@ _IN_ROOT = "in root "
 # ``(_SCREEN_ROOT, id)``: an id that is some screen's own root in the crawl — met under another
 # screen, it is the screen beneath (:func:`_own`). Not chrome, but carried with it.
 _SCREEN_ROOT = "screen root"
-# What a root id says when it names no screen: ViewBinding's ``@+id/root``, ``main_root``.
+# A root tag that names its screen: ``<screen>.root`` (a Compose testTag / accessibility id
+# namespaced by the screen), not a layout id ending like one (``layout_root``) — see _root_title.
+_TAG_ROOT = re.compile(r"(?:^|[.:/])([^.:/]+)\.(?:root|screen|page|gate)$")
+# What a root tag says when it names no screen: ``main.root``, ``app.root``.
 _GENERIC_ROOT_WORDS = {"root", "screen", "page", "gate", "main", "content", "container", "fragment", "activity", "app"}
 # A count, amount or date reads as a number first (``4 transactions``, ``+0.40% today``), a
 # time (``19:40``) or a day next to a month (``8 Jul``, ``May 2024``) — not a word then a
@@ -417,12 +420,11 @@ def _screen_keys(owned: List[CrawlElement]) -> tuple[set, set]:
 
 
 def _shape(owned: List[CrawlElement]) -> set:
-    """What a screen is made of, whatever state it is in: its elements by id where they have
-    one — the text of an id is the state (a hint replaced by the typed value, the rows a list
-    is scrolled to) — else by their text in its role (:func:`_chrome_key`)."""
-    controls = _controls(owned)
-    keys = {("id", e.resource_id) if e.resource_id else _chrome_key(e, controls) for e in owned}
-    return {key for key in keys if key[1]}
+    """What a screen is made of, whatever state it is in: the ids of its elements. Their texts
+    are the state (a hint replaced by the typed value, an error shown, the rows a list is
+    scrolled to), so a screen with no ids has no shape: nothing tells it apart from another
+    state of a screen it resembles."""
+    return {e.resource_id for e in owned if e.resource_id}
 
 
 def _variants(a: set, b: set) -> bool:
@@ -438,7 +440,9 @@ def _chrome(result: CrawlResult, app_package: str) -> Chrome:
     on more than half its distinct screens, and the root containers (``("root", id)``) that
     are the root of more than half — a shell every screen sits in. States of one screen
     (:func:`_variants`) count once: a login form recorded before and after a failed submit is
-    one screen, and its heading is not chrome. A key inside the screen's own root on more
+    one screen, and its heading is not chrome. A screen with no ids (no :func:`_shape`) could
+    be such a state, so it does not count: with none to count, nothing is chrome — the names
+    master gave. A key inside the screen's own root on more
     than half of them is chrome there too (``_IN_ROOT``): every root spans the window and
     holds the app bar. The entry screen's ``home.root``, still in the tree under every screen
     pushed over it but their root only on its own, is not. Deterministic: a pure count.
@@ -449,15 +453,17 @@ def _chrome(result: CrawlResult, app_package: str) -> Chrome:
     screen_roots: set = set()
     for screen in result.screens.values():
         owned = _owned(screen, app_package)
-        keys, in_root = _screen_keys(owned)
+        area = _screen_area(owned)
+        screen_roots.update((_SCREEN_ROOT, e.resource_id) for e in owned if _root_like(e) and _spans_screen(e, area))
         shape = _shape(owned)
+        if not shape:
+            continue  # no ids: maybe a state of a screen already counted, so it does not count
+        keys, in_root = _screen_keys(owned)
         group = next((g for g in groups if _variants(g[0], shape)), None)
         if group is None:
             groups.append((shape, keys | in_root))
         else:
             group[1].update(keys | in_root)
-        area = _screen_area(owned)
-        screen_roots.update((_SCREEN_ROOT, e.resource_id) for e in owned if _root_like(e) and _spans_screen(e, area))
     if len(groups) < _CHROME_MIN_SCREENS:
         return frozenset(screen_roots)
     counts: Counter = Counter(key for _, keys in groups for key in keys)
@@ -499,15 +505,16 @@ def _own(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> Callable[[C
 
 
 def _root_title(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> str:
-    """A screen name read off its root container id — ``notifications.root`` ->
-    ``Notifications``, ``account_details_screen`` -> ``Account details``; '' when the
-    screen has no root of its own, or its id names no screen (``@+id/root``, ``main_root``)."""
+    """A screen name read off its root container's tag, namespaced by the screen —
+    ``notifications.root`` -> ``Notifications``, ``account_details.screen`` -> ``Account
+    details``; '' when the screen has no root of its own, or its id names no screen
+    (``main.root``) or not surely one: a layout id (``@+id/layout_root``, ``coordinator_root``,
+    ``fullScreen``) names the container, and the screen keeps the name master gave it."""
     root = _screen_root(owned, chrome)
-    if root is None:
+    match = _TAG_ROOT.search(root.resource_id) if root is not None else None
+    if match is None:
         return ""
-    base = _ROOT_ID.sub("", root.resource_id.split("/")[-1])
-    segment = re.split(r"[.:-]", base)[-1] if base else ""
-    words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", segment).replace("_", " ").split()
+    words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", match.group(1)).replace("_", " ").split()
     if all(word.lower() in _GENERIC_ROOT_WORDS for word in words):
         return ""
     return " ".join(words).capitalize()

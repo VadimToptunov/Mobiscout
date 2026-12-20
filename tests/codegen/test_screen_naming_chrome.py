@@ -605,3 +605,95 @@ def test_defects_json_names_the_screen_as_its_test_does():
     (report,) = defect_reports(result, "com.x")
     assert report["screen"] == "Notifications", report
     assert "on Notifications" in (report["case"] or ""), report
+
+
+# --- Round 2: with no ids to tell one screen from another state of it, fall back to master ---
+
+
+@pytest.mark.parametrize("message", ["Wrong password", "Invalid email or password", "Password is required"])
+@pytest.mark.parametrize("probe", [False, True])
+def test_a_screen_without_ids_recorded_in_two_states_keeps_its_title(message, probe):
+    # Compose without testTags / Flutter: the typed values replace the hints, so only the texts
+    # differ — nothing tells the error state from another screen, and "Sign in" is not chrome.
+    def login(email, password, extra=()):
+        return [
+            _el("Sign in", bounds=(40, 200, 1040, 300)),
+            _el(email, clk=True, bounds=(40, 600, 1040, 700), cls="android.widget.EditText"),
+            _el(password, clk=True, bounds=(40, 750, 1040, 850), cls="android.widget.EditText"),
+            _el("Log in", clk=True, bounds=(40, 1000, 1040, 1100), cls="android.widget.Button"),
+            *extra,
+        ]
+
+    form = login("Email", "Password")
+    failed = login("alice@example.com", "••••••", [_el(message, bounds=(40, 880, 1040, 960))])
+    home = [_el("Dashboard"), _el("Log out", clk=True, bounds=(40, 900, 1040, 1000), cls="android.widget.Button")]
+    taps = [("login", form[3], "home")] + ([("login", form[3], "login_err")] if probe else [])
+    result = _result(("login", form), ("login_err", failed), ("home", home), taps=taps)
+    assert _page_names(result) == ["SignIn", "SignIn2", "Dashboard"]
+    names = _case_names(result)
+    assert not any(message.lower().replace(" ", "_") in n for n in names), names
+
+
+def test_a_list_without_ids_recorded_at_two_scroll_positions_keeps_its_title():
+    def row(text, y):
+        return [
+            _el(clk=True, bounds=(0, y, 1080, y + 140), cls="android.view.ViewGroup"),
+            _el(text, bounds=(40, y + 20, 900, y + 120)),
+        ]
+
+    def up():
+        return _el(clk=True, bounds=(0, 80, 140, 180), cls="android.widget.ImageButton", desc="Navigate up")
+
+    home = [
+        _el("Home", bounds=(40, 80, 800, 180)),
+        _el(clk=True, bounds=(900, 80, 1040, 180), cls="android.widget.ImageButton", desc="Settings"),
+    ]
+    top = [up(), _el("Settings", bounds=(160, 80, 1040, 180)), _el("Dark mode", bounds=(40, 300, 800, 400))]
+    top += [_el(clk=True, bounds=(850, 300, 1040, 400), cls="android.widget.Switch"), *row("Account", 450)]
+    top += row("Privacy", 600)
+    scrolled = [up(), _el("Settings", bounds=(160, 80, 1040, 180)), *row("Help", 450), *row("About", 600)]
+    scrolled.append(_el("Sign out", clk=True, bounds=(40, 1800, 1040, 1900), cls="android.widget.Button"))
+    result = _result(("home", home), ("top", top), ("scrolled", scrolled), taps=[("home", home[1], "top")])
+    assert _page_names(result) == ["Home", "Settings", "Settings3"]
+    names = _case_names(result)
+    assert "tapping_settings_opens_settings" in names, names
+    assert "settings_screen_shows_expected_controls" in names, names
+
+
+_LAYOUT_ROOTS = [
+    "layout_root",
+    "coordinator_root",
+    "scroll_root",
+    "parent_root",
+    "view_root",
+    "swipe_root",
+    "motion_root",
+    "nav_host_page",
+    "base_page",
+    "fullScreen",
+    "splashScreen",
+]
+
+
+@pytest.mark.parametrize("rid", _LAYOUT_ROOTS)
+def test_a_layout_container_id_does_not_name_a_control_only_screen(rid):
+    # Only a screen-namespaced tag (``notifications.root``) names a screen; an Android layout
+    # container id (``@+id/layout_root``) names the layout, so the screen keeps master's name.
+    def root():
+        return _el(rid=f"com.x:id/{rid}", bounds=(0, 0, 1080, 2220), cls="android.widget.LinearLayout")
+
+    login = [root(), _field("com.x:id/email", "Email", (40, 600, 1040, 700)), _tap("com.x:id/signin", "Sign in")]
+    otp = [root(), _field("com.x:id/code", "Code", (40, 600, 1040, 700)), _tap("com.x:id/verify", "Verify")]
+    two = _result(("login", login), ("otp", otp), taps=[("login", login[2], "otp")])
+    assert _page_names(two) == ["Email", "Code"]
+    assert "tapping_sign_in_opens_code" in _case_names(two)
+    home = [_el("Dashboard"), _tap("com.x:id/logout", "Log out")]
+    accounts = [_el("Accounts"), _tap("com.x:id/open", "Open")]
+    four = _result(
+        ("login", login),
+        ("otp", otp),
+        ("home", home),
+        ("accounts", accounts),
+        taps=[("login", login[2], "otp"), ("otp", otp[2], "home"), ("home", home[1], "accounts")],
+    )
+    assert _page_names(four) == ["Email", "Code", "Dashboard", "Accounts"]
