@@ -697,3 +697,148 @@ def test_a_layout_container_id_does_not_name_a_control_only_screen(rid):
         taps=[("login", login[2], "otp"), ("otp", otp[2], "home"), ("home", home[1], "accounts")],
     )
     assert _page_names(four) == ["Email", "Code", "Dashboard", "Accounts"]
+
+
+# --- Round 3: states that swap an id, iOS label-names, digit-led titles ----------------------
+
+
+def test_a_material_error_swapping_the_helper_text_keeps_the_login_title():
+    # TextInputLayout replaces its helper text view with an error view after a failed submit:
+    # neither state's ids contain the other's, so they count apart — yet a heading on two
+    # screens is a coincidence (or two states of one), never chrome.
+    def login(helper):
+        return [
+            _el("Sign in", rid="com.x:id/title", bounds=(40, 150, 1040, 250)),
+            _field("com.x:id/email", "Email", (40, 400, 1040, 500)),
+            helper,
+            _field("com.x:id/password", "Password", (40, 620, 1040, 720)),
+            _tap("com.x:id/login", "Log in", (40, 1800, 1040, 1900)),
+        ]
+
+    material = "com.google.android.material:id/"
+    form = login(_el("We never share your email", rid=material + "textinput_helper_text", bounds=(40, 510, 1040, 560)))
+    form.append(_tap("com.x:id/forgot", "Forgot password?", (40, 1600, 1040, 1700)))
+    failed = login(_el("Enter a valid email", rid=material + "textinput_error", bounds=(40, 510, 1040, 560)))
+    forgot = [
+        _el("Reset password", rid="com.x:id/title2", bounds=(40, 150, 1040, 250)),
+        _field("com.x:id/reset_email", "Email", (40, 400, 1040, 500)),
+        _tap("com.x:id/send", "Send link", (40, 1800, 1040, 1900)),
+    ]
+    result = _result(
+        ("login", form),
+        ("login_err", failed),
+        ("forgot", forgot),
+        taps=[("login", form[4], "login_err"), ("login", form[5], "forgot")],
+    )
+    assert _page_names(result) == ["SignIn", "SignIn2", "ResetPassword"]
+    names = _case_names(result)
+    assert {"rejects_invalid_input_on_sign_in", "tapping_log_in_opens_sign_in"} <= set(names), names
+    assert not any("never_share" in n or "valid_email" in n for n in names), names
+
+
+def test_a_list_whose_rows_carry_ids_recorded_at_two_scroll_positions_keeps_its_title():
+    # Compose testTags per row: the scrolled state shows other row ids, so the two states do
+    # not nest; the section captions ("Account", "About") must not name the screen.
+    def item(key, label, y):
+        return _el(label, rid=f"settings.item.{key}", clk=True, bounds=(0, y, 1080, y + 100), cls="android.view.View")
+
+    def settings(section, rows):
+        els = [
+            _el(rid="settings.root", bounds=(0, 66, 1080, 2220), cls="android.view.View"),
+            _el("Settings", bounds=(40, 100, 1040, 200)),
+            _el(section, bounds=(40, 250, 1040, 300)),
+        ]
+        return els + [item(k, label, 320 + 100 * i) for i, (k, label) in enumerate(rows)]
+
+    gear = _el("Settings", rid="home.settings", clk=True, bounds=(900, 100, 1040, 200), cls="android.view.View")
+    home = [_el(rid="home.root", bounds=(0, 66, 1080, 2220), cls="android.view.View"), _el("Home"), gear]
+    top = settings("Account", [("profile", "Profile"), ("security", "Security")])
+    bottom = settings("About", [("licenses", "Licenses"), ("version", "Version")])
+    result = _result(("home", home), ("top", top), ("bot", bottom), taps=[("home", gear, "top")])
+    assert _page_names(result) == ["Home", "Settings", "Settings3"]
+    assert "tapping_settings_opens_settings" in _case_names(result)
+
+
+def _ios_el(cls, label, bounds, clk=False, value=None):
+    # XCUITest without accessibility identifiers: ``name`` falls back to the label, and the
+    # parser stores it as the resource id.
+    text = (label if cls == "StaticText" else "") if value is None else value
+    return CrawlElement(
+        resource_id=label,
+        text=text,
+        content_desc=label,
+        class_name=f"XCUIElementType{cls}",
+        clickable=clk,
+        bounds=bounds,
+        package="",
+    )
+
+
+def test_an_ios_crawl_without_identifiers_has_no_ids_to_tell_states_apart():
+    # The label stands in for the missing identifier, so the ids are the visible texts: an
+    # error replacing the subtitle changes the "shape". Labels are not ids — no ids, no chrome.
+    def login(subtitle, email=""):
+        return [
+            _ios_el("StaticText", "Welcome back", (20, 100, 370, 140)),
+            _ios_el("StaticText", subtitle, (20, 150, 370, 180)),
+            _ios_el("TextField", "Email", (20, 200, 370, 240), True, email),
+            _ios_el("SecureTextField", "Password", (20, 260, 370, 300), True),
+            _ios_el("Button", "Sign In", (20, 400, 370, 450), True),
+            _ios_el("Button", "Create account", (20, 500, 370, 550), True),
+        ]
+
+    form = login("Log in to continue")
+    signup = [
+        _ios_el("StaticText", "Create your account", (20, 100, 370, 140)),
+        _ios_el("TextField", "Name", (20, 200, 370, 240), True),
+        _ios_el("Button", "Continue", (20, 400, 370, 450), True),
+    ]
+    # Three login states plus sign-up: "Welcome back" is on 3 of 4 screens.
+    screens = [
+        ("login", form),
+        ("login_err", login("Incorrect email or password", "a@b.co")),
+        ("login_locked", login("Too many attempts, try later", "a@b.co")),
+        ("signup", signup),
+    ]
+    result = CrawlResult()
+    for fp, els in screens:
+        result.screens[fp] = CrawlScreen(fp, els, platform="ios")
+    result.transitions += [Transition("login", form[4], "login_err"), Transition("login", form[5], "signup")]
+    assert _chrome(result, "") & {("text", "Welcome back")} == frozenset()
+    model = build_test_model(result, "")
+    pages = [p.name for p in build_framework_model(result, model, "").pages]
+    assert pages == ["WelcomeBack", "WelcomeBack2", "WelcomeBack3", "CreateYourAccount"], pages
+    names = {c.name for c in model.cases}
+    assert "tapping_sign_in_opens_welcome_back" in names, sorted(names)
+    assert not any("incorrect" in n or "log_in_to_continue" in n for n in names), sorted(names)
+
+
+@pytest.mark.parametrize(
+    "title", ["2-Step Verification", "1-Click Checkout", "3 Ways to Pay", "7-Eleven", "5 Star Hotels"]
+)
+def test_a_title_led_by_a_number_is_still_a_name(title):
+    assert not _looks_like_data(title)
+    owned = [_el(title, bounds=(0, 100, 1080, 200)), _tap("com.x:id/go", "Turn on", (0, 900, 1080, 1000))]
+    assert _screen_title(owned) == title
+
+
+def test_digit_led_titles_name_their_tests_and_journey():
+    def screen(title, rid, label):
+        return [
+            _el(rid="com.x:id/toolbar", bounds=(0, 66, 1080, 220), cls="android.view.ViewGroup"),
+            _el(title, bounds=(160, 100, 900, 190)),
+            _tap(rid, label, (40, 1800, 1040, 1900)),
+        ]
+
+    s0, s1 = screen("Security", "com.x:id/s0", "Set up"), screen("2-Step Verification", "com.x:id/s1", "Turn on")
+    s2, s3 = screen("1-Click Checkout", "com.x:id/s2", "Enable"), screen("3 Ways to Pay", "com.x:id/s3", "Choose")
+    result = _result(
+        ("a", s0), ("b", s1), ("c", s2), ("d", s3), taps=[("a", s0[-1], "b"), ("b", s1[-1], "c"), ("c", s2[-1], "d")]
+    )
+    cases = build_test_model(result, "com.x").cases
+    names = {c.name for c in cases}
+    assert {"tapping_set_up_opens_step_verification", "ways_to_pay_screen_shows_expected_controls"} <= names, names
+    stories = [c.description for c in cases]
+    assert (
+        "The journey from Security through 2-Step Verification, 1-Click Checkout to 3 Ways to Pay" in stories
+    ), stories

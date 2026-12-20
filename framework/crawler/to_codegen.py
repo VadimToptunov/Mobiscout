@@ -314,8 +314,9 @@ def _slug(text: str, max_len: int = 32) -> str:
 # (:func:`_screen_root`): a ``btn_next_page`` button or an ``item_root`` row ends the same way.
 _ROOT_ID = re.compile(r"(?:[._:/-](?:root|screen|page|gate)|(?<=[a-z0-9])(?:Root|Screen|Page|Gate))$")
 # A heading or control label on more than this share of a crawl's screens is app chrome — an
-# app-bar title, a build badge, a tab bar — not what any one screen is about. Below the minimum
-# screen count "most screens" is one or two, a coincidence rather than chrome.
+# app-bar title, a build badge, a tab bar — not what any one screen is about. On fewer than the
+# minimum screens it is a coincidence, or one screen recorded in two states that swap an id (a
+# helper text replaced by an error, a list scrolled to other rows) — never chrome.
 _CHROME_SHARE = 0.5
 _CHROME_MIN_SCREENS = 3
 # Chrome as (kind, value) keys — see _chrome_key / _chrome. A key read inside a screen's own
@@ -330,14 +331,16 @@ _SCREEN_ROOT = "screen root"
 _TAG_ROOT = re.compile(r"(?:^|[.:/])([^.:/]+)\.(?:root|screen|page|gate)$")
 # What a root tag says when it names no screen: ``main.root``, ``app.root``.
 _GENERIC_ROOT_WORDS = {"root", "screen", "page", "gate", "main", "content", "container", "fragment", "activity", "app"}
-# A count, amount or date reads as a number first (``4 transactions``, ``+0.40% today``), a
-# time (``19:40``) or a day next to a month (``8 Jul``, ``May 2024``) — not a word then a
-# number (``Step 1 of 3``, ``Level 2``, ``iPhone 15``), which is a name.
+# A count, amount or date reads as a signed number (``+0.40% today``), a number then a
+# lowercase word (``4 transactions``), a time (``19:40``) or a day next to a month (``8 Jul``,
+# ``May 2024``) — not a word then a number (``Step 1 of 3``, ``Level 2``, ``iPhone 15``) nor a
+# number led name (``2-Step Verification``, ``3 Ways to Pay``, ``7-Eleven``), which are names.
 _MONTH = (
     r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
     r"|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
 )
-_VALUE = re.compile(rf"^[+\-−]?\d[\d.,]*\b|\d:\d\d|\b\d{{1,2}}\s+{_MONTH}\b|\b{_MONTH}\.?\s+\d", re.IGNORECASE)
+_COUNT = re.compile(r"^(?:[+\-−]\d|\d[\d.,]*\s+[a-z])")
+_VALUE = re.compile(rf"\d:\d\d|\b\d{{1,2}}\s+{_MONTH}\b|\b{_MONTH}\.?\s+\d", re.IGNORECASE)
 
 
 def _looks_like_data(text: str) -> bool:
@@ -350,7 +353,7 @@ def _looks_like_data(text: str) -> bool:
         return True
     if any(symbol in stripped for symbol in ("$", "€", "£", "¥")):
         return True
-    return bool(_VALUE.search(stripped))
+    return bool(_COUNT.search(stripped) or _VALUE.search(stripped))
 
 
 def _area(e: CrawlElement) -> int:
@@ -423,8 +426,9 @@ def _shape(owned: List[CrawlElement]) -> set:
     """What a screen is made of, whatever state it is in: the ids of its elements. Their texts
     are the state (a hint replaced by the typed value, an error shown, the rows a list is
     scrolled to), so a screen with no ids has no shape: nothing tells it apart from another
-    state of a screen it resembles."""
-    return {e.resource_id for e in owned if e.resource_id}
+    state of a screen it resembles. An id that is the element's own label is no id: XCUITest
+    falls back to the label for an element with no accessibility identifier."""
+    return {e.resource_id for e in owned if e.resource_id and e.resource_id not in (e.text, e.content_desc)}
 
 
 def _variants(a: set, b: set) -> bool:
@@ -438,7 +442,9 @@ def _variants(a: set, b: set) -> bool:
 def _chrome(result: CrawlResult, app_package: str) -> Chrome:
     """What is app chrome in this crawl: the headings and control labels (:func:`_chrome_key`)
     on more than half its distinct screens, and the root containers (``("root", id)``) that
-    are the root of more than half — a shell every screen sits in. States of one screen
+    are the root of more than half — a shell every screen sits in — and in either case on at
+    least :data:`_CHROME_MIN_SCREENS` of them: states whose ids do not nest (an error view
+    swapped for a helper text, rows scrolled to) count apart, so two is no evidence. States of one screen
     (:func:`_variants`) count once: a login form recorded before and after a failed submit is
     one screen, and its heading is not chrome. A screen with no ids (no :func:`_shape`) could
     be such a state, so it does not count: with none to count, nothing is chrome — the names
@@ -464,10 +470,9 @@ def _chrome(result: CrawlResult, app_package: str) -> Chrome:
             groups.append((shape, keys | in_root))
         else:
             group[1].update(keys | in_root)
-    if len(groups) < _CHROME_MIN_SCREENS:
-        return frozenset(screen_roots)
     counts: Counter = Counter(key for _, keys in groups for key in keys)
-    return frozenset(screen_roots | {key for key, n in counts.items() if n > len(groups) * _CHROME_SHARE})
+    shared = {key for key, n in counts.items() if n >= _CHROME_MIN_SCREENS and n > len(groups) * _CHROME_SHARE}
+    return frozenset(screen_roots | shared)
 
 
 def _own(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> Callable[[CrawlElement], bool]:
