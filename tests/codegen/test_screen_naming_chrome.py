@@ -438,3 +438,170 @@ def test_a_title_with_a_number_in_it_is_still_a_name(title):
 )
 def test_names_with_numbers_are_names_and_values_are_data(text, data):
     assert _looks_like_data(text) is data
+
+
+# --- Re-verification of #648: more ways the chrome heuristic must not do worse than master ----
+
+
+def _field(rid, text, bounds):
+    return _el(text=text, rid=rid, clk=True, bounds=bounds, cls="android.widget.EditText")
+
+
+def test_a_screen_recorded_in_states_neither_of_which_contains_the_other_keeps_its_title():
+    # After a failed submit the inputs show the typed values instead of their hints: the two
+    # states share their ids, not their texts — still one screen, its heading not chrome.
+    login = [
+        _el("Sign in", bounds=(0, 100, 1080, 200)),
+        _field("com.x:id/username", "Email", (0, 400, 1080, 500)),
+        _field("com.x:id/password", "Password", (0, 600, 1080, 700)),
+        _tap("com.x:id/login", "Log in", (0, 900, 1080, 1000)),
+    ]
+    failed = [
+        _el("Sign in", bounds=(0, 100, 1080, 200)),
+        _field("com.x:id/username", "user@example.com", (0, 400, 1080, 500)),
+        _field("com.x:id/password", "••••••••", (0, 600, 1080, 700)),
+        _el("Wrong password", rid="com.x:id/error", bounds=(0, 750, 1080, 800)),
+        _tap("com.x:id/login", "Log in", (0, 900, 1080, 1000)),
+    ]
+    home = [_el("Dashboard", bounds=(0, 100, 1080, 200)), _tap("com.x:id/logout", "Log out")]
+    result = _result(
+        ("login", login),
+        ("login_err", failed),
+        ("home", home),
+        taps=[("login", login[3], "home"), ("login", login[3], "login_err")],
+    )
+    assert _chrome(result, "com.x") & {("text", "Sign in"), ("control", "Log in")} == frozenset()
+    assert _page_names(result) == ["SignIn", "SignIn2", "Dashboard"]
+    names = _case_names(result)
+    assert "rejects_invalid_input_on_sign_in" in names, names
+    assert not any("wrong_password" in n or n.startswith("email") for n in names), names
+
+
+def test_a_list_recorded_at_two_scroll_positions_keeps_its_title():
+    def listing(rows):
+        els = [_el("Transactions", bounds=(0, 100, 1080, 200))]
+        for i, (merchant, amount) in enumerate(rows):
+            y = 300 + i * 150
+            els.append(_tap("com.x:id/row", merchant, bounds=(0, y, 1080, y + 140)))
+            els.append(_el(amount, rid="com.x:id/amount", bounds=(800, y, 1080, y + 140)))
+        return els
+
+    top = listing([("Coffee shop", "€4.80"), ("Bookstore", "€12.00")])
+    scrolled = listing([("Grocer", "€30.10"), ("Cinema", "€9.00")])
+    detail = [_el("Payment details", bounds=(0, 100, 1080, 200)), _tap("com.x:id/dispute", "Dispute")]
+    result = _result(("top", top), ("scrolled", scrolled), ("detail", detail), taps=[("top", top[1], "detail")])
+    assert _page_names(result) == ["Transactions", "Transactions2", "PaymentDetails"]
+
+
+def _view_binding_root():
+    return _el(rid="com.x:id/root", cls="android.widget.FrameLayout", bounds=(0, 0, 1080, 2300))
+
+
+@pytest.mark.parametrize("rid", ["com.x:id/root", "com.x:id/main_root", "com.x:id/content_root", "contentScreen"])
+def test_a_generic_root_id_names_no_screen(rid):
+    owned = [
+        _el(rid=rid, cls="android.widget.FrameLayout", bounds=(0, 0, 1080, 2300)),
+        _field("com.x:id/email", "Email", (0, 400, 1080, 500)),
+        _tap("com.x:id/login", "Log in", (0, 900, 1080, 1000)),
+    ]
+    assert _screen_title(owned) == "Email"
+
+
+def test_view_binding_root_ids_do_not_name_control_only_screens_root():
+    login = [
+        _view_binding_root(),
+        _field("com.x:id/email", "Email", (0, 400, 1080, 500)),
+        _field("com.x:id/pwd", "Password", (0, 600, 1080, 700)),
+        _tap("com.x:id/login", "Log in", (0, 900, 1080, 1000)),
+    ]
+    otp = [
+        _view_binding_root(),
+        _field("com.x:id/code", "Code", (0, 400, 1080, 500)),
+        _tap("com.x:id/verify", "Verify", (0, 900, 1080, 1000)),
+    ]
+    home = [_el("Dashboard", bounds=(0, 100, 1080, 200)), _tap("com.x:id/logout", "Log out")]
+    settings = [_el("Settings", bounds=(0, 100, 1080, 200)), _tap("com.x:id/lang", "Language")]
+    profile = [_el("Profile", bounds=(0, 100, 1080, 200)), _tap("com.x:id/edit", "Edit")]
+    assert _page_names(_result(("login", login), ("home", home), taps=[("login", login[3], "home")])) == [
+        "Email",
+        "Dashboard",
+    ]
+    five = _result(
+        ("login", login),
+        ("otp", otp),
+        ("home", home),
+        ("settings", settings),
+        ("profile", profile),
+        taps=[("login", login[3], "otp"), ("otp", otp[2], "home"), ("home", home[1], "settings")],
+    )
+    assert _page_names(five) == ["Email", "Code", "Dashboard", "Settings", "Profile"]
+    assert not any("root" in n for n in _case_names(five))
+
+
+def test_a_heading_every_wizard_step_shares_still_beats_a_raw_input_id():
+    # The KYC steps share "Verify your identity" (chrome by count), and have nothing else to be
+    # named by but unhinted inputs: the heading they show names them, not "com.x:id/first_name".
+    def step(fields, btn="Continue"):
+        els = [_el("Verify your identity", bounds=(0, 100, 1080, 200))]
+        for i, f in enumerate(fields):
+            els.append(_edit(f"com.x:id/{f}", (0, 400 + i * 200, 1080, 500 + i * 200)))
+        els.append(_tap("com.x:id/continue_btn", btn, (0, 1800, 1080, 1900)))
+        return els
+
+    s1, s2, s3 = step(["first_name", "last_name"]), step(["street", "city"]), step(["passport_no"], "Submit")
+    welcome = [_el("Welcome", bounds=(0, 100, 1080, 200)), _tap("com.x:id/start", "Get started")]
+    result = _result(
+        ("w", welcome),
+        ("s1", s1),
+        ("s2", s2),
+        ("s3", s3),
+        taps=[("w", welcome[1], "s1"), ("s1", s1[-1], "s2"), ("s2", s2[-1], "s3")],
+    )
+    pages = _page_names(result)
+    assert pages[0] == "Welcome" and all(p.startswith("VerifyYourIdentity") for p in pages[1:]), pages
+    names = _case_names(result)
+    assert "tapping_get_started_opens_verify_your_identity" in names, names
+    assert not any("com_x" in n or "first_name" in n for n in names), names
+
+
+def test_a_small_header_container_with_a_root_id_is_not_the_screen_beneath():
+    # The toolbar title sits in ``header_root`` above the fragment root: a header, not the
+    # remnant of a screen this one was pushed over (that is some screen's own root).
+    def screen(title, root, rows):
+        els = [
+            _el(rid="com.x:id/header_root", cls="android.widget.LinearLayout", bounds=(0, 0, 1080, 200)),
+            _el(title, rid="com.x:id/toolbar_title", bounds=(40, 60, 1000, 160)),
+            _el(rid=f"com.x:id/{root}", cls="android.widget.FrameLayout", bounds=(0, 200, 1080, 2200)),
+        ]
+        for i, row in enumerate(rows):
+            els.append(_tap("com.x:id/row", row, bounds=(0, 300 + i * 120, 1080, 400 + i * 120)))
+            els.append(_el("Pending", rid="com.x:id/status", bounds=(800, 300 + i * 120, 1080, 400 + i * 120)))
+        return els
+
+    result = _result(
+        ("o", screen("Order history", "orders_screen", ["Coffee beans", "Tea set"])),
+        ("p", screen("Payment methods", "payments_screen", ["Visa", "Mastercard"])),
+    )
+    assert _page_names(result) == ["OrderHistory", "PaymentMethods"]
+
+
+def test_a_pushed_screen_still_ignores_the_screen_beneath_in_a_two_screen_crawl():
+    # Too few screens for chrome: only "home.root is Home's own root" tells its clipped
+    # remnant under Notifications apart from a header.
+    crawl = _rooted_crawl()
+    two = _result(
+        ("entry", crawl.screens["entry"].elements), ("notifications", crawl.screens["notifications"].elements)
+    )
+    assert _page_names(two) == ["Home", "Notifications"]
+
+
+def test_defects_json_names_the_screen_as_its_test_does():
+    from framework.crawler.graph import defect_reports
+    from framework.crawler.models import Finding
+
+    result = _flat_crawl()
+    row = result.screens["notifications"].elements[-1]
+    result.findings.append(Finding("crash", "notifications", row, evidence="app died"))
+    (report,) = defect_reports(result, "com.x")
+    assert report["screen"] == "Notifications", report
+    assert "on Notifications" in (report["case"] or ""), report
