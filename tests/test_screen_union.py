@@ -322,6 +322,81 @@ def test_detail_screens_with_one_layout_but_different_titles_stay_apart():
     assert any("different titles (About / Terms)" in line for line in analysis.report)
 
 
+def test_flow_steps_under_one_root_whose_controls_are_rows_or_keys_stay_apart():
+    # Step 1 picks an account (rows account.a0-a2), step 2 types an amount on a keypad of its own
+    # (keys key.k0-k9, no text field). Rows and keys normalize to one id each, so both steps
+    # offer Continue and their own instances: the steps offer different choices.
+    def step(n, *body):
+        return [
+            _root("transfer.root"),
+            _el("Send money", bounds=(40, 60, 600, 140)),
+            _el(f"Step {n} of 3", rid="transfer.progress", bounds=(40, 160, 600, 200)),
+            *body,
+            _btn("transfer.continue", "Continue", (0, 2000, 1080, 2100)),
+        ]
+
+    accounts = step(
+        1, *[_btn(f"transfer.account.a{i}", f"EUR Main {i}", (0, 300 + i * 160, 1080, 440 + i * 160)) for i in range(3)]
+    )
+    keys = [_btn(f"transfer.key.k{d}", str(d), (0, 500 + d * 100, 1080, 590 + d * 100)) for d in range(10)]
+    amount = step(2, _el("0.00", rid="transfer.amount", bounds=(0, 300, 1080, 450)), *keys)
+    home = [
+        _root("home.root"),
+        _el("Home", bounds=(40, 60, 600, 140)),
+        _btn("home.send", "Send money", (0, 400, 1080, 500)),
+    ]
+    result = _result(
+        ("home", home),
+        ("accounts", accounts),
+        ("amount", amount),
+        edges=[("home", home[2], "accounts"), ("accounts", accounts[3], "amount")],
+        back=[("amount", "accounts")],
+    )
+    analysis = analyze(result, PKG)
+    assert [g.members for g in analysis.groups] == [["home"], ["accounts"], ["amount"]]
+    assert not any(line.startswith("joined") for line in analysis.report)
+
+
+def test_a_page_with_no_root_of_its_own_pushed_over_a_rooted_list_is_not_a_state_of_the_list():
+    # A JS-stack navigator keeps the list mounted beneath the detail, and only the list carries a
+    # root tag, so the detail takes orders.root as its root and "Orders" as its title. Its own
+    # container spans the screen, and its heading sits over the list's.
+    listing = [
+        _root("orders.root"),
+        _el("Orders", bounds=(40, 60, 600, 140)),
+        _btn("orders.filter", "Filter", (0, 200, 540, 300)),
+        _btn("orders.sort", "Sort", (540, 200, 1080, 300)),
+        *[
+            _btn(f"orders.row.o{n}", f"Order #{n}", (0, 320 + i * 160, 1080, 460 + i * 160))
+            for i, n in enumerate((1042, 1043, 1044))
+        ],
+        _btn("orders.new", "New order", (800, 2050, 1080, 2200)),
+    ]
+    detail = listing + [
+        _el(bounds=FULL, cls="android.view.ViewGroup"),
+        _el("Order #1042", bounds=(40, 60, 600, 140)),
+        _el("Shipped", rid="order.status", bounds=(40, 200, 1040, 260)),
+        _btn("order.track", "Track parcel", (40, 1800, 1040, 1900)),
+        _btn("order.cancel", "Cancel order", (40, 1950, 1040, 2050)),
+    ]
+    home = [
+        _root("home.root"),
+        _el("Home", bounds=(40, 60, 600, 140)),
+        _btn("home.orders", "My orders", (0, 400, 1080, 500)),
+    ]
+    result = _result(
+        ("home", home),
+        ("list", listing),
+        ("detail", detail),
+        edges=[("home", home[2], "list"), ("list", listing[4], "detail")],
+        back=[("detail", "list")],
+    )
+    assert [g.members for g in analyze(result, PKG).groups] == [["home"], ["list"], ["detail"]]
+    # Under one root the rows a list shows are its state, even when they fill the screen.
+    full, empty = _transactions([f"t{i:02d}" for i in range(12)]), _transactions([])
+    assert _partition(analyze(_result(("full", full), ("empty", empty)), PKG)) == {frozenset({"full", "empty"})}
+
+
 # --- M2: an edge between variants ----------------------------------------------------------------
 
 
@@ -371,14 +446,55 @@ def test_a_lazily_loaded_control_joins_through_a_tap():
     assert len(analysis.groups) == 1
 
 
+@pytest.mark.parametrize("variant", ["password-login", "app-bar-title", "email-first-login"])
+def test_a_sign_in_and_its_forgot_password_page_reusing_its_ids_stay_apart(variant):
+    # Both layouts reuse com.x:id/email and com.x:id/submit, so Forgot's ids are a subset of the
+    # sign-in's, and what the sign-in adds (a field, a link) covers little. Neither has a heading
+    # of its own: both titles read "Email", or with an app bar the app's name. The sign-in asks
+    # for a field Forgot does not; an email-first sign-in asks for the same one, but Forgot
+    # explains itself in a sentence the sign-in lacks.
+    top = (
+        [_el("MyBank", bounds=(40, 90, 600, 170))]
+        if variant == "app-bar-title"
+        else [_el(rid="com.x:id/logo", desc="MyBank logo", bounds=(340, 100, 740, 300), cls="android.widget.ImageView")]
+    )
+    email = _field("com.x:id/email", "Email", (40, 400, 1040, 500))
+    password = [] if variant == "email-first-login" else [_field("com.x:id/password", "Password", (40, 550, 1040, 650))]
+    login = [
+        *top,
+        email,
+        *password,
+        _btn("com.x:id/submit", "Log in", (40, 800, 1040, 900)),
+        _btn("com.x:id/forgot", "Forgot password?", (600, 660, 1040, 720)),
+    ]
+    forgot = [
+        *top,
+        _el("Enter the email you signed up with and we will send you a reset link.", bounds=(40, 320, 1040, 390)),
+        email,
+        _btn("com.x:id/submit", "Send reset link", (40, 800, 1040, 900)),
+    ]
+    help_ = [_el("Help centre", bounds=(40, 60, 600, 140)), _btn("com.x:id/call", "Call us", (40, 400, 1040, 500))]
+    result = _result(
+        ("login", login),
+        ("forgot", forgot),
+        ("help", help_),
+        edges=[("login", login[-1], "forgot")],
+        back=[("forgot", "login")],
+    )
+    analysis = analyze(result, PKG)
+    assert [g.members for g in analysis.groups] == [["login"], ["forgot"], ["help"]]
+    assert not any(line.startswith("joined") for line in analysis.report)
+
+
 def test_a_tap_to_a_screen_titled_like_the_control_is_navigation_not_a_state_change():
+    # Home shows no heading: one Cards lacks would keep them apart by itself (M2 needs one state
+    # to be the other plus a few ids), and this pins what the tap alone says.
     home = [
-        _el("Home"),
         _btn("tab.home", "Home", (0, 2000, 540, 2220)),
         _btn("tab.cards", "Cards", (540, 2000, 1080, 2220)),
     ]
-    cards = [_el("Cards"), *home[1:], _btn("cards.add", "Add card")]
-    result = _result(("home", home), ("cards", cards), edges=[("home", home[2], "cards")])
+    cards = [_el("Cards"), *home, _btn("cards.add", "Add card")]
+    result = _result(("home", home), ("cards", cards), edges=[("home", home[1], "cards")])
     states = {fp: _state(screen, PKG, frozenset()) for fp, screen in result.screens.items()}
     assert _links(result, states, frozenset()) == []
     # The same edge through a control that is app chrome (the crawl's tab bar) is navigation too.
@@ -625,7 +741,8 @@ def _idless_login(error=False, typed=""):
 
 
 def test_an_idless_login_before_and_after_a_failed_submit_is_one_screen():
-    before, after = _idless_login(), _idless_login(error=True, typed="user@example.com")
+    # The probe types form_values._invalid_value: "not-an-email" into Email, a masked "1" into Password.
+    before, after = _idless_login(), _idless_login(error=True, typed="not-an-email")
     result = _result(("login", before), ("login_error", after), edges=[("login", before[-1], "login_error", "probe")])
     analysis = analyze(result, PKG)
     assert len(analysis.groups) == 1
@@ -654,6 +771,32 @@ def test_an_idless_probe_that_advances_to_the_next_step_does_not_join_it():
     ]
     result = _result(("step1", step1), ("step2", step2), edges=[("step1", step1[-1], "step2", "probe")])
     assert len(analyze(result, PKG).groups) == 2
+
+
+def test_an_idless_probe_that_advances_to_a_step_with_as_many_fields_does_not_join_it():
+    # Step 2 shows as many fields as step 1 and adds a helper line, so the label shapes are
+    # variants. Its fields show their own hints, which the probe never typed ("not-an-email"
+    # into Email, "1" into Password).
+    def field(hint, y):
+        return _field(text=hint, bounds=(0, y, 1080, y + 100))
+
+    step1 = [
+        _el("Create account", bounds=(0, 150, 1080, 250)),
+        field("Email", 400),
+        field("Password", 550),
+        _btn("", "Next", (0, 1800, 1080, 1900)),
+    ]
+    step2 = [
+        _el("Create account", bounds=(0, 150, 1080, 250)),
+        field("Full name", 400),
+        field("Phone", 550),
+        _el("We will text you a code", bounds=(0, 700, 1080, 760)),
+        _btn("", "Next", (0, 1800, 1080, 1900)),
+    ]
+    result = _result(("step1", step1), ("step2", step2), edges=[("step1", step1[-1], "step2", "probe")])
+    analysis = analyze(result, PKG)
+    assert [g.members for g in analysis.groups] == [["step1"], ["step2"]]
+    assert not any(line.startswith("joined") for line in analysis.report)
 
 
 def test_idless_screens_stay_singletons_as_today():

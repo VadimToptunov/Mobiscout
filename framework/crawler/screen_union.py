@@ -22,6 +22,7 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from typing import Dict, FrozenSet, List, Optional, Set, Tuple
 
+from framework.crawler.form_values import _invalid_value
 from framework.crawler.models import CrawlElement, CrawlResult, CrawlScreen, is_generic_error
 from framework.crawler.to_codegen import (
     _ASSERTABLE_SCORE,
@@ -91,6 +92,8 @@ _M1, _M2, _M3 = "M1", "M2", "M3"
 _RULE_ORDER = {_M1: 0, _M2: 1, _M3: 2}
 # What a form step asks for: a text field or a choice. Two steps of a wizard swap these.
 _FIELDS = ("input", "checkbox", "radio", "switch")
+# What a password field shows in place of what was typed into it.
+_MASK = frozenset("•●*·")
 
 
 def _data_value(text: str) -> bool:
@@ -153,17 +156,17 @@ def _described(own: List[CrawlElement]) -> bool:
 
 
 def _choices(owned: List[CrawlElement]) -> FrozenSet[str]:
-    """The ids of a screen's controls that show no value — a segment, a filter, an onboarding
-    card, a button — and are no instance (``row.*``). A list row shows its item's values (a
-    price, an amount, a date), and which rows a list shows is its state; which choices a screen
-    offers is what it is. Read off every element of the app, chrome too: a selected segment can
-    read like the selected tab (``1``), which is chrome."""
+    """The normalized ids of a screen's controls that show no value — a segment, a filter, an
+    onboarding card, a button, a keypad's keys (``key.*``), a list of accounts to pick from
+    (``account.*``). A list row that shows its item's values (a price, an amount, a date) is
+    the list's state; which choices a screen offers is what it is. Read off every element of
+    the app, chrome too: a selected segment can read like the selected tab (``1``), which is
+    chrome."""
     controls = [e for e in owned if e.clickable and _has_id(e) and not _root_like(e)]
     return frozenset(
         _normalize(c.resource_id)
         for c in controls
-        if not _normalize(c.resource_id).endswith("*")
-        and not any(_data_value(e.text) or _data_value(e.content_desc) for e in owned if e is c or _contains(c, e))
+        if not any(_data_value(e.text) or _data_value(e.content_desc) for e in owned if e is c or _contains(c, e))
     )
 
 
@@ -184,6 +187,23 @@ def _label_shape(own: List[CrawlElement]) -> FrozenSet[Tuple[str, object]]:
             if value and not _data_value(value):
                 shape.add((kind, value))
     return frozenset(shape)
+
+
+def _probe_typed(before: _State, after: _State) -> bool:
+    """Whether each field of an id-less form after a probe shows what it showed before, what the
+    probe types into such a field (``form_values._invalid_value``), nothing, or a mask. Fields
+    are matched by their order. A next step that shows as many fields shows its own hints in
+    them, which the probe never typed."""
+    from framework.crawler.classify import classify
+
+    def inputs(state: _State) -> List[CrawlElement]:
+        return [e for e in state.own if classify(e)[0] == "input"]
+
+    for old, new in zip(inputs(before), inputs(after)):
+        text = (new.text or "").strip()
+        if not (text in ("", (old.text or "").strip(), _invalid_value(old)) or new.password or set(text) <= _MASK):
+            return False
+    return True
 
 
 def _state(screen: CrawlScreen, app_package: str, chrome: Chrome) -> _State:
@@ -230,29 +250,49 @@ def _element_key(e: CrawlElement) -> Tuple[object, ...]:
     return ("label", e.class_name, label) if label else ("box", e.class_name, e.bounds)
 
 
-def _over_part(a: _State, b: _State) -> bool:
+def _over_part(a: _State, b: _State, count_rows: bool = True) -> bool:
     """Whether what one state adds to the other (its new ids, and the texts and containers with
     none) covers part of the screen — an error, a dialog, a sheet, a control loaded late — and
     not most of it: a page pushed over another that keeps the one beneath in its tree adds a whole
     page, and with no root tag nothing else tells the two apart (its first heading is still the
-    one beneath). A short page pushed over it covers little, but puts its own heading over the
-    title of the one beneath, which a dialog, an error or a sheet leaves in view; or it sits in a
-    container of its own that spans the screen, ids or none. A root container spans the window
-    whatever it holds, so what it covers is not counted, nor is a value with no id (a count, an
-    amount): it is the screen's state, not something laid over it."""
+    one beneath). Nor does a root tag when the page pushed over has none of its own: it takes the
+    one beneath as its root. A short page pushed over it covers little, but puts its own heading
+    over the title of the one beneath, which a dialog, an error or a sheet leaves in view; or it
+    sits in a container of its own that spans the screen, ids or none. A root container spans the
+    window whatever it holds, so what it covers is not counted, nor is a value with no id (a
+    count, an amount): it is the screen's state, not something laid over it. Without
+    ``count_rows`` neither are the rows of a list (``row.*``) and what is in them: under one root
+    tag, which rows a list shows is its state, however many fill the screen."""
     small, large = sorted((a, b), key=lambda s: len(s.shape))
     present = {_element_key(e) for e in small.owned}
+    rows = [] if count_rows else [e for e in large.own if _has_id(e) and _normalize(e.resource_id).endswith("*")]
     added = [
         e
         for e in large.own
         if _element_key(e) not in present
         and not _root_like(e)
         and (_has_id(e) or not (_data_value(e.text) or _data_value(e.content_desc)))
+        and not any(e is row or _contains(row, e) for row in rows)
     ]
     if _screen_area(added) * 2 >= _screen_area(list(large.owned)):
         return False
     titles = [e for e in large.owned if small.title and (e.text or "").strip() == small.title and e not in added]
     return not any(_covers(e, title) for e in added for title in titles)
+
+
+def _drops_text(a: _State, b: _State) -> bool:
+    """Whether the state with fewer ids shows a text with no id that the other does not — the
+    other is then not that state plus a few ids, whatever those ids cover: a forgot-password page
+    explains itself in a sentence its sign-in form lacks. A value is the screen's state, and an
+    element with an id is compared by its id (``_variants``)."""
+    small, large = sorted((a, b), key=lambda s: len(s.shape))
+    present = {_element_key(e) for e in large.owned}
+    return any(
+        _element_key(e)[0] == "label"
+        and _element_key(e) not in present
+        and not (_data_value(e.text) or _data_value(e.content_desc))
+        for e in small.own
+    )
 
 
 def _covers(over: CrawlElement, under: CrawlElement) -> bool:
@@ -280,16 +320,19 @@ def _links(result: CrawlResult, states: Dict[str, _State], chrome: Chrome) -> Li
     same way.
 
     * M1 anchor: one tag root (``transactions.root``), their other ids overlap (jaccard
-      >= 0.3), they show the same fields (radios, checkboxes, switches too) and one offers the
-      other's choices (:func:`_choices`) — a list full, empty and searched, never two steps of a
-      wizard that reuse one root and swap them.
+      >= 0.3), they show the same fields (radios, checkboxes, switches too), one offers the
+      other's choices (:func:`_choices`) and what one adds covers part of the screen, rows aside
+      (:func:`_over_part`) — a list full, empty and searched, never two steps of a wizard that
+      reuse one root and swap them, nor a page with no root of its own pushed over the list.
     * M2 edge + variant: a direct probe, tap or back edge, both states' ids describe them
-      (:func:`_described`), and one shape is the other plus a few ids (``_variants``) over part
-      of the screen (:func:`_over_part`) — a root-less form and its error state, a lazily loaded
-      control, a dialog. A tap counts only if it is not navigation (:func:`_is_navigation`).
-    * M3 id-less form: neither has ids, a probe edge links them, they show as many fields and
-      their label shapes are variants — a form with no ids before and after a failed submit; a
-      failed submit shows an error, never a new field."""
+      (:func:`_described`), they show the same fields, and one is the other plus a few ids
+      (``_variants``) over part of the screen (:func:`_over_part`), dropping no text
+      (:func:`_drops_text`) — a root-less form and its error state, a lazily loaded control, a
+      dialog. A tap counts only if it is not navigation (:func:`_is_navigation`).
+    * M3 id-less form: neither has ids, a probe edge links them, they show as many fields, their
+      label shapes are variants and each field shows what the probe left in it
+      (:func:`_probe_typed`) — a form with no ids before and after a failed submit; a failed
+      submit shows an error, never a new field nor a field of its own."""
     fps = sorted(states)
     pairs: Dict[Tuple[str, str], Tuple[str, str]] = {}
 
@@ -305,7 +348,7 @@ def _links(result: CrawlResult, states: Dict[str, _State], chrome: Chrome) -> Li
             if sa.anchor is not None and sa.anchor == sb.anchor and sa.inputs == sb.inputs and nested:
                 rest = frozenset({_normalize(sa.anchor)})
                 overlap = _jaccard(sa.shape - rest, sb.shape - rest)
-                if overlap >= _ANCHOR_JACCARD:
+                if overlap >= _ANCHOR_JACCARD and _over_part(sa, sb, count_rows=False):
                     offer(_M1, a, b, f"same root {sa.anchor} (jaccard {overlap:.2f})")
     edges: List[Tuple[str, str, Optional[CrawlElement], str]] = [
         (t.src, t.dst, t.element, getattr(t, "kind", "tap")) for t in result.transitions
@@ -318,10 +361,11 @@ def _links(result: CrawlResult, states: Dict[str, _State], chrome: Chrome) -> Li
         if kind == "tap" and element is not None and _is_navigation(element, sa, sb, chrome):
             continue
         if sa.shape and sb.shape and _variants(set(sa.shape), set(sb.shape)):
-            if sa.described and sb.described and _over_part(sa, sb):
+            same_form = sa.described and sb.described and sa.inputs == sb.inputs
+            if same_form and _over_part(sa, sb) and not _drops_text(sa, sb):
                 offer(_M2, src, dst, f"{kind} edge, one state is the other plus a few ids")
         elif kind == "probe" and not sa.shape and not sb.shape and sa.labels and sb.labels:
-            if sa.inputs == sb.inputs and _variants(set(sa.labels), set(sb.labels)):
+            if sa.inputs == sb.inputs and _variants(set(sa.labels), set(sb.labels)) and _probe_typed(sa, sb):
                 offer(_M3, src, dst, "id-less form before and after a probe")
     return sorted(
         ((rule, a, b, why) for (a, b), (rule, why) in pairs.items()), key=lambda p: (_RULE_ORDER[p[0]], p[1], p[2])
