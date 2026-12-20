@@ -41,8 +41,8 @@ def _write(tmp_path, rel, code):
     return path
 
 
-def _keys(path):
-    return [f for f in CryptoAnalyzer().analyze(path) if f.vulnerability_type == VulnerabilityType.HARDCODED_KEY]
+def _keys(path, root=None):
+    return [f for f in CryptoAnalyzer().analyze(path, root) if f.vulnerability_type == VulnerabilityType.HARDCODED_KEY]
 
 
 # --------------------------------------------------------------------------- SAST hardcoded_key
@@ -111,7 +111,7 @@ def test_a_secret_named_setting_constant_is_low_possible(tmp_path, line):
     ],
 )
 def test_keys_in_test_code_are_low(tmp_path, rel, line):
-    keys = _keys(_write(tmp_path, rel, line + "\n"))
+    keys = _keys(_write(tmp_path, rel, line + "\n"), tmp_path)
     assert [(f.severity, f.title) for f in keys] == [(Severity.LOW, "Hardcoded key in test code")]
 
 
@@ -182,7 +182,11 @@ def test_names_a_setting_reads_camel_case(line, setting):
         ("Modules/Account/Tests/AccountTests/X.swift", True),
         ("app/src/test/java/a/B.java", True),
         ("app/src/androidTest/java/a/B.kt", True),
-        ("lib/FooTest.java", True),
+        ("lib/FooTests.swift", True),
+        # Production names with a singular Test / Spec suffix.
+        ("ABTest/Crypto.swift", False),
+        ("Feature/EncryptionSpec.kt", False),
+        ("app/src/main/java/com/x/net/SpeedTest.kt", False),
         ("lib/test_foo.py", True),
         ("app/src/main/java/a/Contest.java", False),
         ("app/src/main/res/xml/prefs.xml", False),
@@ -253,7 +257,7 @@ def test_a_real_password_literal_is_still_high(tmp_path, line):
 
 def test_a_password_in_test_code_is_low(tmp_path):
     src = _write(tmp_path, "src/test/java/a/DownloadRequestBuilderTest.java", 'String password = "Xk9#mP2vLq7z";\n')
-    assert [(s.title, s.risk_level) for s in HardcodedSecretsScanner().scan_file(src)] == [
+    assert [(s.title, s.risk_level) for s in HardcodedSecretsScanner().scan_file(src, tmp_path)] == [
         ("Password in Code in test code", RiskLevel.LOW)
     ]
 
@@ -275,3 +279,119 @@ def test_apk_password_is_located_at_its_entry_and_sdk_text_is_not_a_password(tmp
     secrets = [f for f in AndroidSecurityScanner().scan(apk) if f.title == "Hardcoded Password"]
     assert [(f.location, f.severity.value) for f in secrets] == [("classes2.dex", "critical")]
     assert "classes2.dex" in secrets[0].description
+
+
+# --------------------------------------------------------------------------- review regressions
+
+# PEM body lines and an Azure-style base64 shared key, assembled at runtime (none is a real key).
+_PEM_LINE = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC" + "BKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj"
+_BEGIN, _END = "-----BEGIN ", "-----END "
+_B64_KEY = "10JNCeFdAkxYSPI9H6b3Nh1/YY0VMucOIOKmZo3n9H6EZ+" + "VG1T7I4qEle9slbJs+T7tJgUbvcDDL+VNyUtzOrQ=="
+
+
+@pytest.mark.parametrize(
+    "filename, content",
+    [
+        # A Google service-account JSON: the PEM sits in one string with \n escapes.
+        (
+            "service-account.json",
+            '{\n  "type": "service_account",\n  "private_key": "%sPRIVATE KEY-----\\n%s\\n%s\\n%sPRIVATE KEY-----\\n",\n'
+            '  "client_email": "x@y.iam.gserviceaccount.com"\n}\n' % (_BEGIN, _PEM_LINE, _PEM_LINE, _END),
+        ),
+        (
+            "Keys.kt",
+            'const val PEM = "%sRSA PRIVATE KEY-----\\n%s%s\\n%sRSA PRIVATE KEY-----"\n'
+            % (_BEGIN, _PEM_LINE, _PEM_LINE, _END),
+        ),
+    ],
+)
+def test_a_pem_private_key_in_an_escaped_string_is_critical(filename, content):
+    found = {(s.title, s.risk_level) for s in HardcodedSecretsScanner().scan_content(content, filename)}
+    assert ("Hardcoded RSA Private Key Detected", RiskLevel.CRITICAL) in found
+
+
+def test_a_labelled_base64_api_key_is_not_a_blob_window():
+    found = HardcodedSecretsScanner().scan_content(f'const val API_KEY = "{_B64_KEY}"\n', "Config.kt")
+    assert [(s.title, s.risk_level) for s in found] == [("Hardcoded Generic API Key Detected", RiskLevel.HIGH)]
+
+
+@pytest.mark.parametrize(
+    "name, line",
+    [
+        # OWASP MSTG / InsecureBankv2 shapes: a key-named variable holding an AES-length literal.
+        ("CryptoClass.java", 'String key = "This is the super secret key 123";'),
+        ("Crypto.java", 'private static final String KEY = "MySecretKey12345";'),
+        ("Crypto.kt", 'val key = "1234567890123456"'),
+        ("Crypto.java", 'private static final String key = "abcdefgh12345678";'),
+        ("Api.kt", 'val masterKey = "x9$Kq!2#Lm%8vB:7"'),
+        ("Crypto.swift", 'let key = "deadbeefcafebabe"'),
+    ],
+)
+def test_a_raw_cipher_key_under_a_plain_key_name_is_critical(tmp_path, name, line):
+    assert [f.severity for f in _keys(_write(tmp_path, name, line + "\n"))] == [Severity.CRITICAL]
+
+
+@pytest.mark.parametrize("value", ["selectedLanguage", "dark_theme_cfg_1", "Enter your email", "item-${id}-detail"])
+def test_aes_length_names_and_messages_are_not_raw_cipher_keys(value):
+    assert not patterns.is_raw_cipher_key(value)
+
+
+def _project_under_a_tests_dir(tmp_path):
+    root = tmp_path / "tests" / "MyApp"
+    _write(
+        root,
+        "app/src/main/java/com/ex/Crypto.kt",
+        f"""
+        private const val ENCRYPTION_KEY = "q8Zr2Lp0Xv7Nw3Ks9Tb4Yc6Hm1"
+        private const val STRIPE = "{"sk_" + "live_" + "4eC39HqLyjWDarjtT1zdp7dc"}"
+        """,
+    )
+    return root
+
+
+def test_a_project_checked_out_under_a_tests_dir_is_not_test_code_for_sast(tmp_path):
+    from framework.security.sast.analyzer import SASTAnalyzer
+
+    root = _project_under_a_tests_dir(tmp_path)
+    keys = [f for f in SASTAnalyzer().analyze(root).findings if f.vulnerability_type == VulnerabilityType.HARDCODED_KEY]
+    assert keys and {f.severity for f in keys} == {Severity.CRITICAL}
+    # A single file named explicitly is judged by its own name.
+    single = SASTAnalyzer().analyze(root / "app/src/main/java/com/ex/Crypto.kt").findings
+    assert {f.severity for f in single if f.vulnerability_type == VulnerabilityType.HARDCODED_KEY} == {
+        Severity.CRITICAL
+    }
+
+
+def test_a_project_checked_out_under_a_tests_dir_is_not_test_code_for_secrets(tmp_path):
+    found = HardcodedSecretsScanner().scan_directory(_project_under_a_tests_dir(tmp_path))
+    assert ("Hardcoded Stripe API Key Detected", RiskLevel.CRITICAL) in {(s.title, s.risk_level) for s in found}
+
+
+@pytest.mark.parametrize(
+    "rel", ["ABTest/Crypto.swift", "Feature/EncryptionSpec.kt", "app/src/main/java/com/x/net/SpeedTest.kt"]
+)
+def test_production_names_ending_in_test_or_spec_are_not_test_code(tmp_path, rel):
+    path = _write(tmp_path, rel, 'val encryptionKey = "q8Zr2Lp0Xv7Nw3Ks9Tb4Yc6Hm1"\n')
+    assert {f.severity for f in _keys(path, tmp_path)} == {Severity.CRITICAL}
+
+
+@pytest.mark.parametrize(
+    "name, code",
+    [
+        ("Db.kt", 'private const val DB_PASSWORD =\n    "Tr0ub4dor&3-horse-battery"\n'),
+        ("Db.java", 'private static final String ADMIN_PASSWORD =\n        "Tr0ub4dor&3-horse-battery";\n'),
+    ],
+)
+def test_a_password_wrapped_onto_the_next_line_is_high(name, code):
+    found = HardcodedSecretsScanner().scan_content(code, name)
+    assert [(s.title, s.risk_level) for s in found] == [("Hardcoded Password in Code Detected", RiskLevel.HIGH)]
+
+
+def test_apk_password_after_an_earlier_constant_on_a_minified_line_is_found(tmp_path):
+    apk = tmp_path / "app.apk"
+    with zipfile.ZipFile(apk, "w") as z:
+        z.writestr("AndroidManifest.xml", b"\x00")
+        z.writestr("classes.dex", b"\x00")
+        z.writestr("assets/www/main.js", b'var LOGIN="login",cfg={user:"admin",password:"Hunter2Hunter2!"};')
+    secrets = [f for f in AndroidSecurityScanner().scan(apk) if f.title == "Hardcoded Password"]
+    assert [(f.location, f.severity.value) for f in secrets] == [("assets/www/main.js", "critical")]

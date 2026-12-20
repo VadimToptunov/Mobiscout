@@ -68,11 +68,16 @@ def _zip_strings(archive: Path, want: Callable[[str], bool]) -> str:
 def _is_hardcoded_value(text: str, match: "re.Match[str]") -> bool:
     """Whether a secret-pattern ``match`` in extracted ``text`` is a hardcoded value: not on a
     comment line (SDK doc text such as ``/// ..usePrivateKey(key, password: 'dartdart')``) and
-    not a constant naming the field (a ``newPassword`` constant holding the string newPassword)."""
+    not a constant naming the field (a ``newPassword`` constant holding the string newPassword).
+    The constant judged is the matched one, from the start of its identifier: a minified bundle
+    holds many assignments on one line (``var LOGIN="login",cfg={password:"..."}``)."""
     start = text.rfind("\n", 0, match.start()) + 1
     end = text.find("\n", match.end())
     line = text[start : end if end != -1 else len(text)].strip()
-    return not line.startswith(("//", "/*", "*", "#")) and not patterns.names_a_setting(line)
+    ident = match.start()
+    while ident > start and (text[ident - 1].isalnum() or text[ident - 1] in "_$"):
+        ident -= 1
+    return not line.startswith(("//", "/*", "*", "#")) and not patterns.names_a_setting(text[ident : match.end()])
 
 
 class SecurityCheckCategory(Enum):

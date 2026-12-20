@@ -3,7 +3,7 @@
 import logging
 import re
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from framework.security import patterns
 from framework.security.sast._scan import regex_hits
@@ -95,14 +95,13 @@ class CryptoAnalyzer:
             cls._patterns, cls._algo_meta = pats, meta
         return pats, meta
 
-    def _findings(self, file_path: str, content: str, hits: Dict[int, set]) -> List[SASTFinding]:
+    def _findings(self, file_path: str, content: str, hits: Dict[int, set], in_test: bool) -> List[SASTFinding]:
         """Build findings for one file from its precomputed regex hits (``{line: {rule_idx}}``)
         plus the inline case-insensitive substring insecure-random check. The emission order is
         identical to the per-line scan: weak-algorithm, then insecure-random, then hardcoded-key,
         in line order — so the batched path yields exactly the same findings as ``analyze``."""
         _pats, meta = self._rules()
         n_algo = len(meta)
-        in_test = patterns.is_test_path(file_path)
         findings: List[SASTFinding] = []
         for i, line in enumerate(content.splitlines(), 1):
             line_hits = hits.get(i, ())
@@ -164,7 +163,8 @@ class CryptoAnalyzer:
         (the most severe wins); ``None`` when no assignment on the line holds a key:
 
         - ``google``: an AIza Google API key (public by design);
-        - ``key``: the value looks like key material (``patterns.looks_like_key_material``), or a
+        - ``key``: the value looks like key material (``patterns.looks_like_key_material``) or a raw
+          cipher key (``patterns.is_raw_cipher_key``: ``key = "MySecretKey12345"``), or a
           word-like value under an identifier that names a secret (a ``DB_PASSWORD`` holding
           correct-horse: a real password can be words);
         - ``setting``: the identifier names a secret but the constant names a stored setting
@@ -180,7 +180,7 @@ class CryptoAnalyzer:
                 continue
             if patterns.is_google_api_key(value):
                 kinds.append("google")
-            elif patterns.looks_like_key_material(value):
+            elif patterns.looks_like_key_material(value) or patterns.is_raw_cipher_key(value):
                 kinds.append("test" if in_test else "key")
             elif not patterns.names_a_secret(name):
                 continue
@@ -260,22 +260,25 @@ class CryptoAnalyzer:
             owasp_category="M10: Insufficient Cryptography",
         )
 
-    def analyze(self, file_path: Path) -> List[SASTFinding]:
-        """Analyze one file for cryptographic weaknesses."""
+    def analyze(self, file_path: Path, root: Optional[Path] = None) -> List[SASTFinding]:
+        """Analyze one file for cryptographic weaknesses. Whether it is test code is judged on its
+        path below ``root`` (the scanned directory; by default, its file name)."""
         try:
             content = file_path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as e:
             logger.debug("SAST crypto: skipped %s: %s", file_path, e)
             return []
         hits = regex_hits([content], self._rules()[0], True)[0]
-        return self._findings(str(file_path), content, hits)
+        return self._findings(
+            str(file_path), content, hits, patterns.is_test_path(patterns.path_below(file_path, root))
+        )
 
-    def analyze_files(self, files: List["tuple[Path, str]"]) -> List[SASTFinding]:
+    def analyze_files(self, files: List["tuple[Path, str]"], root: Optional[Path] = None) -> List[SASTFinding]:
         """Batch many ``(path, content)`` through ONE native.scan_lines call (RegexSet, parallel
         over files); identical findings to calling :meth:`analyze` on each, but one pass total."""
         contents = [content for _path, content in files]
         per_file = regex_hits(contents, self._rules()[0], True)
         out: List[SASTFinding] = []
         for (path, content), hits in zip(files, per_file):
-            out.extend(self._findings(str(path), content, hits))
+            out.extend(self._findings(str(path), content, hits, patterns.is_test_path(patterns.path_below(path, root))))
         return out

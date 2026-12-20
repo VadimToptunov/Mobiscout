@@ -21,7 +21,8 @@ construction and category names, they simply source the regex text from here.
 
 import math
 import re
-from typing import Dict, List, Tuple
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
 # --------------------------------------------------------------------------- #
 # Atomic patterns — shared across multiple callers (identical text collapsed).
@@ -192,12 +193,12 @@ ADVANCED_SECRET_SPECS: List[Tuple[str, str, str, float]] = [
         "CRITICAL",
         3.0,
     ),
-    # Passwords. The separator stays on the label's line and the value is one quoted literal:
-    # the old ``["'\s:=]+["'][^"']{8,}`` read ``password = ""`` as the opening quote, the closing
-    # quote, then the next line(s) up to some later quote.
+    # Passwords. The value is one quoted single-line literal (it may be wrapped onto the next line
+    # after ``=``): the old ``["'\s:=]+["'][^"']{8,}`` read ``password = ""`` as the opening quote,
+    # the closing quote, then the next line(s) up to some later quote.
     (
         "Password in Code",
-        r'(?i)(?:password|passwd|pwd)["\']?[ \t]*(?::|==?)[ \t]*@?["\'][^"\'\n]{8,}["\']',
+        r'(?i)(?:password|passwd|pwd)["\']?[ \t]*(?::|==?)\s*@?["\'][^"\'\n]{8,}["\']',
         "HIGH",
         3.0,
     ),
@@ -322,9 +323,11 @@ _SECRET_WORDS = (
 )
 _SHORT_SECRET_WORDS = {"pwd", "aes", "des", "rsa", "crypto"}
 # Test sources: ``src/test/``, ``src/androidTest/``, SwiftPM ``Tests/``, ``FooTests/``, ``__tests__/``;
-# ``FooTest.java``, ``FooTests.swift``, ``FooSpec.kt``, ``test_foo.py``, ``foo_test.go``.
-_TEST_DIR = re.compile(r"(?:^|/)(?:tests?|androidTest\w*|__tests__|spec|\w*Tests?)/")
-_TEST_FILE = re.compile(r"(?:^|/)(?:\w*(?:Tests?|Spec)|test_\w+|\w+_test)\.\w+$")
+# ``FooTests.swift``, ``test_foo.py``, ``foo_test.go``. A singular ``Test`` / ``Spec`` suffix is a
+# production name too (an ``ABTest/`` feature folder, ``SpeedTest.kt``, ``EncryptionSpec.kt``): a JUnit
+# ``FooTest.java`` is test code by its ``src/test/`` source set, not by its name.
+_TEST_DIR = re.compile(r"(?:^|/)(?:tests?|\w*Tests|androidTest\w*|__tests__|spec)/")
+_TEST_FILE = re.compile(r"(?:^|/)(?:\w+Tests|test_\w+|\w+_test)\.\w+$")
 
 
 def shannon_entropy(value: str) -> float:
@@ -357,6 +360,31 @@ def is_name_like(value: str) -> bool:
     return not letters or sum(map(len, letters)) / len(letters) >= 3
 
 
+# A raw cipher key written as a string literal (``SecretKeySpec(KEY.getBytes(), "AES")``): an AES-128/
+# 192/256 key is 16/24/32 characters, words or not (``"MySecretKey12345"``, ``"1234567890123456"``).
+_CIPHER_KEY_LENGTHS = (16, 24, 32)
+_HEX_KEY = re.compile(r"(?:[0-9a-fA-F]{2}){8,}")
+# A template is a name, not a key: ``"topic-$topicId"``, ``"item-${id}"``, ``"\\(id)"``, ``"%@"``.
+_TEMPLATE = re.compile(r"\$\{|\$[a-z_]|\\\(|%[@sdif]|\{\w*\}")
+
+
+def is_raw_cipher_key(value: str) -> bool:
+    """Whether ``value`` reads as a raw cipher key even though it is not random (OWASP MSTG /
+    InsecureBankv2 ``key = "This is the super secret key 123"``): a hex string of 16+ digits, or an
+    AES-length literal that is not a template, a plain name (``selectedLanguage``,
+    ``dark_theme_cfg_1``) or a message (one with spaces is a key only if it names a secret)."""
+    if _TEMPLATE.search(value):
+        return False
+    if _HEX_KEY.fullmatch(value):
+        return True
+    if len(value) not in _CIPHER_KEY_LENGTHS:
+        return False
+    if any(c.isspace() for c in value):
+        return names_a_secret(value)
+    plain_name = is_name_like(value) and (not any(c.isdigit() for c in value) or bool(_NAME_SEPARATOR.search(value)))
+    return not plain_name
+
+
 def looks_like_key_material(value: str) -> bool:
     """Whether a quoted value looks like a key / secret: one unbroken run of key characters (no
     whitespace, interpolation, format specifiers or URL), not all digits, not a name, high entropy."""
@@ -386,9 +414,19 @@ def assignments(text: str) -> List[Tuple[str, str]]:
 
 
 def is_test_path(path: str) -> bool:
-    """Whether ``path`` is test code (a test source set / directory, or a test-named file)."""
+    """Whether ``path`` is test code (a test source set / directory, or a test-named file). Pass the
+    path below the scan root (``path_below``): the directories above it are not the project's."""
     posix = path.replace("\\", "/")
     return bool(_TEST_DIR.search(posix) or _TEST_FILE.search(posix))
+
+
+def path_below(path: Path, root: Optional[Path]) -> str:
+    """``path`` relative to the scan ``root`` (its file name when there is no root, or it is not
+    below it), so a checkout under ``~/tests/`` or ``~/work/UITests/`` is not judged test code."""
+    try:
+        return path.relative_to(root).as_posix() if root is not None else path.name
+    except ValueError:
+        return path.name
 
 
 def is_google_api_key(value: str) -> bool:
