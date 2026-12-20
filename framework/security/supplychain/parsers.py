@@ -2,9 +2,12 @@
 
 import json
 import logging
+import os
 import re
+import tomllib
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List
+from typing import Any, Dict, List, Optional, Tuple
 
 from framework.security.supplychain.base import (
     DependencyType,
@@ -216,11 +219,73 @@ class JavaScriptDependencyParser:
         return dependencies
 
 
+# Configurations that put a module on a classpath: the standard ones, annotation
+# processors (kapt/ksp), and their variant/flavour/test forms (debugImplementation,
+# prodImplementation, testDemoImplementation, kspTest, playApi, ...).
+_GRADLE_CONFIGURATION = re.compile(
+    r"(?:implementation|api|compile|compileOnly|runtimeOnly|classpath|annotationProcessor|lintChecks"
+    r"|coreLibraryDesugaring|kapt\w*|ksp\w*"
+    r"|[a-z]\w*(?:Implementation|Api|Compile|CompileOnly|RuntimeOnly|AnnotationProcessor))"
+)
+
+# One dependency declaration. The configuration is a Groovy command
+# (``implementation 'g:a:v'``), a Kotlin DSL call (``implementation("g:a:v")``), the
+# quoted form convention plugins use (``"implementation"(...)``) or ``add("ksp", ...)``.
+# The notation is a string literal, a catalog accessor (``libs.x.y``,
+# ``libs.bundles.z``) or ``libs.findLibrary("x")``, optionally wrapped in
+# ``platform(...)`` / ``enforcedPlatform(...)`` (a BOM).
+_GRADLE_DECLARATION = re.compile(
+    r"""(?:\badd\(\s*["'](?P<added>\w+)["']\s*,\s*"""
+    r"""|(?<![\w.])["']?(?P<config>[A-Za-z]\w*)["']?(?:[ \t]*\(\s*|[ \t]+))"""
+    r"""(?:(?P<platform>platform|enforcedPlatform)\s*\(\s*)?"""
+    r"""(?P<ref>"[^"\n]*"|'[^'\n]*'|\w+\.find(?:Library|Bundle)\(\s*"[^"]+"\s*\)|\w+(?:\.\w+)+)"""
+)
+
+# ``name = "value"`` / ``ext.name = '...'`` / ``val name = "..."`` - the variables a
+# ``"g:a:$name"`` literal may interpolate.
+_GRADLE_VARIABLE = re.compile(
+    r"""^[ \t]*(?:ext\.|def[ \t]+|(?:const[ \t]+)?val[ \t]+|var[ \t]+)?(\w+)[ \t]*=[ \t]*["']([^"'$\n]*)["']""",
+    re.MULTILINE,
+)
+_GRADLE_INTERPOLATION = re.compile(r"\$\{([\w.]+)\}|\$(\w+)")
+_GRADLE_COORDINATE = re.compile(r"[\w.\-]+")
+
+# Directories that hold build outputs or vendored code, never the project's own build files.
+_GRADLE_SKIP_DIRS = {"build", ".gradle", ".git", "node_modules", ".idea"}
+# Convention plugins (buildSrc / build-logic) declare dependencies in plain Kotlin/Groovy
+# sources, e.g. ``"implementation"(libs.findLibrary("hilt.android").get())``.
+_GRADLE_CONVENTION_DIRS = {"buildSrc", "build-logic"}
+
+
+def _catalog_key(alias: str) -> str:
+    """Gradle maps ``-``, ``_`` and ``.`` in a catalog alias to the same accessor separator."""
+    return re.sub(r"[-_.]", ".", alias).lower()
+
+
+@dataclass
+class GradleCatalog:
+    """One Gradle version catalog (``gradle/<name>.versions.toml``), keyed by accessor."""
+
+    libraries: Dict[str, Tuple[str, str]] = field(default_factory=dict)  # key -> ("group:name", version or "")
+    bundles: Dict[str, List[str]] = field(default_factory=dict)  # key -> library keys
+
+
+@dataclass
+class GradleScan:
+    """What the Gradle side of a project scan read and resolved."""
+
+    dependencies: List[Dependency] = field(default_factory=list)
+    files_read: List[Path] = field(default_factory=list)
+    unresolved: List[str] = field(default_factory=list)  # "<file>: <reference>" not resolved to a module
+
+
 class GradleDependencyParser:
     """
     Gradle Dependency Parser
 
-    Parses build.gradle and build.gradle.kts
+    Parses Groovy (build.gradle, *.gradle) and Kotlin DSL (build.gradle.kts) build files,
+    resolving version-catalog references (``libs.x``, ``libs.bundles.x``) against
+    ``gradle/*.versions.toml``.
     """
 
     # Known Java/Android vulnerabilities (simplified)
@@ -236,40 +301,207 @@ class GradleDependencyParser:
         ],
     }
 
-    def parse_build_gradle(self, gradle_path: Path) -> List[Dependency]:
-        """Parse build.gradle"""
-        dependencies: List[Dependency] = []
+    def parse_version_catalog(self, catalog_path: Path) -> GradleCatalog:
+        """Parse a ``*.versions.toml`` version catalog ([versions], [libraries], [bundles])."""
+        catalog = GradleCatalog()
+        try:
+            with open(catalog_path, "rb") as f:
+                data = tomllib.load(f)
+        except (OSError, tomllib.TOMLDecodeError) as e:
+            logger.debug("supply-chain: could not parse %s: %s", catalog_path, e)
+            return catalog
 
+        versions = data.get("versions", {})
+
+        def version_of(spec: Any) -> str:
+            # "1.0" | {ref = "x"} | {strictly/require/prefer = "1.0"}; "" when none is given.
+            if isinstance(spec, str):
+                return spec
+            if not isinstance(spec, dict):
+                return ""
+            if "ref" in spec:
+                return version_of(versions.get(spec["ref"]))
+            return next((spec[k] for k in ("strictly", "require", "prefer") if isinstance(spec.get(k), str)), "")
+
+        for alias, spec in data.get("libraries", {}).items():
+            if isinstance(spec, str):  # "group:name:version" or "group:name"
+                group, _, rest = spec.partition(":")
+                name, _, version = rest.partition(":")
+            elif isinstance(spec, dict):
+                group, _, name = str(spec.get("module", "")).partition(":")
+                group, name = (group, name) if name else (spec.get("group", ""), spec.get("name", ""))
+                version = version_of(spec.get("version"))
+            else:
+                continue
+            if group and name:
+                catalog.libraries[_catalog_key(alias)] = (f"{group}:{name}", version)
+
+        for alias, members in data.get("bundles", {}).items():
+            if isinstance(members, list):
+                catalog.bundles[_catalog_key(alias)] = [_catalog_key(str(m)) for m in members]
+        return catalog
+
+    def parse_build_gradle(
+        self,
+        gradle_path: Path,
+        catalogs: Optional[Dict[str, GradleCatalog]] = None,
+        variables: Optional[Dict[str, str]] = None,
+    ) -> List[Dependency]:
+        """Parse one Gradle build file (Groovy or Kotlin DSL)."""
+        return self._parse_file(gradle_path, catalogs or {}, variables or {})[0]
+
+    def scan_project(self, root: Path) -> GradleScan:
+        """Parse every Gradle build file under ``root`` with the version catalogs it can see.
+
+        A dependency declared in several modules is reported once; it counts as a dev
+        dependency only if every declaration is a test configuration.
+        """
+        scan = GradleScan()
+        files = self._build_files(root)
+        if not files:
+            return scan
+        catalog_cache: Dict[Path, Dict[str, GradleCatalog]] = {}
+        variable_cache: Dict[Path, Dict[str, str]] = {}
+        merged: Dict[Tuple[str, str, bool], Dependency] = {}
+        for path in files:
+            catalogs = self._catalogs_for(path.parent, catalog_cache, scan.files_read)
+            deps, unresolved = self._parse_file(path, catalogs, self._variables_for(path, root, variable_cache))
+            scan.files_read.append(path)
+            scan.unresolved.extend(f"{path.relative_to(root)}: {ref}" for ref in unresolved)
+            for dep in deps:
+                key = (dep.name, dep.version, dep.bom)
+                if key in merged:
+                    merged[key].dev_dependency = merged[key].dev_dependency and dep.dev_dependency
+                else:
+                    merged[key] = dep
+        scan.dependencies = list(merged.values())
+        return scan
+
+    @staticmethod
+    def _build_files(root: Path) -> List[Path]:
+        """Gradle scripts under ``root`` plus convention-plugin sources, minus build outputs."""
+        found = []
+        for directory, subdirs, names in os.walk(root):
+            subdirs[:] = [d for d in subdirs if d not in _GRADLE_SKIP_DIRS]  # never descend into build outputs
+            in_convention = bool(_GRADLE_CONVENTION_DIRS.intersection(Path(directory).relative_to(root).parts))
+            for name in names:
+                is_script = name.endswith((".gradle", ".gradle.kts")) and not name.startswith("settings.")
+                if is_script or (in_convention and name.endswith((".kt", ".groovy"))):
+                    found.append(Path(directory) / name)
+        return sorted(found)
+
+    def _catalogs_for(
+        self, directory: Path, cache: Dict[Path, Dict[str, GradleCatalog]], files_read: List[Path]
+    ) -> Dict[str, GradleCatalog]:
+        """The catalogs in the nearest ``gradle/`` folder at or above ``directory`` (as Gradle names them)."""
+        for candidate in (directory, *directory.parents):
+            if candidate in cache:
+                return cache[candidate]
+            tomls = sorted((candidate / "gradle").glob("*.versions.toml"))
+            if tomls:
+                files_read.extend(tomls)
+                cache[candidate] = {t.name.removesuffix(".versions.toml"): self.parse_version_catalog(t) for t in tomls}
+                return cache[candidate]
+        return {}
+
+    @staticmethod
+    def _variables_for(path: Path, root: Path, cache: Dict[Path, Dict[str, str]]) -> Dict[str, str]:
+        """Simple string variables of this file, falling back to the build scripts above it (root ``ext``)."""
+        variables: Dict[str, str] = {}
+        ancestors = [d for d in (path.parent, *path.parent.parents) if d == root or root in d.parents]
+        for directory in reversed(ancestors):
+            if directory not in cache:
+                cache[directory] = {}
+                for name in ("build.gradle", "build.gradle.kts"):
+                    try:
+                        cache[directory].update(_GRADLE_VARIABLE.findall((directory / name).read_text("utf-8")))
+                    except (OSError, UnicodeDecodeError):
+                        continue
+            variables.update(cache[directory])
+        try:
+            variables.update(_GRADLE_VARIABLE.findall(path.read_text(encoding="utf-8")))
+        except (OSError, UnicodeDecodeError):
+            pass
+        return variables
+
+    def _parse_file(
+        self, gradle_path: Path, catalogs: Dict[str, GradleCatalog], variables: Dict[str, str]
+    ) -> Tuple[List[Dependency], List[str]]:
+        """Dependencies declared in one file, and the references in it that could not be resolved."""
+        dependencies: List[Dependency] = []
+        unresolved: List[str] = []
         try:
             content = gradle_path.read_text(encoding="utf-8")
-
-            # Match implementation/api/compile declarations
-            patterns = [
-                r'implementation\s*["\']([^:]+):([^:]+):([^"\']+)["\']',
-                r'api\s*["\']([^:]+):([^:]+):([^"\']+)["\']',
-                r'compile\s*["\']([^:]+):([^:]+):([^"\']+)["\']',
-                r'testImplementation\s*["\']([^:]+):([^:]+):([^"\']+)["\']',
-            ]
-
-            for pattern in patterns:
-                for match in re.finditer(pattern, content):
-                    group = match.group(1)
-                    artifact = match.group(2)
-                    version = match.group(3)
-
-                    dependencies.append(
-                        Dependency(
-                            name=f"{group}:{artifact}",
-                            version=version,
-                            dep_type=DependencyType.GRADLE,
-                            dev_dependency="test" in pattern.lower(),
-                        )
-                    )
-
-        except OSError as e:
+        except (OSError, UnicodeDecodeError) as e:
             logger.debug("supply-chain: could not read %s: %s", gradle_path, e)
+            return dependencies, unresolved
 
-        return dependencies
+        # Drop whole-line // comments (a commented-out dependency is not declared).
+        content = "\n".join("" if line.lstrip().startswith("//") else line for line in content.splitlines())
+        for match in _GRADLE_DECLARATION.finditer(content):
+            config = match.group("added") or match.group("config")
+            if not _GRADLE_CONFIGURATION.fullmatch(config):
+                continue
+            dev = config.startswith("test") or "Test" in config
+            bom = match.group("platform") is not None
+            ref = match.group("ref")
+            if ref[0] in "\"'":
+                coordinates = self._literal(ref[1:-1], variables, unresolved)
+            else:
+                coordinates = self._catalog_entries(ref, catalogs, unresolved)
+            for name, version in coordinates:
+                dependencies.append(
+                    Dependency(
+                        name=name,
+                        version=version,
+                        dep_type=DependencyType.GRADLE,
+                        dev_dependency=dev,
+                        bom=bom,
+                    )
+                )
+        return dependencies, unresolved
+
+    @staticmethod
+    def _literal(notation: str, variables: Dict[str, str], unresolved: List[str]) -> List[Tuple[str, str]]:
+        """``group:name[:version[:classifier]][@ext]`` -> [(group:name, version)]; [] if not a coordinate."""
+        parts = notation.split("@")[0].split(":")
+        if len(parts) < 2 or not all(_GRADLE_COORDINATE.fullmatch(p) for p in parts[:2]):
+            return []
+        name = f"{parts[0]}:{parts[1]}"
+        raw_version = parts[2] if len(parts) > 2 else ""
+        version = _GRADLE_INTERPOLATION.sub(
+            lambda m: variables.get((m.group(1) or m.group(2)).split(".")[-1], m.group(0)), raw_version
+        )
+        if "$" in version:
+            # An unresolved "$var" is not a version: keep the module, leave the version unknown.
+            unresolved.append(f"version {raw_version} of {name}")
+            version = ""
+        return [(name, version)]
+
+    @staticmethod
+    def _catalog_entries(ref: str, catalogs: Dict[str, GradleCatalog], unresolved: List[str]) -> List[Tuple[str, str]]:
+        """Resolve ``libs.a.b`` / ``libs.bundles.x`` / ``libs.findLibrary("a-b")`` to catalog modules."""
+        catalog_name, _, path = ref.partition(".")
+        if catalog_name not in catalogs and catalog_name != "libs":
+            return []  # projects.core.data, rootProject.ext.x, ...: not a catalog reference
+        found = re.fullmatch(r'find(Library|Bundle)\(\s*"([^"]+)"\s*\)', path)
+        if found:
+            is_bundle, key = found.group(1) == "Bundle", _catalog_key(found.group(2))
+        else:
+            segments = [s for s in path.split(".") if s not in ("get", "asProvider")]
+            if segments[:1] in (["plugins"], ["versions"]):
+                return []  # a plugin or version alias, not a library
+            is_bundle = segments[:1] == ["bundles"]
+            key = ".".join(segments[1:] if is_bundle else segments).lower()
+        catalog = catalogs.get(catalog_name)
+        if catalog is None:
+            unresolved.append(f"{ref} (no gradle/{catalog_name}.versions.toml found)")
+            return []
+        keys = catalog.bundles.get(key, []) if is_bundle else [key]
+        entries = [catalog.libraries[k] for k in keys if k in catalog.libraries]
+        if not entries:
+            unresolved.append(ref)
+        return entries
 
 
 class CocoaPodsDependencyParser:

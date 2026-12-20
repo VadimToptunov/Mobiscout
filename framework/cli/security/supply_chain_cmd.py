@@ -11,7 +11,14 @@ import click
 from rich.panel import Panel
 from rich.table import Table
 
-from framework.security.supply_chain import SupplyChainAnalyzer
+from framework.security.supply_chain import (
+    CocoaPodsDependencyParser,
+    GradleDependencyParser,
+    JavaScriptDependencyParser,
+    PythonDependencyParser,
+    SupplyChainAnalyzer,
+    SupplyChainResult,
+)
 from framework.cli.rich_output import output_format, write_report
 from framework.cli.security.base import (
     security,
@@ -20,6 +27,26 @@ from framework.cli.security.base import (
     create_progress_context,
     exit_with_severity,
 )
+
+_PARSERS = (PythonDependencyParser, JavaScriptDependencyParser, GradleDependencyParser, CocoaPodsDependencyParser)
+
+
+def _print_inventory_notes(result: SupplyChainResult, check_vulns: bool) -> None:
+    """Say what the inventory holds beyond plain name@version: BOMs, BOM-managed modules, unresolved refs."""
+    boms = [d for d in result.dependencies if d.bom]
+    versionless = [d for d in result.dependencies if not d.version]
+    if boms:
+        console.print(
+            f"[dim]{len(boms)} BOM(s) (platform): {', '.join(f'{d.name}@{d.version}' for d in boms[:5])}[/dim]"
+        )
+    if versionless:
+        unchecked = "; not checked against the advisory list" if check_vulns else ""
+        console.print(
+            f"[dim]{len(versionless)} module(s) declare no version (set by a BOM/platform at build time){unchecked}[/dim]"
+        )
+    if result.unresolved:
+        shown = ", ".join(result.unresolved[:3]) + (", ..." if len(result.unresolved) > 3 else "")
+        console.print(f"[yellow]{len(result.unresolved)} build-file reference(s) not resolved:[/yellow] {shown}")
 
 
 @security.command(name="supply-chain")
@@ -46,11 +73,13 @@ def supply_chain(
     if not validate_path(project_path):
         raise SystemExit(1)
 
+    advisories = sum(len(v) for p in _PARSERS for v in p.KNOWN_VULNERABILITIES.values())
+    vuln_check = (
+        f"Enabled (offline: {advisories} built-in advisories, not a CVE database)" if check_vulns else "Disabled"
+    )
     console.print(
         Panel.fit(
-            "Supply Chain Security Analysis\n\n"
-            f"Project: {project_path}\n"
-            f"Vulnerability Check: {'Enabled' if check_vulns else 'Disabled'}",
+            f"Supply Chain Security Analysis\n\nProject: {project_path}\nVulnerability Check: {vuln_check}",
             style="bold blue",
         )
     )
@@ -63,6 +92,12 @@ def supply_chain(
         progress.update(task, completed=True)
 
     console.print()
+    if result.not_analysed:
+        # No dependency was read, so none was checked: an empty table with a check mark would
+        # read as "no vulnerable dependencies". Exit 1 like every other check that could not run.
+        console.print(f"[yellow]Not analysed:[/yellow] {result.not_analysed}")
+        raise SystemExit(1)
+
     console.print(Panel.fit("Supply Chain Analysis Results", style="bold green"))
 
     dep_table = Table(title=f"Dependencies ({len(result.dependencies)})")
@@ -87,6 +122,7 @@ def supply_chain(
         )
 
     console.print(dep_table)
+    _print_inventory_notes(result, check_vulns)
 
     if result.vulnerabilities:
         console.print(f"\n[bold red]Vulnerable Dependencies ({len(result.vulnerabilities)}):[/bold red]\n")
@@ -169,10 +205,16 @@ def sbom(project_path: Path, output: Path, format: str) -> None:
 
     with console.status("[cyan]Generating SBOM..."):
         result = analyzer.analyze(project_path, check_vulnerabilities=False)
-        analyzer.generate_sbom_file(result, output, format=format)
 
+    if result.not_analysed:
+        # An SBOM with no components would claim the app has none; write nothing instead.
+        console.print(f"\n[yellow]Not analysed:[/yellow] {result.not_analysed}")
+        raise SystemExit(1)
+
+    analyzer.generate_sbom_file(result, output, format=format)
     console.print(f"\n[green]✓[/green] SBOM generated: {output}")
     console.print(f"[dim]Format: {format.upper()}[/dim]")
     console.print(f"[dim]Components: {len(result.dependencies)}[/dim]")
+    _print_inventory_notes(result, check_vulns=False)
 
     raise SystemExit(0)

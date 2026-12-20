@@ -52,6 +52,7 @@ def stub_analyzers(monkeypatch, tmp_path):
     supply_result = SimpleNamespace(
         dependencies=["flask", "requests"],
         vulnerabilities=[SimpleNamespace(severity="critical"), SimpleNamespace(severity="high")],
+        not_analysed=None,
         to_dict=lambda: {"kind": "supply"},
     )
     dast_result = SimpleNamespace(
@@ -204,6 +205,7 @@ def test_an_all_not_analysed_run_gives_no_verdict_and_fails(stub_analyzers, tmp_
 
 def test_supply_chain_without_dependencies_is_not_analysed(stub_analyzers, tmp_path):
     stub_analyzers.supply.dependencies = []
+    stub_analyzers.supply.not_analysed = "no dependency manifest it can read in src (reads ...)"
     src = tmp_path / "src"
     src.mkdir()
     scan = run_comprehensive_scan(tmp_path / "app.apk", "android", source_path=src)

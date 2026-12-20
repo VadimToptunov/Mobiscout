@@ -62,6 +62,7 @@ class Dependency:
     license_type: LicenseType = LicenseType.UNKNOWN
     repository_url: Optional[str] = None
     checksum: Optional[str] = None
+    bom: bool = False  # a Gradle platform()/BOM: pins the versions of the modules it manages
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -74,6 +75,7 @@ class Dependency:
             "license_type": self.license_type.value,
             "repository_url": self.repository_url,
             "checksum": self.checksum,
+            "bom": self.bom,
         }
 
 
@@ -139,6 +141,7 @@ class DependencyWithVulns:
     version: str
     ecosystem: str
     vulnerabilities: List[Vulnerability] = field(default_factory=list)
+    bom: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -146,6 +149,7 @@ class DependencyWithVulns:
             "version": self.version,
             "ecosystem": self.ecosystem,
             "vulnerabilities": [v.to_dict() for v in self.vulnerabilities],
+            "bom": self.bom,
         }
 
 
@@ -195,10 +199,17 @@ class SupplyChainResult:
     vulnerabilities: List[VulnerabilityInfo] = field(default_factory=list)
     license_issues: List[LicenseIssue] = field(default_factory=list)
     scan_time: str = field(default_factory=lambda: datetime.now().isoformat())
+    # Why nothing was analysed (no dependency resolved), e.g. "no dependency manifest it can
+    # read in ./app"; None when at least one dependency was read. An empty inventory is not clean.
+    not_analysed: Optional[str] = None
+    # References in build files that resolved to no module (e.g. "app/build.gradle.kts: libs.foo").
+    unresolved: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "scan_time": self.scan_time,
+            "not_analysed": self.not_analysed,
+            "unresolved": self.unresolved,
             "total_dependencies": len(self.dependencies),
             "total_vulnerabilities": len(self.vulnerabilities),
             "dependencies": [d.to_dict() for d in self.dependencies],
