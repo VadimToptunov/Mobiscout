@@ -19,10 +19,10 @@ from __future__ import annotations
 
 import plistlib
 import xml.etree.ElementTree as ET
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 from framework.devices.app_metadata import ANDROID_NS as _ANDROID_NS
-from framework.devices.app_metadata import android_manifest as _android_manifest
+from framework.devices.app_metadata import android_manifests as _android_manifests
 from framework.devices.app_metadata import ios_app_plist as _ios_app_plist
 
 
@@ -90,25 +90,48 @@ def extract_deeplinks(config: Dict[str, Any]) -> List[str]:
     platform, the discovered ones (iOS reads the app's Info.plist, Android its
     manifest). Returns a sorted, de-duplicated list of URI templates (possibly
     empty)."""
+    return extract_deeplinks_checked(config)[0]
+
+
+def extract_deeplinks_checked(config: Dict[str, Any]) -> Tuple[List[str], bool]:
+    """:func:`extract_deeplinks`, plus whether the app's own declarations were read —
+    its AndroidManifest.xml / Info.plist. An empty list from an unread manifest means
+    "not checked", not "the app declares none"."""
     explicit = [str(u).strip() for u in (config.get("deeplinks") or []) if str(u).strip()]
     discovered: List[str] = []
+    read = False
     platform = config.get("platform", "android")
     try:
         if platform == "ios":
-            discovered = deeplinks_from_ios_plist(_ios_app_plist(config))
+            plist = _ios_app_plist(config)
+            read, discovered = bool(plist), deeplinks_from_ios_plist(plist)
         elif platform == "android":
-            discovered = deeplinks_from_android_manifest(_android_manifest(config))
+            manifests = _android_manifests(config)  # every manifest: the first may not declare them
+            read, discovered = bool(manifests), [u for m in manifests for u in deeplinks_from_android_manifest(m)]
     except Exception:
-        discovered = []
-    return sorted(set(explicit) | set(discovered))
+        read, discovered = False, []
+    return sorted(set(explicit) | set(discovered)), read
 
 
-def deeplinks_markdown(uris: List[str], package: str) -> str:
-    """The ``deeplinks.md`` kit artifact."""
+# Why each platform's declarations can go unread, for the "not checked" line.
+_UNREAD = {
+    "android": "its AndroidManifest.xml was not read (give the crawl the app's source folder)",
+    "ios": "its Info.plist was not read (the installed app was not found on the simulator)",
+}
+
+
+def deeplinks_markdown(uris: List[str], package: str, checked: bool = True, platform: str = "android") -> str:
+    """The ``deeplinks.md`` kit artifact. ``checked`` False: the app's manifest/plist was not
+    read, so the app's own deeplinks are unknown — said as such, never as "none declared"."""
+    why = _UNREAD.get(platform, "its manifest was not read")
+    unread = f"Not checked: {why}, so the deeplinks the app declares are unknown."
     if not uris:
-        return f"# Deeplinks — {package}\n\nNo browsable deeplinks were declared by the app.\n"
+        said = unread if not checked else "No browsable deeplinks were declared by the app."
+        return f"# Deeplinks — {package}\n\n{said}\n"
     lines = [f"# Deeplinks — {package}", "", f"{len(uris)} declared deeplink(s):", ""]
     lines += [f"- `{u}`" for u in uris]
+    if not checked:
+        lines += ["", f"These were given to the crawl. {unread}"]
     lines += [
         "",
         "Open one with:",

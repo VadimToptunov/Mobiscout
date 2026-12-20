@@ -249,6 +249,10 @@ class AppCrawler:
         # and tagged in result.gated so codegen can prepend the auth steps.
         self._passed_gate = False
         self._plain_back = False  # whether the last _go_back got there with Back alone
+        # Whether _recover re-launched the app since the crawl last read the screen it stands
+        # on: a return to the entry reached that way is the crawler's restart (Back that left
+        # the app, a control that crashed it), not a way back the user has.
+        self._relaunched = False
         # The waypoints that fired, in execution order (login -> OTP -> passcode),
         # deduped — codegen emits the auth prefix in this order.
         self._fired_waypoints: List["Waypoint"] = []
@@ -479,6 +483,7 @@ class AppCrawler:
         if not self._on_app():
             launch = getattr(self.driver, "launch", None)
             if callable(launch):
+                self._relaunched = True
                 try:
                     launch(self.app_package)
                 except Exception:
@@ -534,11 +539,17 @@ class AppCrawler:
         return self._current_fp() == parent_fp
 
     def _note_back(self, result: CrawlResult, child_fp: str, parent_fp: str, returned: bool) -> None:
-        """Record that a plain Back returned from ``child_fp`` to ``parent_fp`` (not a modal
-        dismissed by its Close button or a swipe) — observed behaviour a test can pin."""
+        """Record how the crawl got from ``child_fp`` back to ``parent_fp``: a plain Back in
+        ``back_returns`` (observed behaviour a test can pin), a modal dismissed by its Close
+        button or a swipe in ``returns_by_dismiss`` (a way back, not a Back test). Nothing
+        when the crawl only got there by re-launching the app: Back that left the app, or a
+        Cancel that crashed it, is no way back."""
+        if not returned or not parent_fp or child_fp == parent_fp or self._relaunched:
+            return
         pair = (child_fp, parent_fp)
-        if returned and self._plain_back and child_fp != parent_fp and pair not in result.back_returns:
-            result.back_returns.append(pair)
+        returns = result.back_returns if self._plain_back else result.returns_by_dismiss
+        if pair not in returns:
+            returns.append(pair)
 
     @staticmethod
     def _screen_bottom(screen: CrawlScreen) -> int:
@@ -1088,7 +1099,7 @@ class AppCrawler:
         finish it), drop the frame and head for its parent.
         """
         if self._current_fp() == frame.fingerprint:
-            frame.synced = True
+            frame.synced, self._relaunched = True, False
             return True
         if frame.todo:
             pending.setdefault(frame.fingerprint, deque()).extend(frame.todo)
@@ -1209,6 +1220,7 @@ class AppCrawler:
             new_screen = self._read_content_screen()
             if not new_screen.fingerprint:
                 continue
+            self._relaunched = False  # the crawl stands on a screen it has just read
 
             if new_screen.fingerprint != current_fp:
                 # Navigated somewhere new — give async-loaded content a second look

@@ -4,7 +4,9 @@
 {{ model.description }}
 {% endif %}
 App under test: {{ model.app_package }}
-{% if model.toolkit == "compose" %}
+{% if model.toolkit == "compose" and model.stable_ids %}
+UI toolkit: Jetpack Compose.
+{% elif model.toolkit == "compose" %}
 UI toolkit: Jetpack Compose. Locate by text / content-desc; set
 `testTagsAsResourceId = true` in the app for stable resource-id locators.
 {% elif model.toolkit == "flutter" and flutter_route_b %}

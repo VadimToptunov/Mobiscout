@@ -1119,6 +1119,7 @@ def build_test_model(
     # hint that the elements live in the web DOM.
     toolkits = {("hybrid" if s.toolkit == "webview" else s.toolkit) for s in result.screens.values()}
     toolkit = next((t for t in ("flutter", "hybrid", "compose") if t in toolkits), "native")
+    from framework.crawler.coverage_report import has_stable_ids  # lazy: it imports the graph
 
     return TestModel(
         name=suite_name,
@@ -1128,6 +1129,7 @@ def build_test_model(
         cases=cases,
         description="Auto-generated from an autonomous crawl (state + navigation).",
         toolkit=toolkit,
+        stable_ids=has_stable_ids(result),
         launch_args=list(launch_args or []),
     )
 

@@ -201,6 +201,14 @@ def targetable_ratio(result: "CrawlResult") -> float:
     return sum(1 for e in interactive if _element_targetable(e)) / len(interactive)
 
 
+def has_stable_ids(result: "CrawlResult") -> bool:
+    """Whether every interactive control the crawl saw carries a resource-id — the hook
+    ``testTagsAsResourceId`` gives a Compose app, so advice to set it would be moot. A
+    content-desc is a label, not an id; False with no control seen (nothing to go by)."""
+    interactive = [e for screen in result.screens.values() for e in screen.interactive()]
+    return bool(interactive) and all((e.resource_id or "").strip() for e in interactive)
+
+
 def compose_locator_advice(toolkit: str, result: "CrawlResult") -> str:
     """The Compose locator guidance, or "" for another toolkit or an already-tagged app."""
     if (toolkit or "").lower() != "compose":
@@ -328,14 +336,26 @@ class CoverageReport:
         head = f"# Crawl coverage{f' — {app_package}' if app_package else ''}\n\n"
         if self.stop_reason:
             head += f"**{describe_stop_reason(self.stop_reason, self.screens_total)}**\n\n"
+        # A share of nothing is not 0%: with no reachable screen or no interactive element
+        # there is nothing to measure, and the line says so instead of printing 0/0 = 0%.
+        screens = (
+            f"**{self.screens_tested}/{self.screens_reachable}** reachable screens tested "
+            f"(**{self.screen_coverage_pct()}%**){_of_total(self.screens_total, self.screens_reachable)}"
+            if self.screens_reachable
+            else "nothing to measure: the crawl reached no screen"
+        )
+        if self.elements_total:
+            elements = f"**{self.elements_covered}/{self.elements_total}** covered (**{self.element_coverage_pct()}%**)"
+            targetable = (
+                f"**{self.elements_targetable}/{self.elements_total}** carry a resource-id or accessibility label "
+                f"(**{self.targetability_pct()}%**); the rest can only be located by their visible text"
+            )
+        else:
+            elements = targetable = _NOTHING_INTERACTIVE
         summary = (
-            f"- Screens: **{self.screens_tested}/{self.screens_reachable}** reachable screens tested "
-            f"(**{self.screen_coverage_pct()}%**){_of_total(self.screens_total, self.screens_reachable)}\n"
-            f"- Interactive elements: **{self.elements_covered}/{self.elements_total}** covered "
-            f"(**{self.element_coverage_pct()}%**)\n"
-            f"- Targetable elements: **{self.elements_targetable}/{self.elements_total}** carry a "
-            f"resource-id or accessibility label (**{self.targetability_pct()}%**); the rest can "
-            f"only be located by their visible text\n"
+            f"- Screens: {screens}\n"
+            f"- Interactive elements: {elements}\n"
+            f"- Targetable elements: {targetable}\n"
             f"- Generated cases: **{self.cases}**\n"
         )
         gaps = self._gaps_markdown()
@@ -430,6 +450,10 @@ _STOP_REASON_TEXT = {
     ),
     "cancelled": "The crawl was cancelled after {screens} screens: this kit is partial, built from as far as it got.",
 }
+
+
+# The coverage line for a crawl that found no interactive element the app owns.
+_NOTHING_INTERACTIVE = "nothing to measure: the crawl found no interactive element of the app"
 
 
 def describe_stop_reason(reason: str, screens: int) -> str:

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
 
@@ -71,3 +71,25 @@ def android_manifest(config: Dict[str, Any]) -> str:
         if "<manifest" in text and ("intent-filter" in text or "uses-permission" in text):
             return text
     return ""
+
+
+def android_manifests(config: Dict[str, Any]) -> List[str]:
+    """Every ``AndroidManifest.xml`` text the app's source declares — an explicit
+    ``android_manifest`` path alone, else each manifest under the source dir. A project
+    has several (a Flutter app's ``src/debug`` one holding only INTERNET, a library
+    module's), and what the app declares is their union, not the first one found.
+    Empty if none was read."""
+    explicit = config.get("android_manifest")
+    paths = [Path(explicit)] if explicit else []
+    source = config.get("source") or config.get("source_dir")
+    if not explicit and source:
+        paths = sorted(Path(source).rglob("AndroidManifest.xml"))
+    texts = []
+    for path in paths:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if explicit or "<manifest" in text:
+            texts.append(text)
+    return texts

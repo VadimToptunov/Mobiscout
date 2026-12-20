@@ -317,12 +317,15 @@ def _write_coverage(out: Path, package: str, result: Any, graph: Any, model: Any
     advice = locator_advice(model.toolkit, model.platform.value, result)
     (out / "coverage.md").write_text(coverage.to_markdown(package, advice), encoding="utf-8", newline="\n")
     (out / "coverage.json").write_text(coverage.to_json(), encoding="utf-8", newline="\n")
-    lines = [
-        f"Coverage: {coverage.screens_tested}/{coverage.screens_reachable} screens, "
-        f"{coverage.element_coverage_pct()}% of elements (see {out / 'coverage.md'})",
-        f"Targetable: {coverage.targetability_pct()}% of interactive elements carry a stable id "
-        f"({coverage.elements_targetable}/{coverage.elements_total}); the rest are located by text",
-    ]
+    if not coverage.elements_total:  # 0/0 is nothing to measure, not 0%
+        lines = [f"Coverage: nothing to measure, the crawl found no interactive element (see {out / 'coverage.md'})"]
+    else:
+        lines = [
+            f"Coverage: {coverage.screens_tested}/{coverage.screens_reachable} screens, "
+            f"{coverage.element_coverage_pct()}% of elements (see {out / 'coverage.md'})",
+            f"Targetable: {coverage.targetability_pct()}% of interactive elements carry a stable id "
+            f"({coverage.elements_targetable}/{coverage.elements_total}); the rest are located by text",
+        ]
     return lines + [ln for ln in (_locator_advice_line(advice, model.platform.value),) if ln], coverage
 
 
