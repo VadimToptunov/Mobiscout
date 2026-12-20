@@ -72,11 +72,10 @@ class CryptoAnalyzer:
         r'nonce\s*=\s*["\'][0-9a-fA-F]+["\']',
     ]
 
-    # Per-key-rule confirmation, run (Python ``re``) only on lines the batched scan flagged.
-    # The Rust RegexSet has no lookbehind, so the exclusion lives here: rule 0's bare
-    # ``key:`` alternative also matched every Swift/ObjC ``forKey: "..."`` argument label
-    # (UserDefaults / NSCoder / KVC) — a storage key name, not a cryptographic key.
-    KEY_CONFIRM = {0: re.compile(r"(?<!for)" + KEY_PATTERNS[0], re.IGNORECASE)}
+    # Key rules whose hit is only a candidate: the line's ``name = "value"`` assignments are then
+    # judged by the value's shape and the identifier (see ``_key_kind``), because on real apps
+    # these regexes mostly match key NAMES (UserDefaults / preference / Bundle / analytics keys).
+    LABELLED_KEY_RULES = (0, 1)
 
     # Regex rules as ordered pattern STRINGS, so the whole scan runs through ONE batched
     # native.scan_lines call (RegexSet — one pass, files in parallel) instead of a re.search
@@ -103,6 +102,7 @@ class CryptoAnalyzer:
         in line order — so the batched path yields exactly the same findings as ``analyze``."""
         _pats, meta = self._rules()
         n_algo = len(meta)
+        in_test = patterns.is_test_path(file_path)
         findings: List[SASTFinding] = []
         for i, line in enumerate(content.splitlines(), 1):
             line_hits = hits.get(i, ())
@@ -147,19 +147,76 @@ class CryptoAnalyzer:
                         )
                     )
 
-            # Hardcoded keys (regex rules, indices after the algo rules).
+            # Hardcoded keys (regex rules, indices after the algo rules). The labelled rules judge
+            # the same assignments, so a line they hit is one finding however many of them hit.
             for ki in range(len(self.KEY_PATTERNS)):
-                confirm = self.KEY_CONFIRM.get(ki)
-                if (n_algo + ki) in line_hits and (confirm is None or confirm.search(line)):
+                if (n_algo + ki) in line_hits and ki not in self.LABELLED_KEY_RULES:
                     findings.append(self._hardcoded_key(file_path, i, line))
+            if any(n_algo + ki in line_hits for ki in self.LABELLED_KEY_RULES):
+                kind = self._key_kind(line, in_test)
+                if kind is not None:
+                    findings.append(self._hardcoded_key(file_path, i, line, kind))
         return findings
 
     @staticmethod
-    def _hardcoded_key(file_path: str, line_number: int, line: str) -> SASTFinding:
-        """A hardcoded-key finding; ``low`` for a Google API key (public by design, protected by
-        its restrictions) and ``low``, "possible" for a constant naming a stored setting
-        (``PASSWORD_KEY = "user_password_pref"``, see ``patterns.names_a_setting``)."""
-        if patterns.is_google_api_key(patterns.assignment(line)[1]):
+    def _key_kind(line: str, in_test: bool) -> "str | None":
+        """How a labelled-key hit on ``line`` is reported, judged per ``name = "value"`` assignment
+        (the most severe wins); ``None`` when no assignment on the line holds a key:
+
+        - ``google``: an AIza Google API key (public by design);
+        - ``key``: the value looks like key material (``patterns.looks_like_key_material``), or a
+          word-like value under an identifier that names a secret (a ``DB_PASSWORD`` holding
+          correct-horse: a real password can be words);
+        - ``setting``: the identifier names a secret but the constant names a stored setting
+          (``PASSWORD_KEY = "user_password_pref"``, see ``patterns.names_a_setting``);
+        - ``test``: a ``key`` in test code (fixtures, test vectors: not shipped).
+
+        Not a key: a value under a key-NAME identifier that reads as a name or message
+        (``lastModifiedKey = "lastModified"``, ``forInfoDictionaryKey: "AppGroup"``,
+        ``NSLocalizedDescriptionKey: "HTTP error"``, ``key = "topic-$topicId"``)."""
+        kinds = []
+        for name, value in patterns.assignments(line):
+            if not patterns.names_a_key(name) or len(value) < 8:
+                continue
+            if patterns.is_google_api_key(value):
+                kinds.append("google")
+            elif patterns.looks_like_key_material(value):
+                kinds.append("test" if in_test else "key")
+            elif not patterns.names_a_secret(name):
+                continue
+            elif patterns.names_a_setting(f'{name} = "{value}"'):
+                kinds.append("setting")
+            else:
+                kinds.append("test" if in_test else "key")
+        return min(kinds, key=["key", "test", "setting", "google"].index, default=None)
+
+    @staticmethod
+    def _hardcoded_key(file_path: str, line_number: int, line: str, kind: str = "") -> SASTFinding:
+        """A hardcoded-key finding of ``kind`` (see ``_key_kind``; the unlabelled iv / nonce rules
+        pass none and are judged here): ``low`` for a Google API key (public by design, protected
+        by its restrictions), ``low``, "possible" for a constant naming a stored setting
+        (``PASSWORD_KEY = "user_password_pref"``, see ``patterns.names_a_setting``) and ``low`` in
+        test code."""
+        if not kind:
+            kind = "google" if patterns.is_google_api_key(patterns.assignment(line)[1]) else "key"
+            kind = "setting" if kind == "key" and patterns.names_a_setting(line) else kind
+        if kind == "test":
+            return SASTFinding(
+                vulnerability_type=VulnerabilityType.HARDCODED_KEY,
+                severity=Severity.LOW,
+                title="Hardcoded key in test code",
+                description="A key-like value is hardcoded in a test source (a fixture or test vector). "
+                "Test code does not ship in the app.",
+                file_path=file_path,
+                line_number=line_number,
+                code_snippet=line.strip()[:100],
+                recommendation="Nothing to do if this is a test fixture; if it is a real credential, "
+                "rotate it and load it from the test environment instead",
+                cwe_id="CWE-321",
+                owasp_category="M10: Insufficient Cryptography",
+                metadata={"confidence": "possible"},
+            )
+        if kind == "google":
             return SASTFinding(
                 vulnerability_type=VulnerabilityType.HARDCODED_KEY,
                 severity=Severity.LOW,
@@ -174,7 +231,7 @@ class CryptoAnalyzer:
                 cwe_id="CWE-321",
                 owasp_category="M10: Insufficient Cryptography",
             )
-        if patterns.names_a_setting(line):
+        if kind == "setting":
             return SASTFinding(
                 vulnerability_type=VulnerabilityType.HARDCODED_KEY,
                 severity=Severity.LOW,

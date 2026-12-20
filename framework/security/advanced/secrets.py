@@ -28,6 +28,24 @@ _PUBLIC_KEY_REMEDIATION = (
     "In the Google Cloud console, restrict this key: to your app (Android package name + "
     "signing-certificate SHA-1, or iOS bundle id) and to only the APIs it needs."
 )
+# Base64 characters (with the ``\/`` JSON escape). A match glued to a long run of them sits inside an
+# embedded blob (a base64 PNG in sample JSON, a ``data:...;base64,`` URI), where any 20-character
+# window can spell a key format by chance; real tokens stand alone between quotes or separators.
+_BASE64_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=\\")
+_BLOB_RUN = 64
+
+
+def _inside_base64_blob(content: str, start: int, end: int) -> bool:
+    """Whether ``content[start:end]`` is embedded in a base64 blob or data URI (see above)."""
+    left = start
+    while left > 0 and start - left < _BLOB_RUN and content[left - 1] in _BASE64_CHARS:
+        left -= 1
+    right = end
+    while right < len(content) and right - end < _BLOB_RUN and content[right] in _BASE64_CHARS:
+        right += 1
+    return (start - left) + (right - end) >= _BLOB_RUN or content[max(0, left - 7) : left] == "base64,"
+
+
 # Labelled patterns (`password = "..."`) whose value may be a setting NAME: a preference-key
 # constant (`PASSWORD_KEY = "user_password_pref"`) is reported at low, "possible".
 _NAMEABLE = {"Password in Code", "Generic Secret", "Generic API Key"}
@@ -124,6 +142,8 @@ class HardcodedSecretsScanner:
                 # Check for false positives
                 if self.is_false_positive(matched_text, context):
                     continue
+                if _inside_base64_blob(content, match.start(), match.end()):
+                    continue
                 # A Google API key is reported once, by its own spec: a generic label pattern
                 # (`MAPS_API_KEY = "AIza..."`) matching the same key would report it again, at high.
                 if pattern.name != "Google API Key" and re.search(patterns.GOOGLE_API_KEY, matched_text):
@@ -177,6 +197,18 @@ class HardcodedSecretsScanner:
         metadata = {}
         if pattern.name in _PUBLIC_BY_DESIGN:
             description, remediation = _PUBLIC_KEY_DESCRIPTION, _PUBLIC_KEY_REMEDIATION
+        elif patterns.is_test_path(filename):
+            risk_level = RiskLevel.LOW
+            title = f"{pattern.name} in test code"
+            description = (
+                f"A {pattern.name} is hardcoded in a test source (a fixture or test vector). "
+                "Test code does not ship in the app."
+            )
+            remediation = (
+                "Nothing to do if this is a test fixture; if it is a real credential, rotate it and load it "
+                "from the test environment instead."
+            )
+            metadata = {"confidence": "possible"}
         elif pattern.name in _NAMEABLE and patterns.names_a_setting(statement):
             risk_level = RiskLevel.LOW
             title = f"Possible {pattern.name}: the constant looks like a storage key name"
