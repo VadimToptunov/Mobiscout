@@ -20,9 +20,17 @@ _WP = [
 
 def test_waypoints_to_steps_fill_makes_type_and_tap():
     steps = waypoints_to_steps(_WP, "android")
-    typed = [s.text for s in steps if s.action == ActionType.TYPE]
-    assert typed == ["demo", "pw"]  # a TYPE per field, in order
+    typed = [s for s in steps if s.action == ActionType.TYPE]
+    # A TYPE per field, in order — each typing an environment variable at run time, the same
+    # names the crawl reads them from. The values never enter the model, so never the kit.
+    assert [s.env for s in typed] == ["MOBISCOUT_LOGIN_USER", "MOBISCOUT_LOGIN_PASSWORD"]
+    assert [s.text for s in typed] == [None, None]
     assert steps[-1].action == ActionType.TAP  # then tap the submit
+
+
+def test_any_other_field_gets_its_own_login_variable():
+    wp = [{"action": "fill", "data": {"fields": {"E-mail address": "a@b.c", "": "x"}}}]
+    assert [s.env for s in waypoints_to_steps(wp)] == ["MOBISCOUT_LOGIN_E_MAIL_ADDRESS", "MOBISCOUT_LOGIN_VALUE"]
 
 
 def test_no_waypoints_is_empty():
@@ -63,7 +71,7 @@ def test_auth_prepended_only_to_gated_screen():
     model = build_test_model(result, APP, waypoints=_WP)
 
     def _has_auth(case):
-        return any(s.action == ActionType.TYPE and s.text == "demo" for s in case.steps)
+        return any(s.action == ActionType.TYPE and s.env == "MOBISCOUT_LOGIN_USER" for s in case.steps)
 
     state_cases = [c for c in model.cases if c.name.endswith("shows_expected_controls")]
     with_auth = [c for c in state_cases if _has_auth(c)]
@@ -79,4 +87,4 @@ def test_auth_prepended_only_to_gated_screen():
 def test_no_gated_screens_means_no_auth_anywhere():
     result, _, _ = _build_two_screen_result(gated=False)
     model = build_test_model(result, APP, waypoints=_WP)
-    assert all(not any(s.action == ActionType.TYPE and s.text == "demo" for s in c.steps) for c in model.cases)
+    assert all(not any(s.action == ActionType.TYPE and s.env for s in c.steps) for c in model.cases)

@@ -142,6 +142,9 @@ class Step:
     action: ActionType
     selector: Optional[Selector] = None
     text: Optional[str] = None  # for TYPE
+    # For TYPE: the environment variable whose value is typed at run time, instead of ``text``.
+    # A secret the crawl used (a sign-in password) is never written into the kit: only its name.
+    env: Optional[str] = None
     assertion: Optional[AssertionType] = None  # for ASSERT
     expected: Optional[str] = None  # for ASSERT TEXT_EQUALS
     direction: Optional[str] = None  # for SWIPE: up/down/left/right
@@ -155,6 +158,8 @@ class Step:
             out["selector"] = self.selector.to_dict()
         if self.text is not None:
             out["text"] = self.text
+        if self.env is not None:
+            out["env"] = self.env
         if self.assertion is not None:
             out["assertion"] = self.assertion.value
         if self.expected is not None:
@@ -174,6 +179,7 @@ class Step:
             action=ActionType(data["action"]),
             selector=Selector.from_dict(data["selector"]) if data.get("selector") else None,
             text=data.get("text"),
+            env=data.get("env"),
             assertion=AssertionType(data["assertion"]) if data.get("assertion") else None,
             expected=data.get("expected"),
             direction=data.get("direction"),
@@ -249,6 +255,18 @@ class TestModel:
             launch_args=list(data.get("launch_args", [])),
             cases=[TestCase.from_dict(c) for c in data.get("cases", [])],
         )
+
+
+def env_inputs(model: TestModel) -> List[str]:
+    """The environment variables the model's steps type at run time (:attr:`Step.env`), in
+    first-use order — what a kit must say to set before it runs, and the only form in which a
+    credential the crawl used reaches the kit."""
+    names: List[str] = []
+    for case in model.cases:
+        for step in case.steps:
+            if step.env and step.env not in names:
+                names.append(step.env)
+    return names
 
 
 def uses_flutter_finders(model: TestModel) -> bool:

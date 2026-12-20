@@ -29,7 +29,7 @@ from framework.codegen.emitters._python_common import by_value
 from framework.crawler.app_crawler import CrawlElement, CrawlResult, CrawlScreen
 from framework.crawler.locator_check import resolve
 from framework.crawler.page_kit import build_framework_kit
-from framework.crawler.to_codegen import _owned, build_test_model, selector_for
+from framework.crawler.to_codegen import _owned, build_test_model, selector_for, waypoints_to_steps
 
 _CONFTEST = Path(__file__).parent.parent / "support" / "kit_fake_conftest.py"
 
@@ -142,8 +142,8 @@ def _shop() -> CrawlResult:
     return res
 
 
-def _emit_kit(result: CrawlResult, tmp: Path, fuzz: bool = False) -> Path:
-    model = build_test_model(result, app_package="com.x", app_activity=".Main", fuzz=fuzz)
+def _emit_kit(result: CrawlResult, tmp: Path, fuzz: bool = False, waypoints=None) -> Path:
+    model = build_test_model(result, app_package="com.x", app_activity=".Main", fuzz=fuzz, waypoints=waypoints)
     kit = tmp / "kit"
     kit.mkdir()
     for name, content in get_emitter("python_pytest").emit(model).items():
@@ -597,10 +597,10 @@ def test_pom_conftest_reads_the_appium_server_env_var():
 # --- a non-pytest target: the same crawl must not pass in one target and fail in another ---
 
 
-def _emit_bdd_kit(result: CrawlResult, tmp: Path) -> Path:
+def _emit_bdd_kit(result: CrawlResult, tmp: Path, waypoints=None) -> Path:
     """The python_pytest_bdd kit (feature file + step definitions). Its step module owns
     the driver fixture, so the fake app replaces the conftest outright."""
-    model = build_test_model(result, app_package="com.x", app_activity=".Main")
+    model = build_test_model(result, app_package="com.x", app_activity=".Main", waypoints=waypoints)
     kit = tmp / "bdd"
     for name, content in get_emitter("python_pytest_bdd").emit(model).items():
         path = kit / name
@@ -623,6 +623,54 @@ def test_bdd_kit_reaches_a_below_fold_element_like_the_pytest_kit(tmp_path):
     assert flat.returncode == 0, f"flat kit did not pass:\n{flat.stdout}\n{flat.stderr}"
     bdd = _run_pytest(_emit_bdd_kit(result, tmp_path), model)
     assert bdd.returncode == 0, f"BDD kit did not scroll to the below-fold element:\n{bdd.stdout}\n{bdd.stderr}"
+
+
+# The sign-in the crawl passed. The kit types it from the environment; these values never reach it.
+_LOGIN = [{"action": "fill", "data": {"fields": {"user": "crawl-user", "password": "pw"}, "submit": "Sign in"}}]
+
+
+def _gated_shop():
+    """The shop with its home screen behind the sign-in, and a fake app whose sign-in form
+    the generated auth steps can fill: their locators on the login screen, and its submit
+    opening home (only when the password typed is plausible, see the fake's _valid_input)."""
+    result = _shop()
+    result.gated = {"home"}
+    model = _fake_app(result, "com.x")
+    for step in waypoints_to_steps(_LOGIN, "android"):
+        loc = _runtime_locator(step.selector, "android")
+        if step.env:
+            model["screens"][0].append(list(loc))
+        else:
+            model["transitions"].append([0, *loc, 1])
+    return result, model
+
+
+@pytest.mark.parametrize("kind", ["pytest", "bdd"])
+def test_a_gated_kit_signs_in_with_the_environment_values(tmp_path, monkeypatch, kind):
+    if kind == "bdd":
+        pytest.importorskip("pytest_bdd")
+    result, model = _gated_shop()
+    emit = _emit_bdd_kit if kind == "bdd" else _emit_kit
+    kit = emit(result, tmp_path, waypoints=_LOGIN)
+    source = "\n".join(p.read_text(encoding="utf-8") for p in kit.rglob("*") if p.suffix in (".py", ".feature"))
+    assert "MOBISCOUT_LOGIN_PASSWORD" in source and "crawl-user" not in source and '"pw"' not in source
+
+    monkeypatch.setenv("MOBISCOUT_LOGIN_USER", "qa-user")
+    monkeypatch.setenv("MOBISCOUT_LOGIN_PASSWORD", "long-enough")
+    proc = _run_pytest(kit, model, verbose=True)
+    assert proc.returncode == 0, f"the signed-in kit failed on a healthy app:\n{proc.stdout}\n{proc.stderr}"
+    # The behind-the-sign-in test is the one that types the credentials.
+    assert re.search(r"catalog_screen_shows_\S* PASSED", proc.stdout), proc.stdout
+
+    # The fake rejects a too-short password: the run types what the environment holds.
+    monkeypatch.setenv("MOBISCOUT_LOGIN_PASSWORD", "abc")
+    assert _run_pytest(kit, model).returncode != 0
+
+    # Not set: the test that signs in fails and names the variable — no silent pass.
+    monkeypatch.delenv("MOBISCOUT_LOGIN_PASSWORD")
+    proc = _run_pytest(kit, model)
+    assert proc.returncode != 0
+    assert "Set MOBISCOUT_LOGIN_PASSWORD to the test account's value" in proc.stdout, proc.stdout
 
 
 def test_flat_bdd_kit_runs_its_empty_input_scenario(tmp_path):

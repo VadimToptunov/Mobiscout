@@ -32,6 +32,7 @@ SCROLL_TRIES = 4
 # Friendly target name -> ranked locators (primary first, then fallbacks).
 LOCATORS = {
     "user_field": [(AppiumBy.ID, "user_field"), (AppiumBy.XPATH, "//input[1]")],
+    "password_field": [(AppiumBy.ID, "password_field")],
     "login_btn": [(AppiumBy.ACCESSIBILITY_ID, "login_btn")],
     "Welcome": [(AppiumBy.ANDROID_UIAUTOMATOR, "new UiSelector().text(\"Welcome\")")],
 }
@@ -163,6 +164,19 @@ _text.pattern = r'(?:[^"\\]|\\.)*'
 @when(parsers.parse('I enter "{text:Text}" into "{target}"', extra_types={"Text": _text}))
 def _enter(driver, text, target):
     _on_element(driver, target, lambda e: e.send_keys(text))
+    _settle(driver)
+
+
+@when(parsers.parse('I enter the value of {name} into "{target}"'))
+def _enter_credential(driver, name, target):
+    """A sign-in value, read from the environment when the scenario runs: the kit never stores it.
+    Not set, the scenario fails here and names the variable to set."""
+    value = os.environ.get(name)
+    if value is None:
+        pytest.fail(
+            f"Set {name} to the test account's value (see the kit README); the kit does not store it.", pytrace=False
+        )
+    _on_element(driver, target, lambda e: e.send_keys(value))
     _settle(driver)
 
 

@@ -55,8 +55,8 @@ class PythonPytestEmitter(Emitter):
         ordered: List[Tuple[str, str]] = []
         for case in model.cases:
             for step in case.steps:
-                if step.action.value != "type" or step.selector is None:
-                    continue
+                if step.action.value != "type" or step.selector is None or step.env:
+                    continue  # an env-typed value is read at run time, never stored here
                 base, value = _field_key(step.selector), step.text or ""
                 if (base, value) in self._assigned:
                     continue

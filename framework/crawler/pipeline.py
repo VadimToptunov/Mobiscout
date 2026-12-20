@@ -874,6 +874,7 @@ def build_cross_platform_kit(
         defect_records,
         defect_tests,
         defects_json,
+        kit_credentials,
         primary_test,
     )
 
@@ -934,6 +935,7 @@ def build_cross_platform_kit(
             not_generated=len(fm.skipped),
             errors=errors,
             out=out,
+            credentials=kit_credentials(rendered),
         ),
     )
     first_test = primary_test(rendered, fm)

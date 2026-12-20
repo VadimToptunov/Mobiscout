@@ -88,6 +88,16 @@ async function settle() {
     }
 }
 
+// A sign-in value, read from the environment when the test runs: the kit never stores it.
+// Not set, the test fails here and names the variable to set.
+function credential(name) {
+    const value = process.env[name];
+    if (value === undefined) {
+        throw new Error(`Set ${name} to the test account's value (see the kit README); the kit does not store it.`);
+    }
+    return value;
+}
+
 // Reset app state before each test so cases stay independent — one WebdriverIO
 // session is shared across the file, so without this a test would inherit whatever
 // data an earlier test created (e.g. "list is empty" fails after a case that added a
@@ -112,6 +122,9 @@ describe('LoginFlow', () => {
         await driver.activateApp(APP_PACKAGE);
         // Enter email
         await (await find(['android=new UiSelector().resourceId("user_field")', '//input[1]'])).setValue('alice@example.com');
+        await settle();
+        // Enter password
+        await (await find(['android=new UiSelector().resourceId("password_field")'])).setValue(credential('MOBISCOUT_LOGIN_PASSWORD'));
         await settle();
         // Tap login
         await (await find(['~login_btn'])).click();

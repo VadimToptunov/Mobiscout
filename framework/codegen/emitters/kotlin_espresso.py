@@ -64,7 +64,8 @@ def _render_case(case: TestCase) -> List[str]:
             elif a is ActionType.SCROLL_TO:
                 lines.append(f"onView({matcher}).perform(scrollTo())")
             else:
-                lines.append(f"onView({matcher}).perform(typeText({kotlin_str(step.text)}), closeSoftKeyboard())")
+                value = f"credential({kotlin_str(step.env)})" if step.env else kotlin_str(step.text)
+                lines.append(f"onView({matcher}).perform(typeText({value}), closeSoftKeyboard())")
         elif a is ActionType.PRESS_KEY:
             # Espresso drives views, not the device: pressBack() is the only key it
             # exposes. Anything else needs UiAutomator, so say so instead of

@@ -8,6 +8,13 @@ appId: "com.example.app"
 - tapOn:
     id: "user_field"
 - inputText: "alice@example.com"
+# Enter password
+- assertTrue:
+    condition: ${typeof MOBISCOUT_LOGIN_PASSWORD == 'string' && MOBISCOUT_LOGIN_PASSWORD != ''}
+    label: "Set MOBISCOUT_LOGIN_PASSWORD (maestro test -e MOBISCOUT_LOGIN_PASSWORD=...); the kit does not store it"
+- tapOn:
+    id: "password_field"
+- inputText: ${MOBISCOUT_LOGIN_PASSWORD}
 # Tap login
 - tapOn:
     id: "login_btn"

@@ -35,6 +35,7 @@ public class LoginFlowSteps {
     private static final Map<String, By[]> LOCATORS = new HashMap<>();
     static {
         LOCATORS.put("user_field", new By[]{AppiumBy.id("user_field"), AppiumBy.xpath("//input[1]")});
+        LOCATORS.put("password_field", new By[]{AppiumBy.id("password_field")});
         LOCATORS.put("login_btn", new By[]{AppiumBy.accessibilityId("login_btn")});
         LOCATORS.put("Welcome", new By[]{AppiumBy.androidUIAutomator("new UiSelector().text(\"Welcome\")")});
     }
@@ -180,6 +181,24 @@ public class LoginFlowSteps {
     public void iEnterInto(String text, String target) {
         onElement(target, e -> {
             e.sendKeys(text);
+            return null;
+        });
+        settle();
+    }
+
+    /**
+     * A sign-in value, read from the environment when the scenario runs: the kit never stores it.
+     * Not set, the scenario fails here and names the variable to set.
+     */
+    @When("I enter the value of {word} into {string}")
+    public void iEnterTheValueOfInto(String name, String target) {
+        String value = System.getenv(name);
+        if (value == null) {
+            throw new IllegalStateException(
+                "Set " + name + " to the test account's value (see the kit README); the kit does not store it.");
+        }
+        onElement(target, e -> {
+            e.sendKeys(value);
             return null;
         });
         settle();

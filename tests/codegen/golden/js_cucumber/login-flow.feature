@@ -4,6 +4,7 @@ Feature: LoginFlow
   Scenario Outline: User can log in with valid credentials
     Given the app is launched
     When I enter "<user_field>" into "user_field"
+    And I enter the value of MOBISCOUT_LOGIN_PASSWORD into "password_field"
     And I tap "login_btn"
     And I wait 3 seconds
     And I swipe up

@@ -43,22 +43,33 @@ def _auth_field_selector(hint: str, platform: str) -> Selector:
     return Selector(SelectorStrategy.XPATH, value, score=0.4, description=f"{h} field")
 
 
+def credential_env(hint: str) -> str:
+    """The environment variable a kit reads a sign-in field's value from: ``user`` ->
+    ``MOBISCOUT_LOGIN_USER``, ``password`` -> ``MOBISCOUT_LOGIN_PASSWORD`` — the names the
+    crawl itself reads them from — and any other field likewise (``email`` ->
+    ``MOBISCOUT_LOGIN_EMAIL``)."""
+    return "MOBISCOUT_LOGIN_" + (re.sub(r"[^A-Z0-9]+", "_", hint.upper()).strip("_") or "VALUE")
+
+
 def waypoints_to_steps(waypoints: Optional[List[Any]], platform: str = "android") -> List[Step]:
     """Turn the crawl's gate-passing waypoints (login / OTP / passcode / permission)
     into IR steps, so a generated test reproduces the auth a behind-it screen needs
     to be reached — without it, that test just stalls on the login. Accepts waypoint
-    dicts (from config) or Waypoint objects."""
+    dicts (from config) or Waypoint objects.
+
+    A filled value is a credential, and kits are committed: each field's step types an
+    environment variable (:func:`credential_env`) at run time, never the value itself."""
     steps: List[Step] = []
     for wp in waypoints or []:
         action = wp.get("action") if isinstance(wp, dict) else getattr(wp, "action", None)
         data = (wp.get("data") if isinstance(wp, dict) else getattr(wp, "data", None)) or {}
         if action == "fill":
-            for hint, value in (data.get("fields") or {}).items():
+            for hint in data.get("fields") or {}:
                 steps.append(
                     Step(
                         ActionType.TYPE,
                         selector=_auth_field_selector(str(hint), platform),
-                        text=str(value),
+                        env=credential_env(str(hint)),
                         description=f"Enter {hint}",
                     )
                 )

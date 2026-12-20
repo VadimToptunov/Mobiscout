@@ -32,6 +32,9 @@ import androidx.test.espresso.matcher.ViewMatchers.withId
 import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.ext.junit.rules.ActivityScenarioRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
+{% if credentials(model) %}
+import androidx.test.platform.app.InstrumentationRegistry
+{% endif %}
 import org.hamcrest.Matchers.equalTo
 import org.junit.Rule
 import org.junit.Test
@@ -50,6 +53,16 @@ class {{ class_name }} {
     @get:Rule
     val scenarioRule = ActivityScenarioRule({{ activity }}::class.java)
 
+{% if credentials(model) %}
+    /**
+     * A sign-in value, passed when the tests run (an instrumentation argument): the kit never
+     * stores it. Not passed, the test fails here and names the argument to pass.
+     */
+    private fun credential(name: String): String =
+        InstrumentationRegistry.getArguments().getString(name)
+            ?: error("Pass $name: -Pandroid.testInstrumentationRunnerArguments.$name=... (the kit does not store it)")
+
+{% endif %}
 {% for case in cases %}
     @Test
     fun {{ case.name }}() {

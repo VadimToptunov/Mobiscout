@@ -13,6 +13,7 @@ const APP_PACKAGE = 'com.example.app';
 // Friendly target name -> ranked selectors (primary first, then fallbacks).
 const LOCATORS = {
     'user_field': ['android=new UiSelector().resourceId("user_field")', '//input[1]'],
+    'password_field': ['android=new UiSelector().resourceId("password_field")'],
     'login_btn': ['~login_btn'],
     'Welcome': ['android=new UiSelector().text("Welcome")'],
 };
@@ -106,6 +107,17 @@ Given('the app is launched', async () => {
 
 When('I enter {string} into {string}', async (text, target) => {
     await (await find(target)).setValue(text);
+    await settle();
+});
+
+// A sign-in value, read from the environment when the scenario runs: the kit never stores it.
+// Not set, the scenario fails here and names the variable to set.
+When('I enter the value of {word} into {string}', async (name, target) => {
+    const value = process.env[name];
+    if (value === undefined) {
+        throw new Error(`Set ${name} to the test account's value (see the kit README); the kit does not store it.`);
+    }
+    await (await find(target)).setValue(value);
     await settle();
 });
 

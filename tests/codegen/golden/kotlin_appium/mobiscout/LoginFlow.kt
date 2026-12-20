@@ -149,12 +149,23 @@ class LoginFlow {
         }
     }
 
+    /**
+     * A sign-in value, read from the environment when the test runs: the kit never stores it.
+     * Not set, the test fails here and names the variable to set.
+     */
+    private fun credential(name: String): String =
+        System.getenv(name)
+            ?: error("Set $name to the test account's value (see the kit README); the kit does not store it.")
+
     @Test
     fun login() {
         // Open app
         driver.activateApp("com.example.app")
         // Enter email
         onElement(AppiumBy.id("user_field"), arrayOf(AppiumBy.xpath("//input[1]"))) { it.sendKeys("alice@example.com") }
+        settle()
+        // Enter password
+        onElement(AppiumBy.id("password_field"), arrayOf()) { it.sendKeys(credential("MOBISCOUT_LOGIN_PASSWORD")) }
         settle()
         // Tap login
         onElement(AppiumBy.accessibilityId("login_btn"), arrayOf()) { it.click() }

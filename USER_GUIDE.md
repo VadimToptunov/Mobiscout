@@ -62,6 +62,11 @@ mobiscout crawl --package com.example.app --login-user demo
 `--login-submit` sets the button label to tap ("Log in" by default). The crawl fills the
 first screen that has text fields, taps that button, and carries on.
 
+The kit does not store the credentials. A generated test that has to sign in reads
+`MOBISCOUT_LOGIN_USER` and `MOBISCOUT_LOGIN_PASSWORD` from the environment when it runs, and
+fails naming the variable when one is not set. The kit's README lists them under
+*Before you run*.
+
 ### Two-factor
 
 A one-time code is a **second** gate, passed after the password:

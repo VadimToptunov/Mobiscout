@@ -146,6 +146,17 @@ TEST_DATA = {
 }
 
 
+def _credential(name):
+    """A sign-in value, read from the environment when the test runs: the kit never stores it.
+    Not set, the test fails here and names the variable to set."""
+    value = os.environ.get(name)
+    if value is None:
+        pytest.fail(
+            f"Set {name} to the test account's value (see the kit README); the kit does not store it.", pytrace=False
+        )
+    return value
+
+
 # Which device to drive: each of these, when set, becomes the capability it names.
 _DEVICE_ENV = {
     "appium:udid": "MOBISCOUT_UDID",
@@ -242,6 +253,9 @@ def test_login(driver):
     driver.activate_app("com.example.app")
     # Enter email
     _on_element(driver, (AppiumBy.ID, "user_field"), [(AppiumBy.XPATH, "//input[1]")], lambda e: e.send_keys(TEST_DATA["user_field"]))
+    _settle(driver)
+    # Enter password
+    _on_element(driver, (AppiumBy.ID, "password_field"), [], lambda e: e.send_keys(_credential("MOBISCOUT_LOGIN_PASSWORD")))
     _settle(driver)
     # Tap login
     _on_element(driver, (AppiumBy.ACCESSIBILITY_ID, "login_btn"), [], lambda e: e.click())

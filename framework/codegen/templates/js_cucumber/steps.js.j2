@@ -114,6 +114,19 @@ When('I enter {string} into {string}', async (text, target) => {
     await (await find(target)).setValue(text);
     await settle();
 });
+{% if credentials(model) %}
+
+// A sign-in value, read from the environment when the scenario runs: the kit never stores it.
+// Not set, the scenario fails here and names the variable to set.
+When('I enter the value of {word} into {string}', async (name, target) => {
+    const value = process.env[name];
+    if (value === undefined) {
+        throw new Error(`Set ${name} to the test account's value (see the kit README); the kit does not store it.`);
+    }
+    await (await find(target)).setValue(value);
+    await settle();
+});
+{% endif %}
 
 When('I tap {string}', async (target) => {
     await (await find(target)).click();

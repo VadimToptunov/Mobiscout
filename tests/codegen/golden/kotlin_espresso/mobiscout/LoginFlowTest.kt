@@ -30,6 +30,7 @@ import androidx.test.espresso.matcher.ViewMatchers.withId
 import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.ext.junit.rules.ActivityScenarioRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import org.hamcrest.Matchers.equalTo
 import org.junit.Rule
 import org.junit.Test
@@ -43,12 +44,22 @@ class LoginFlowTest {
     @get:Rule
     val scenarioRule = ActivityScenarioRule(MainActivity::class.java)
 
+    /**
+     * A sign-in value, passed when the tests run (an instrumentation argument): the kit never
+     * stores it. Not passed, the test fails here and names the argument to pass.
+     */
+    private fun credential(name: String): String =
+        InstrumentationRegistry.getArguments().getString(name)
+            ?: error("Pass $name: -Pandroid.testInstrumentationRunnerArguments.$name=... (the kit does not store it)")
+
     @Test
     fun login() {
         // Open app
         // (app launched by ActivityScenarioRule above)
         // Enter email
         onView(withId(R.id.user_field)).perform(typeText("alice@example.com"), closeSoftKeyboard())
+        // Enter password
+        onView(withId(R.id.password_field)).perform(typeText(credential("MOBISCOUT_LOGIN_PASSWORD")), closeSoftKeyboard())
         // Tap login
         onView(withContentDescription("login_btn")).perform(click())
         // Wait for home

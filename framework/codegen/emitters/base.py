@@ -16,7 +16,7 @@ from typing import Dict
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from framework.codegen.emitters._escape import single_line
-from framework.codegen.ir import TestModel
+from framework.codegen.ir import TestModel, env_inputs
 
 # normpath collapses the ``emitters/../templates`` hop to ``codegen/templates`` — a
 # real directory. Without it, a frozen/onefile build (PyInstaller) can't resolve the
@@ -43,6 +43,9 @@ class Emitter(ABC):
         # here rather than per emitter — one target forgetting it emits a file
         # that no longer parses.
         self.env.filters["single_line"] = single_line
+        # The variables a kit reads its sign-in values from: a template renders the lookup
+        # helper only when the model types one, so a kit without a login carries none.
+        self.env.globals["credentials"] = env_inputs
         self._register_filters()
 
     def _register_filters(self) -> None:

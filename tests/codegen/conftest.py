@@ -44,6 +44,13 @@ def login_model() -> TestModel:
                         description="Enter email",
                     ),
                     Step(
+                        ActionType.TYPE,
+                        # A sign-in value: typed from the environment at run time, never written.
+                        selector=Selector(SelectorStrategy.ID, "password_field", score=0.9),
+                        env="MOBISCOUT_LOGIN_PASSWORD",
+                        description="Enter password",
+                    ),
+                    Step(
                         ActionType.TAP,
                         selector=Selector(SelectorStrategy.ACCESSIBILITY_ID, "login_btn", score=0.95),
                         description="Tap login",

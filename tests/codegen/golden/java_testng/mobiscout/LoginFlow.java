@@ -183,6 +183,19 @@ public class LoginFlow {
         }
     }
 
+    /**
+     * A sign-in value, read from the environment when the test runs: the kit never stores it.
+     * Not set, the test fails here and names the variable to set.
+     */
+    private static String credential(String name) {
+        String value = System.getenv(name);
+        if (value == null) {
+            throw new IllegalStateException(
+                "Set " + name + " to the test account's value (see the kit README); the kit does not store it.");
+        }
+        return value;
+    }
+
     @Test
     public void login() {
         // Open app
@@ -190,6 +203,12 @@ public class LoginFlow {
         // Enter email
         onElement(AppiumBy.id("user_field"), new By[]{AppiumBy.xpath("//input[1]")}, e -> {
             e.sendKeys("alice@example.com");
+            return null;
+        });
+        settle();
+        // Enter password
+        onElement(AppiumBy.id("password_field"), new By[]{}, e -> {
+            e.sendKeys(credential("MOBISCOUT_LOGIN_PASSWORD"));
             return null;
         });
         settle();

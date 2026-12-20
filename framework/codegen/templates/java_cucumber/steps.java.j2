@@ -265,6 +265,26 @@ public class {{ class_name }} {
         });
         settle();
     }
+{% if credentials(model) %}
+
+    /**
+     * A sign-in value, read from the environment when the scenario runs: the kit never stores it.
+     * Not set, the scenario fails here and names the variable to set.
+     */
+    @When("I enter the value of {word} into {string}")
+    public void iEnterTheValueOfInto(String name, String target) {
+        String value = System.getenv(name);
+        if (value == null) {
+            throw new IllegalStateException(
+                "Set " + name + " to the test account's value (see the kit README); the kit does not store it.");
+        }
+        onElement(target, e -> {
+            e.sendKeys(value);
+            return null;
+        });
+        settle();
+    }
+{% endif %}
 
     @When("I tap {string}")
     public void iTap(String target) {

@@ -213,6 +213,16 @@ class {{ class_name }} {
 {% endif %}
     }
 
+{% if credentials(model) %}
+    /**
+     * A sign-in value, read from the environment when the test runs: the kit never stores it.
+     * Not set, the test fails here and names the variable to set.
+     */
+    private fun credential(name: String): String =
+        System.getenv(name)
+            ?: error("Set $name to the test account's value (see the kit README); the kit does not store it.")
+
+{% endif %}
 {% for case in model.cases %}
     @Test
     fun {{ case.name | camel }}() {
@@ -225,7 +235,7 @@ class {{ class_name }} {
 {% elif step.action.value == "tap" %}
         onElement({{ step.selector | by_expr }}, {{ step.selector | by_array }}) { it.click() }
 {% elif step.action.value == "type" %}
-        onElement({{ step.selector | by_expr }}, {{ step.selector | by_array }}) { it.sendKeys({{ step.text | kotlin_str }}) }
+        onElement({{ step.selector | by_expr }}, {{ step.selector | by_array }}) { it.sendKeys({% if step.env %}credential({{ step.env | kotlin_str }}){% else %}{{ step.text | kotlin_str }}{% endif %}) }
 {% elif step.action.value == "swipe" %}
 {% if model.platform.value == "ios" %}
         driver.executeScript("mobile: swipe", mapOf<String, Any>("direction" to {{ (step.direction or "up") | kotlin_str }}))

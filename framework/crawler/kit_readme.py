@@ -146,6 +146,8 @@ _READS_APPIUM_SERVER = frozenset(
 _WDIO_STARTS_APPIUM = frozenset({"js_webdriverio", "js_cucumber"})
 
 _TEST_NAME_TAIL = r"(?![A-Za-z0-9_])"
+# The variables a kit reads the crawl's sign-in values from (see to_codegen.credential_env).
+_CREDENTIAL_VAR = re.compile(r"\bMOBISCOUT_LOGIN_[A-Z0-9_]+")
 
 
 def _write(path: Path, content: str) -> None:
@@ -282,6 +284,17 @@ def absolute_records(records: List[Dict[str, Optional[str]]], out: Path) -> List
     return [{**r, "test_file": str(root / str(r["test_file"])) if r.get("test_file") else None} for r in records]
 
 
+def kit_credentials(rendered: Rendered) -> Dict[str, List[str]]:
+    """Per target, the sign-in variables its tests read at run time, in first-use order — read
+    off the written files, so the README names exactly what the kit needs (never a value)."""
+    found: Dict[str, List[str]] = {}
+    for target, files in rendered.items():
+        names = list(dict.fromkeys(m for content in files.values() for m in _CREDENTIAL_VAR.findall(content)))
+        if names:
+            found[target] = names
+    return found
+
+
 def write_kit_docs(
     out: Path,
     *,
@@ -321,6 +334,7 @@ def write_kit_docs(
         scaffold_readme=scaffold_readme,
         tests_elsewhere=tests_elsewhere,
         udid=udid,
+        credentials=kit_credentials(rendered),
     )
     _write(out / "README.md", readme)
     return defects, primary_test(rendered, fm)
@@ -343,9 +357,11 @@ def kit_readme(
     scaffold_readme: Optional[str] = None,
     tests_elsewhere: bool = False,
     udid: Optional[str] = None,
+    credentials: Optional[Dict[str, List[str]]] = None,
 ) -> str:
     """The kit's ``README.md`` for a single-platform crawl. ``defect_tests``: how many defect
-    tests each target holds (see :func:`defect_tests`); ``udid``: the device the crawl ran on."""
+    tests each target holds (see :func:`defect_tests`); ``udid``: the device the crawl ran on;
+    ``credentials``: the sign-in variables each target reads (see :func:`kit_credentials`)."""
     stop = getattr(result, "stop_reason", None)
     found = []
     if stop:
@@ -376,7 +392,9 @@ def kit_readme(
             "",
         ]
     else:
-        lines += _run_section([platform], targets, framework_targets, defect_tests, errors, scaffold_readme, udid)
+        lines += _run_section(
+            [platform], targets, framework_targets, defect_tests, errors, scaffold_readme, udid, credentials
+        )
     lines += _not_covered_section(coverage, not_generated)
     lines += ["## Interaction graph", "", mermaid, ""]
     lines += _files_section(out)
@@ -393,9 +411,11 @@ def cross_platform_readme(
     not_generated: int,
     errors: Dict[str, str],
     out: Path,
+    credentials: Optional[Dict[str, List[str]]] = None,
 ) -> str:
     """The ``README.md`` of a cross-platform kit: one suite for both platforms, each
-    platform's reports (and its own README, with its graph) under ``platforms/<platform>/``."""
+    platform's reports (and its own README, with its graph) under ``platforms/<platform>/``.
+    ``credentials``: the sign-in variables each target reads (see :func:`kit_credentials`)."""
     packages = " + ".join(f"`{s['package']}`" for s in platforms.values())
     found = []
     for platform, summary in platforms.items():
@@ -423,7 +443,7 @@ def cross_platform_readme(
         defects_md=[f"platforms/{p}/defects.md" for p in platforms if any(d.get("platform") == p for d in defects)],
     )
     lines += ["## Run the tests", ""]
-    lines += _run_section(list(platforms), targets, targets, defect_tests, errors, None)
+    lines += _run_section(list(platforms), targets, targets, defect_tests, errors, None, credentials=credentials)
     if not_generated:
         lines += [
             "## Not covered",
@@ -492,9 +512,11 @@ def _run_section(
     errors: Dict[str, str],
     scaffold_readme: Optional[str],
     udid: Optional[str] = None,
+    credentials: Optional[Dict[str, List[str]]] = None,
 ) -> List[str]:
     """Prerequisites, then the exact commands for each written target. ``udid``: the device the
-    crawl ran on, if known."""
+    crawl ran on, if known; ``credentials``: the sign-in variables each target reads."""
+    credentials = credentials or {}
     if not targets and not errors:
         return ["No tests were generated: the crawl found no screen with a locatable element (see `inventory.md`).", ""]
     lines = ["### Before you run", ""]
@@ -509,9 +531,12 @@ def _run_section(
         lines += _device_lines(platforms, udid)
     if len(platforms) > 1:
         lines.append("- `MOBISCOUT_PLATFORM=android` or `MOBISCOUT_PLATFORM=ios` picks the platform the suite runs on.")
+    lines += _credential_lines(credentials)
     lines.append("")
     for target in targets:
-        lines += _target_commands(target, target in framework_targets, defect_tests.get(target, 0))
+        lines += _target_commands(
+            target, target in framework_targets, defect_tests.get(target, 0), credentials.get(target, [])
+        )
     for target, error in errors.items():
         lines += [f"### `{target}/`", "", f"Not generated ({error}): see `{target}/GENERATION_ERROR.md`.", ""]
     if scaffold_readme:
@@ -576,21 +601,45 @@ def _device_lines(platforms: Sequence[str], udid: Optional[str]) -> List[str]:
     return lines
 
 
+def _credential_lines(credentials: Dict[str, List[str]]) -> List[str]:
+    """The sign-in the crawl passed, as the variables to set — never the values, which the kit
+    does not hold."""
+    names = list(dict.fromkeys(name for found in credentials.values() for name in found))
+    if not names:
+        return []
+    listed = " and ".join(", ".join(f"`{n}`" for n in names).rsplit(", ", 1))
+    return [
+        f"- The sign-in the crawl passed: set {listed} to the test account's "
+        f"value{'s' if len(names) > 1 else ''}. The kit does not store "
+        f"{'them' if len(names) > 1 else 'it'}: a test that signs in fails, naming the variable, when it is not set."
+    ]
+
+
 def _folders(targets: Sequence[str]) -> str:
     """Targets as their folders: "`a/`, `b/`"."""
     return ", ".join(f"`{t}/`" for t in targets)
 
 
-def _target_commands(target: str, framework: bool, defect_count: int) -> List[str]:
-    """How to run one target: its folder, setup, and the suite with and without defect tests."""
+def _target_commands(target: str, framework: bool, defect_count: int, credentials: Sequence[str] = ()) -> List[str]:
+    """How to run one target: its folder, setup, and the suite with and without defect tests.
+    ``credentials``: the sign-in variables its tests read, for the runners that do not read the
+    environment themselves (Maestro takes them as ``-e``, Espresso as instrumentation arguments)."""
     lines = [f"### `{target}/`", ""]
     run = _FRAMEWORK_RUN.get(target) if framework else None
     if run is None:
         if target == "kotlin_espresso":
-            return lines + [_ESPRESSO_NOTE.format(target=target), ""]
+            note = _ESPRESSO_NOTE.format(target=target)
+            if credentials:
+                args = " ".join(f"-Pandroid.testInstrumentationRunnerArguments.{n}=..." for n in credentials)
+                note += f" Pass the sign-in values as instrumentation arguments: `{args}`."
+            return lines + [note, ""]
         command = _FLAT_RUN.get(target)
         if command is None:
             return lines + [_FLAT_NOTE.format(target=target), ""]
+        if target == "maestro" and credentials:
+            command = command.replace(
+                "maestro test", "maestro test " + " ".join(f'-e {n}="${n}"' for n in credentials), 1
+            )
         return lines + ["```bash", command.format(target=target), "```", ""]
     commands = [f"cd {target}", *run.get("setup", [])]
     if defect_count and run.get("without_defects"):
