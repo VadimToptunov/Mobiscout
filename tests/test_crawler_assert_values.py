@@ -104,7 +104,7 @@ def test_assert_values_keeps_the_existing_visible_assertions():
 
 
 def test_python_pytest_emitter_renders_text_equals_assertion():
-    """A TEXT_EQUALS step must render as a `.text == "<value>"` assertion."""
+    """A TEXT_EQUALS step must render as an element `.text == "<value>"` assertion."""
     value = "€1,204.55"
     model = TestModel(
         name="ValuePin",
@@ -127,4 +127,4 @@ def test_python_pytest_emitter_renders_text_equals_assertion():
         ],
     )
     src = "\n".join(get_emitter("python_pytest").emit(model).values())
-    assert f".text == {py_str(value)}" in src
+    assert f"lambda e: e.text) == {py_str(value)}" in src
