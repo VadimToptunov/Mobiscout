@@ -294,10 +294,11 @@ def test_preference_key_constants_named_by_the_identifier_are_low(tmp_path):
         private const val SECRET_KEY = "secret_key"
         const val PASSWORD_KEY = "user_password_pref"
         const val TOKEN_KEY = "com.bank.app.AUTH_TOKEN"
+        const val KEY = "chaosbank.session.token"
         """,
     )
     keys = [f for f in _sast(src) if f.vulnerability_type == VulnerabilityType.HARDCODED_KEY]
-    assert sorted({f.line_number for f in keys}) == [2, 3, 4, 5, 6]
+    assert sorted({f.line_number for f in keys}) == [2, 3, 4, 5, 6, 7]
     assert all(f.severity == Severity.LOW and f.metadata == {"confidence": "possible"} for f in keys)
     secrets = HardcodedSecretsScanner().scan_file(src)
     assert secrets and all(s.risk_level == RiskLevel.LOW for s in secrets)

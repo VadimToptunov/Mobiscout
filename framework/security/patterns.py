@@ -240,7 +240,8 @@ STRUCTURAL_FP_PATTERNS = [
 #   - it starts or ends with pref/prefs/preference(s): PREF_PASSWORD, authTokenPref;
 #   - it is a stored field + "key": PASSWORD_KEY, TOKEN_KEY, passwordKey (not AES_KEY, secretKey);
 #   - an UPPER_SNAKE constant whose value restates it: SECRET_KEY = "secret_key",
-#     KEY_PASSWORD = "password" (a leading KEY_/PREF_/EXTRA_/ARG_ dropped).
+#     KEY_PASSWORD = "password" (a leading KEY_/PREF_/EXTRA_/ARG_ dropped);
+#   - a bare KEY constant holding a dotted namespace: KEY = "chaosbank.session.token".
 _ASSIGNMENT = re.compile(r"""["']?([A-Za-z_$][\w$]*)["']?\s*(?::\s*[\w.<>?\[\], ]+?\s*)?[=:]\s*@?["']([^"'\n]*)["']""")
 _NAME_SHAPED = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:[._-][A-Za-z0-9]+)*")
 _IDENTIFIER_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
@@ -272,6 +273,8 @@ def names_a_setting(text: str) -> bool:
         return True
     if not identifier.isupper():
         return False
+    if words == ["key"] and value.count(".") >= 2:
+        return True
     stated = words[1:] if words[0] in _NAME_PREFIXES else words
     return _words(value) in (words, stated)
 
