@@ -6,7 +6,7 @@ import framework.crawler.pipeline as pipeline
 from framework.crawler.pipeline import run_kits
 
 
-def _fake_run_kit(config):
+def _fake_run_kit(config, **_):
     # echo the package so the aggregation is checkable
     return {"package": config["package"], "screens": 3, "cases": 5}
 
@@ -23,7 +23,7 @@ def test_one_kit_per_config_aggregated(monkeypatch):
 
 
 def test_one_failure_does_not_sink_the_batch(monkeypatch):
-    def flaky(config):
+    def flaky(config, **_):
         if config["package"] == "com.bad":
             raise RuntimeError("device offline")
         return _fake_run_kit(config)
@@ -42,7 +42,7 @@ def test_parallel_runs_all_configs(monkeypatch):
     assert {r["package"] for r in results} == {c["package"] for c in configs}
 
 
-def _echo_output(config):
+def _echo_output(config, **_):
     # echo the output dir run_kit was handed, so isolation is checkable
     return {"package": config.get("package", ""), "output": config.get("output", "crawl-kit"), "screens": 1, "cases": 1}
 

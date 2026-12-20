@@ -18,10 +18,11 @@ now live in :mod:`framework.crawler.models` and the page-source parsing in
 
 from __future__ import annotations
 
+import re
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Deque, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Deque, Dict, List, Optional, Tuple
 
 from framework.crawler.errors import CrawlerDriverError
 from framework.crawler.form_values import (
@@ -70,6 +71,12 @@ SESSION_BLOCKLIST = (
     "log out",
     "sign out",
     "signout",
+    # The same in the languages a crawl most often meets (word-boundary matched).
+    "abmelden",
+    "déconnexion",
+    "se déconnecter",
+    "cerrar sesión",
+    "выйти",
 )
 
 # Labels for destructive or financial actions. Blocked by default so a crawl of a
@@ -82,12 +89,35 @@ SESSION_BLOCKLIST = (
 DESTRUCTIVE_BLOCKLIST = (
     "delete",
     "remove account",
+    "close account",
     "deactivate",
+    "deregister",
+    "unsubscribe",
+    "cancel subscription",
+    "factory reset",
+    "erase",
+    "wipe",
+    "uninstall",
+    "löschen",
+    "supprimer",
+    "eliminar",
+    "borrar",
+    "удалить",
 ) + _FINANCIAL_LABELS
 
 # Element labels containing any of these are never tapped by default — they are
 # destructive or would leave the app / session.
 DEFAULT_BLOCKLIST = SESSION_BLOCKLIST + DESTRUCTIVE_BLOCKLIST
+
+
+def _id_words(resource_id: str) -> str:
+    """A resource id / accessibility identifier as the words it spells, so the blocklist
+    can read it: "com.app:id/btn_delete" -> "btn delete", "deleteAccountButton" ->
+    "delete account button". Word-boundary matching can't see "delete" inside either raw form."""
+    name = (resource_id or "").rsplit("/", 1)[-1]
+    name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", name)
+    return re.sub(r"[_\-.]+", " ", name).strip()
+
 
 # Tap-order priority by semantic role (lower = tapped sooner). High-leverage
 # controls first so a bounded crawl spends its budget on navigation and primary
@@ -151,11 +181,16 @@ class AppCrawler:
         allow_destructive: bool = False,
         max_seconds: float = 0.0,
         max_novelty_gap: int = 25,
+        should_stop: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.driver = driver
         self.app_package = app_package
         self.max_steps = max_steps
         self.max_depth = max_depth
+        # External stop request (the IDE's Cancel, via the daemon's kit/cancel). Polled at
+        # the same loop boundaries as the budgets, so a cancel ends the crawl at the next
+        # step and keeps the map gathered so far — like an expired budget, but flagged.
+        self._should_stop = should_stop
         # Wall-clock budget (0 = disabled). A step-only budget can't bound a crawl
         # whose per-step device reads are slow (e.g. an Android hybrid screen whose
         # uiautomator dump crawls) — the deadline caps total run time regardless.
@@ -258,9 +293,16 @@ class AppCrawler:
         as blocked only when ``money_context`` — the screen shows a money field. So an OTP
         "Send code" or a chat "Send" is still crawled, while "Send" on a transfer form is not.
         """
-        label = element.label.strip().lower()
+        # Every name the control shows (text and content-desc can differ: "Edit" / "Delete").
+        # The id is read only when it shows none — an icon button ("btn_delete",
+        # "deleteAccountButton"); a labelled control's id names its flow, not its action
+        # ("Cancel" with id btn_cancel_transfer is the safe way off a transfer sheet).
+        names = [n for n in (element.text, element.content_desc) if n and n.strip()] or [
+            _id_words(element.resource_id) or element.label
+        ]
+        haystack = "\n".join(n.strip().lower() for n in names)
         for b in self.blocklist:
-            if not _label_has_token(b, label):
+            if not _label_has_token(b, haystack):
                 continue
             if self._context_gated and not money_context and b in _CONTEXT_FINANCIAL_LABELS:
                 continue  # ambiguous verb, no money field on this screen → not blocked
@@ -332,19 +374,30 @@ class AppCrawler:
             screen = parse_screen(self.driver.page_source())
         except Exception:
             return False
+        safe: List[Tuple[bool, int, int, CrawlElement]] = []
         for element in screen.elements:
-            label = (element.text or element.content_desc or "").strip().lower()
+            # Typographic apostrophes ("Don’t allow", as iOS and most localised apps write
+            # it) must read as the ASCII ones the unsafe list spells.
+            label = (element.text or element.content_desc or "").strip().lower().replace("\u2019", "'")
             # Whole-word match, not substring: a bare `in` fired "ok" on "Book"/"Cookies"/
             # "Unlock" and "allow" on "Allowance", tapping an ordinary control while thinking
             # it dismissed a system dialog. _label_has_token is the same word-boundary check
             # _blocked already uses.
-            if not (label and element.bounds and any(_label_has_token(k, label) for k in self._SAFE_DIALOG_LABELS)):
+            ranks = [i for i, k in enumerate(self._SAFE_DIALOG_LABELS) if _label_has_token(k, label)]
+            if not (label and element.bounds and ranks):
                 continue
             if any(_label_has_token(n, label) for n in self._UNSAFE_DIALOG_LABELS):
                 continue  # "Don't allow"/"Deny" — matches "allow" but must not be tapped
-            self.driver.tap(*element.center)
-            return True
-        return False
+            safe.append((not element.clickable, min(ranks), len(label), element))
+        if not safe:
+            return False
+        # The dialog's button, not its message: "Allow Example to send you notifications?"
+        # contains "allow" too. A clickable control beats static text, then the label's place
+        # in _SAFE_DIALOG_LABELS ("While using the app" over "Only this time", whose one-time
+        # grant comes back after every relaunch), then the shortest label.
+        safe.sort(key=lambda t: t[:3])
+        self.driver.tap(*safe[0][3].center)
+        return True
 
     # How many stacked non-terminal obstacles (onboarding page, then a consent
     # banner, then a rate-us nag) to clear before treating a screen as content.
@@ -371,7 +424,9 @@ class AppCrawler:
         # error is mapped once instead of retried forever.
         for _ in range(self._MAX_OBSTACLES):
             try:
-                if clear_obstacle(self.driver, screen) is None and error_retry(self.driver, screen) is None:
+                money = self._money_screen(screen)
+                blocked = lambda e, m=money: self._blocked(e, money_context=m)  # noqa: E731
+                if clear_obstacle(self.driver, screen, blocked) is None and error_retry(self.driver, screen) is None:
                     break
                 screen = parse_screen(self.driver.page_source())
             except Exception:
@@ -419,16 +474,28 @@ class AppCrawler:
         if not parent_fp or self._current_fp() == parent_fp:
             self._plain_back = bool(parent_fp)
             return True
-        # Still off the parent — likely a modal. Try an explicit dismissal control.
+        # Still off the parent — likely a modal. Try an explicit dismissal control: an exact
+        # "Close"/"Cancel"/"Done" first, a label merely containing close/cancel only after,
+        # and never a blocked one — "Close account and delete all data" contains "close".
         screen = parse_screen(self.driver.page_source())
-        for element in screen.interactive():
-            label = element.label.strip().lower()
-            if self._own(element) and (label in self._DISMISS_LABELS or "close" in label or "cancel" in label):
-                self.driver.tap(*element.center)
-                self._recover()
-                if self._current_fp() == parent_fp:
-                    return True
-                break
+        money = self._money_screen(screen)
+        candidates = [
+            e
+            for e in screen.interactive()
+            if self._own(e)
+            and not self._blocked(e, money_context=money)
+            and (
+                (label := e.label.strip().lower()) in self._DISMISS_LABELS
+                or _label_has_token("close", label)
+                or _label_has_token("cancel", label)
+            )
+        ]
+        candidates.sort(key=lambda e: e.label.strip().lower() not in self._DISMISS_LABELS)
+        if candidates:
+            self.driver.tap(*candidates[0].center)
+            self._recover()
+            if self._current_fp() == parent_fp:
+                return True
         # Last resort: a downward swipe, the near-universal "dismiss sheet" gesture.
         self._scroll("up")
         self._recover()
@@ -492,6 +559,11 @@ class AppCrawler:
         # Every entry must be labelled: an unlabelled bottom control is decoration or a
         # single action, not a named destination.
         row = [e for e in row if e.label.strip()]
+        # A blocked entry is never a tab: a banking bar's "Transfer" is dropped while Home /
+        # Cards / Profile are still learned, and a "Cancel | Pay now" action bar falls below
+        # _MIN_NAV_ENTRIES once "Pay now" is out.
+        money = self._money_screen(screen)
+        row = [e for e in row if not self._blocked(e, money_context=money)]
         if len(row) >= self._MIN_NAV_ENTRIES:
             self._nav_keys = {self._element_key(e) for e in row}
 
@@ -580,6 +652,10 @@ class AppCrawler:
         return result
 
     def _explore(self, result: CrawlResult) -> None:
+        # A cancel that arrived during driver setup (Appium start, a WDA build) must stop
+        # the crawl before its first device action — the budget checks come later.
+        if self._cancelled(result):
+            return
         # Only crawl if we actually start on the app under test — recover first from
         # any launch-time drift or blocking dialog (capricious devices are common).
         if not self._on_app():
@@ -605,6 +681,9 @@ class AppCrawler:
         entry_link = next((e for e in screen.interactive() if self._own(e)), None)
         if entry_link is None and screen.elements:
             entry_link = screen.elements[0]
+        # Gates and the entry form type and tap before the first budget check: honour a cancel first.
+        if self._cancelled(result):
+            return
         if self._pass_gates(screen):
             passed = parse_screen(self.driver.page_source())
             if passed.fingerprint:
@@ -625,6 +704,8 @@ class AppCrawler:
                 if entry_link is not None and passed.fingerprint != entry_fp:
                     result.transitions.append(Transition(entry_fp, entry_link, passed.fingerprint, kind="gate"))
 
+        if self._cancelled(result):
+            return
         # Exercise this screen's form both ways (invalid→error, then valid) so
         # form-gated flows are reachable and validation states get discovered.
         self._handle_form(result, screen)
@@ -670,9 +751,12 @@ class AppCrawler:
         """
         roots: List[Tuple[CrawlElement, CrawlScreen]] = []
         seen_fps = set()
+        money = self._money_screen(home)
         for tab in nav:
             if not self._within_budget(result):
                 break
+            if self._blocked(tab, money_context=money):
+                continue
             self.driver.tap(*tab.center)
             result.steps += 1
             if not self._on_app():
@@ -894,10 +978,22 @@ class AppCrawler:
         self._note_screen(result, outcome.fingerprint)
         return self._go_back(screen.fingerprint)  # positive branch only if we actually landed back
 
+    def _cancelled(self, result: CrawlResult) -> bool:
+        """True when an external stop was requested (see ``should_stop``); flags the result."""
+        if self._should_stop is not None and self._should_stop():
+            # Partial, never silent: the kit built from this map must read as "as far as
+            # we got", not as the app's real shape (see CrawlResult.ended_early).
+            if not result.ended_early:
+                result.ended_early = f"cancelled by the user after {len(result.screens)} screen(s)"
+            return True
+        return False
+
     def _within_budget(self, result: CrawlResult) -> bool:
         """All three budgets: the step count, the wall clock (when set), and the
         novelty plateau (when set). Checked at every loop boundary so a slow device
         caps total run time and a saturated crawl stops instead of re-treading."""
+        if self._cancelled(result):
+            return False
         if result.steps >= self.max_steps or time.monotonic() >= self._deadline:
             return False
         # Re-anchor the plateau counter whenever the map grew a new screen template.

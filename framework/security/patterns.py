@@ -28,7 +28,9 @@ from typing import Dict, List, Tuple
 URL = r'https?://[^\s"\'<>]+'
 IPV4 = r"\b(?:\d{1,3}\.){3}\d{1,3}\b"
 # Fixed email class: the historical ``[A-Z|a-z]`` also matched a literal ``|``.
-EMAIL = r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+# Local part / domain bounded to the RFC 5321 maxima (64 / 253): unbounded, the local part
+# re-scanned to the end of the text from every word boundary — quadratic on dotted runs.
+EMAIL = r"\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,}\b"
 AWS_ACCESS_KEY_ID = r"AKIA[0-9A-Z]{16}"
 GOOGLE_API_KEY = r"AIza[0-9A-Za-z\-_]{35}"
 FIREBASE_DB_URL = r"[a-z0-9-]+\.firebaseio\.com"

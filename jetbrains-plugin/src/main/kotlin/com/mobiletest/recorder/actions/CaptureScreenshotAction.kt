@@ -51,7 +51,12 @@ class CaptureScreenshotAction : AnAction() {
                     Base64.getDecoder().decode(base64Data)
                 } catch (ex: Exception) {
                     ApplicationManager.getApplication().invokeLater {
-                        Notifier.error(project, "Error", "Failed to capture screenshot: ${ex.message}")
+                        Notifier.error(
+                            project,
+                            "Screenshot",
+                            "Couldn't capture the screen: ${Notifier.userMessage(ex)}",
+                            Notifier.showEngineLogAction(project),
+                        )
                     }
                     return
                 }

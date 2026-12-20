@@ -337,14 +337,16 @@ def test_oversized_request_is_rejected_before_parsing(server):
 
 def test_kit_generate_defaults_a_wall_clock_budget(server, monkeypatch):
     captured = {}
-    monkeypatch.setattr("framework.crawler.pipeline.run_kit", lambda config: captured.update(config) or {"screens": 0})
+    monkeypatch.setattr(
+        "framework.crawler.pipeline.run_kit", lambda config, **_: captured.update(config) or {"screens": 0}
+    )
     server.handle_kit_generate({"package": "com.x"})
     assert captured["max_seconds"] == server._DEFAULT_KIT_MAX_SECONDS
 
 
 def test_kit_generate_respects_caller_supplied_max_seconds(server, monkeypatch):
     captured = {}
-    monkeypatch.setattr("framework.crawler.pipeline.run_kit", lambda config: captured.update(config) or {})
+    monkeypatch.setattr("framework.crawler.pipeline.run_kit", lambda config, **_: captured.update(config) or {})
     server.handle_kit_generate({"package": "com.x", "max_seconds": 30})
     assert captured["max_seconds"] == 30
 
@@ -353,7 +355,7 @@ def test_flow_get_graph_defaults_the_same_wall_clock_budget(server, monkeypatch)
     """flow/getGraph crawls too — without the backstop a wedged device blocks every
     later RPC on the single-threaded daemon."""
     captured = {}
-    monkeypatch.setattr("framework.crawler.pipeline.crawl_graph", lambda config: captured.update(config) or {})
+    monkeypatch.setattr("framework.crawler.pipeline.crawl_graph", lambda config, **_: captured.update(config) or {})
     server.handle_flow_get_graph({"package": "com.x"})
     assert captured["max_seconds"] == server._DEFAULT_KIT_MAX_SECONDS
 

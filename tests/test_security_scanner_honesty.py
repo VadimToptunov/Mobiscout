@@ -6,6 +6,8 @@ explicit coverage finding whenever it could not inspect the manifest/bytecode, s
 an empty result is never mistaken for a clean bill of health. These pin both.
 """
 
+import plistlib
+import struct
 import zipfile
 
 from framework.security.scanner import AndroidSecurityScanner, IOSSecurityScanner
@@ -58,8 +60,76 @@ def test_non_apk_file_is_not_reported_as_secure(tmp_path):
     assert any("Partial analysis" in f.title for f in findings)
 
 
+def _make_ipa(path, info):
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("Payload/Fake.app/Info.plist", plistlib.dumps(info))
+        z.writestr("Payload/Fake.app/Fake", b"\xcf\xfa\xed\xfe" + b"\x00" * 64)  # Mach-O magic only
+    return path
+
+
 def test_ios_scan_is_honest(tmp_path):
     ipa = tmp_path / "app.ipa"
     ipa.write_bytes(b"not analyzed")
     findings = IOSSecurityScanner().scan(ipa)
     assert any("Partial analysis" in f.title for f in findings)
+    # Nothing could be read, so nothing may be claimed: the only finding is the coverage note.
+    assert [f.severity.value for f in findings] == ["info"], _titles(findings)
+    assert "Info.plist" in findings[0].description
+
+
+def test_ios_scan_makes_no_pie_claim_without_macho_evidence(tmp_path):
+    ipa = _make_ipa(tmp_path / "app.ipa", {"CFBundleIdentifier": "com.example.fake"})
+    findings = IOSSecurityScanner().scan(ipa)
+    assert not [f for f in findings if "PIE" in f.title], _titles(findings)
+    assert [f.severity.value for f in findings] == ["info"], _titles(findings)
+
+
+def test_ios_scan_reads_info_plist_and_reports_ats_disabled(tmp_path):
+    ipa = _make_ipa(
+        tmp_path / "app.ipa",
+        {"CFBundleIdentifier": "com.example.fake", "NSAppTransportSecurity": {"NSAllowsArbitraryLoads": True}},
+    )
+    ats = [f for f in IOSSecurityScanner().scan(ipa) if f.title == "ATS Disabled"]
+    assert ats and ats[0].severity.value == "high"
+
+
+def test_ios_scan_does_not_report_ats_when_arbitrary_loads_is_false(tmp_path):
+    ipa = _make_ipa(tmp_path / "app.ipa", {"NSAppTransportSecurity": {"NSAllowsArbitraryLoads": False}})
+    assert "ATS Disabled" not in _titles(IOSSecurityScanner().scan(ipa))
+
+
+def test_ios_scan_survives_a_malformed_info_plist(tmp_path):
+    ipa = tmp_path / "app.ipa"
+    with zipfile.ZipFile(ipa, "w") as z:
+        z.writestr("Payload/Fake.app/Info.plist", b"<plist><dict><key>truncated")
+    findings = IOSSecurityScanner().scan(ipa)
+    assert [f.severity.value for f in findings] == ["info"], _titles(findings)
+
+
+def _corrupt_deflated_entry(archive, name, data):
+    """Write ``name`` deflated, then make its stream invalid (block type 0b11 is reserved),
+    so reading it raises ``zlib.error`` — what a damaged download / bad copy produces."""
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr(name, data)
+    with zipfile.ZipFile(archive) as z:
+        info = z.getinfo(name)
+    raw = bytearray(archive.read_bytes())
+    # Local file header: 30 fixed bytes, then the name and extra field, then the data.
+    name_len, extra_len = struct.unpack_from("<HH", raw, info.header_offset + 26)
+    raw[info.header_offset + 30 + name_len + extra_len] = 0xFF
+    archive.write_bytes(bytes(raw))
+    return archive
+
+
+def test_ios_scan_survives_a_corrupt_deflate_stream(tmp_path):
+    ipa = _corrupt_deflated_entry(
+        tmp_path / "app.ipa", "Payload/Fake.app/Info.plist", plistlib.dumps({"CFBundleIdentifier": "x" * 200})
+    )
+    findings = IOSSecurityScanner().scan(ipa)
+    assert [f.severity.value for f in findings] == ["info"], _titles(findings)
+    assert "Info.plist" in findings[0].description
+
+
+def test_android_scan_survives_a_corrupt_deflate_stream(tmp_path):
+    apk = _corrupt_deflated_entry(tmp_path / "app.apk", "classes.dex", b"dex\n035\x00" + b"Lcom/example/A;" * 50)
+    assert any("Partial analysis" in f.title for f in AndroidSecurityScanner().scan(apk))

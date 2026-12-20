@@ -12,6 +12,13 @@ on:
   release:
     types: [ published ]
 
+# A new push to a PR supersedes its previous run: cancel that one instead of letting both
+# hold runners (the full matrix is ~15 jobs). Pushes to master, tags and releases each get
+# their own group (run_id), so a release or post-merge run is never cancelled or skipped.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   PYTHON_VERSION: '3.13'
   RUST_VERSION: 'stable'

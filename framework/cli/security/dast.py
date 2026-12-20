@@ -174,6 +174,12 @@ def ssl(host: str, port: int) -> None:
     help="Confirm you are authorized to actively test this target (skips the interactive prompt).",
 )
 @click.option("--rate", type=float, default=5.0, show_default=True, help="Max requests/second when --active.")
+@click.option(
+    "--allow-unsafe-methods",
+    is_flag=True,
+    help="With --active, also probe endpoints using any method other than GET/HEAD/OPTIONS (e.g. POST/PUT/PATCH/"
+    "DELETE, which can change data; skipped by default).",
+)
 def api(
     base_url: str,
     auth_header: Optional[str],
@@ -181,6 +187,7 @@ def api(
     active: bool,
     authorize: bool,
     rate: float,
+    allow_unsafe_methods: bool,
 ) -> None:
     """
     Test API security vulnerabilities.
@@ -189,7 +196,9 @@ def api(
     ``--active`` it probes each endpoint for injection, auth bypass, missing rate limiting and
     CORS misconfiguration — which sends attack traffic, so it only runs against a target you
     confirm you are authorized to test (``--authorize`` or the interactive prompt), rate-limited
-    by ``--rate``.
+    by ``--rate``. Requests never leave the base URL's host (redirects are not followed), and
+    endpoints using any method other than GET/HEAD/OPTIONS are skipped unless
+    ``--allow-unsafe-methods`` is passed.
 
     Example:
         mobiscout security api https://api.example.com
@@ -207,7 +216,9 @@ def api(
         if not authorized:
             console.print("[yellow]Active scanning not authorized — nothing was sent.[/yellow]")
             raise SystemExit(2)
-        active_config = ActiveScanConfig(active=True, authorized=True, rate_limit_rps=rate)
+        active_config = ActiveScanConfig(
+            active=True, authorized=True, rate_limit_rps=rate, allow_unsafe_methods=allow_unsafe_methods
+        )
 
     analyzer = DASTAnalyzer(active_config)
 
