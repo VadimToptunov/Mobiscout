@@ -401,8 +401,16 @@ class AppCrawler:
         its own window's root. A dump with no element of the app — a null root, an empty tree,
         or only the status bar and other system UI while the app is in front — is the device
         failing to read the app (it stalled or timed out), not a screen of the app. A screen
-        of the app with nothing on it to tap or read is still a screen (see note_empty_screens)."""
-        return any(self._own(e) for e in screen.elements)
+        of the app with nothing on it to tap or read is still a screen (see note_empty_screens).
+
+        A system gate a configured waypoint matches is an answer too: Android's BiometricPrompt
+        is a SystemUI window over the app's still-resumed activity, so its dump holds only
+        com.android.systemui nodes — and _pass_gates must still see it to pass the gate."""
+        if any(self._own(e) for e in screen.elements):
+            return True
+        from framework.crawler.waypoints import matches
+
+        return bool(screen.elements) and any(matches(wp, screen) for wp in self.waypoints)
 
     def _on_app(self) -> bool:
         return self.driver.current_package() == self.app_package

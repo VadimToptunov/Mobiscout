@@ -177,3 +177,75 @@ def test_one_failed_dump_mid_crawl_is_read_again_and_the_crawl_carries_on(bad):
     }
     assert result.not_explored == []
     assert result.stop_reason == "explored"
+
+
+# Android's BiometricPrompt: a SystemUI window over the app's still-resumed activity. The dump
+# of the active window holds only com.android.systemui nodes, yet the device answered — it is
+# a gate, and a configured biometric waypoint must still see it and pass it.
+_SUI = "com.android.systemui"
+_VAULT_HOME = _screen(
+    _node("home.title", (0, 0, 900, 80), "Home", clickable=False, cls="android.widget.TextView"),
+    _node("home.vault", (0, 100, 300, 200), "Open vault", cls="android.widget.Button"),
+)
+_BIOMETRIC_PROMPT = _screen(
+    _node("", (0, 1200, 1080, 2400), clickable=False, cls="android.widget.FrameLayout", package=_SUI),
+    _node(f"{_SUI}:id/title", (100, 1300, 980, 1380), "Unlock vault", False, "android.widget.TextView", _SUI),
+    _node(
+        f"{_SUI}:id/indicator",
+        (100, 1400, 980, 1460),
+        "Touch the fingerprint sensor",
+        False,
+        "android.widget.TextView",
+        _SUI,
+    ),
+    _node(f"{_SUI}:id/button_negative", (100, 2200, 400, 2300), "Cancel", True, "android.widget.Button", _SUI),
+)
+_VAULT = _screen(
+    _node("vault.title", (0, 0, 900, 80), "Vault", clickable=False, cls="android.widget.TextView"),
+    _node("vault.balance", (0, 100, 900, 200), "1,000", clickable=False, cls="android.widget.TextView"),
+)
+
+
+class _BiometricGatedDevice:
+    """Home -> 'Open vault' shows the system BiometricPrompt; a fingerprint opens the Vault."""
+
+    def __init__(self):
+        self.cur, self.nav = "home", []
+
+    def current_package(self):
+        return APP
+
+    def page_source(self):
+        return {"home": _VAULT_HOME, "prompt": _BIOMETRIC_PROMPT, "vault": _VAULT}[self.cur]
+
+    def refresh(self, wait=1.0):
+        return self.page_source()
+
+    def back(self):
+        if self.cur == "prompt":
+            self.cur = "home"
+        elif self.nav:
+            self.cur = self.nav.pop()
+
+    def tap(self, x, y):
+        if self.cur == "home" and 100 <= y <= 200:
+            self.nav.append("home")
+            self.cur = "prompt"
+        elif self.cur == "prompt" and y >= 2200:
+            self.cur = "home"
+            self.nav.pop()
+
+    def execute_script(self, script, args=None):
+        if script == "mobile: fingerprint" and self.cur == "prompt":
+            self.cur = "vault"
+
+
+def test_a_system_biometric_prompt_a_waypoint_matches_is_a_gate_not_a_stall():
+    from framework.crawler.waypoints import Waypoint
+
+    biometric = Waypoint(when={"text_contains": "fingerprint"}, action="biometric", data={"platform": "android"})
+    result = AppCrawler(_BiometricGatedDevice(), APP, max_steps=30, waypoints=[biometric]).crawl()
+
+    assert parse_screen(_VAULT).fingerprint in result.screens, "the screen behind the biometric gate is reached"
+    assert [w.action for w in result.auth_sequence] == ["biometric"]
+    assert "unreadable_screen" not in {g.reason for g in result.not_explored}
