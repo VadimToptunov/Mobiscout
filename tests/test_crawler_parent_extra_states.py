@@ -10,6 +10,7 @@ part of a screen's identity.
 
 from collections import deque
 
+from framework.crawler import classify as C
 from framework.crawler.app_crawler import AppCrawler, _Frame, parse_screen
 from framework.crawler.flutter_mode import build_flutter_screen
 from framework.crawler.models import MAX_EXTRA_STATES, CrawlResult, ExtraState
@@ -254,3 +255,30 @@ def test_inventory_without_extra_states_lists_none():
     data = inventory_json(CrawlResult(screens={screen.fingerprint: screen}))["screens"][0]
     assert data["extra_states"] == []
     assert [r["parent"] for r in data["elements"]] == [-1, 0, 0, 2]
+
+
+def test_inventory_classifies_extra_state_rows_in_one_batch(monkeypatch):
+    # Scroll states hold the data rows (unique text), so each would be a cache miss and a
+    # slow one-row model call; the inventory must batch them with the screen's elements.
+    calls = {"batch": 0, "single": 0}
+
+    class _FakeModel:
+        def predict_batch(self, feats):
+            calls["batch"] += 1
+            return [("text", 0.99) for _ in feats]
+
+        def predict(self, feat):
+            calls["single"] += 1
+            return ("text", 0.99)
+
+    monkeypatch.setattr(C, "_load_model", lambda: _FakeModel())
+    C.reset_cache()
+    screen = parse_screen(ANDROID_NESTED)
+    for i in range(3):
+        state = parse_screen(ANDROID_NESTED.replace('text="EUR"', f'text="Card payment {i}"')).elements
+        screen.extra_states.append(ExtraState("scroll", state))
+
+    data = inventory_json(CrawlResult(screens={screen.fingerprint: screen}), APP)["screens"][0]
+
+    assert len(data["extra_states"]) == 3
+    assert calls == {"batch": 1, "single": 0}

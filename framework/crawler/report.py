@@ -14,7 +14,7 @@ import json
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from framework.crawler.app_crawler import CrawlElement, CrawlResult
-from framework.crawler.classify import classify
+from framework.crawler.classify import classify, classify_many
 from framework.crawler.graph import build_graph, mermaid_block
 from framework.crawler.to_codegen import audit_accessibility, selector_for
 
@@ -67,6 +67,13 @@ def inventory_json(result: CrawlResult, app_package: str = "") -> Dict[str, Any]
     ``extra_states``; inventories written before these existed lack them, so a reader
     should default them (-1 / False / True / [])."""
     fps = list(result.screens)
+    # One batched model round-trip for every snapshot, extra states included: build_graph
+    # only warms the screens' own elements, and a scroll state's rows (unique text) would
+    # otherwise each cost a slow one-row prediction.
+    classify_many(
+        [e for screen in result.screens.values() for e in screen.elements]
+        + [e for screen in result.screens.values() for s in screen.extra_states for e in s.elements]
+    )
     screens = []
     for index, (fp, screen) in enumerate(result.screens.items(), 1):
         elements = _elements_json(screen.elements, app_package, screen.platform)
