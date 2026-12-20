@@ -35,7 +35,7 @@ def test_labelless_clickables_get_positional_locators():
 def test_labelled_element_prefers_its_real_locator():
     scr = parse_screen(
         '<hierarchy rotation="0">'
-        '<node class="android.widget.Button" resource-id="id/ok" text="OK" content-desc="" '
+        '<node class="android.widget.Button" resource-id="com.example:id/ok" text="OK" content-desc="" '
         'clickable="true" bounds="[0,0][50,50]"/></hierarchy>'
     )
     sel = selector_for(scr.elements[0], scr.elements, "android")

@@ -8,7 +8,8 @@ reused unchanged; this emitter maps it onto Maestro's command vocabulary and is 
 about the few concepts Maestro has no equivalent for.
 
   * one flow file per test case (``<case>.yaml``), each with an ``appId`` header
-  * ID / ACCESSIBILITY_ID -> ``id:``  (Maestro's id matches resource-id / a11y id)
+  * ID / ACCESSIBILITY_ID -> ``id:``  (Maestro's id matches resource-id / a11y id), and so
+                             does the ``//*[@resource-id=..]`` XPath of a bare id (testTag)
   * TEXT                  -> ``text:``
   * XPATH / CLASS_NAME    -> no equivalent; the step is annotated as skipped (a sign-in
                              field is located by an ``id:`` regex of its hints instead)
@@ -37,6 +38,7 @@ from framework.codegen.ir import (
     Step,
     TestCase,
     TestModel,
+    bare_resource_id,
     unsupported_flutter,
 )
 from framework.codegen.targets import Target, register
@@ -69,6 +71,9 @@ def _selector(sel: Optional[Selector]) -> Optional[Tuple[str, str]]:
         raise unsupported_flutter("The Maestro kit")
     if sel.strategy in (SelectorStrategy.ID, SelectorStrategy.ACCESSIBILITY_ID):
         return ("id", sel.value)
+    rid = bare_resource_id(sel)  # a Compose testTag / RN testID: Maestro's id: matches it as-is
+    if rid is not None:
+        return ("id", rid)
     if sel.strategy is SelectorStrategy.TEXT:
         return ("text", _text_regex(sel.value))
     return None

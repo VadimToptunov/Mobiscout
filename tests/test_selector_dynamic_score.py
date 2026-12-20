@@ -43,7 +43,7 @@ def test_stable_text_scores_higher_than_dynamic_text():
 def test_dynamic_penalty_does_not_change_tier_order():
     # A resource-id still wins primary over dynamic text (order unchanged).
     el = CrawlElement(
-        resource_id="id/total",
+        resource_id="com.example:id/total",
         text="Total: $99",
         content_desc="",
         class_name="android.widget.TextView",
