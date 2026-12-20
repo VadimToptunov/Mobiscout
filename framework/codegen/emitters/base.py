@@ -17,6 +17,7 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from framework.codegen.emitters._escape import single_line
 from framework.codegen.ir import TestModel, env_inputs, uses_otp
+from framework.codegen.launch_args import intent_extras
 
 # normpath collapses the ``emitters/../templates`` hop to ``codegen/templates`` — a
 # real directory. Without it, a frozen/onefile build (PyInstaller) can't resolve the
@@ -43,6 +44,8 @@ class Emitter(ABC):
         # here rather than per emitter — one target forgetting it emits a file
         # that no longer parses.
         self.env.filters["single_line"] = single_line
+        # Android launch arguments as `mobile: startActivity` extras: every Appium target relaunches with them.
+        self.env.filters["intent_extras"] = intent_extras
         # The variables a kit reads its sign-in values from: a template renders the lookup
         # helper only when the model types one, so a kit without a login carries none.
         self.env.globals["credentials"] = env_inputs

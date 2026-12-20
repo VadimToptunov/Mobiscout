@@ -27,7 +27,7 @@ import subprocess
 {{ session.options(platform, app_package, app_activity, launch_args) }}
 {% endif %}
 
-{{ session.session_class("multi" if multi else platform) }}
+{{ session.session_class("multi" if multi else platform, (apps.values() | selectattr("launch_args") | list) if multi else launch_args) }}
 
 def before_all(context):
     """The session the whole run shares (opened on the first scenario)."""

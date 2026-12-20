@@ -24,9 +24,15 @@ Model JSON: {"start": int, "screens": [[[by, value], ...], ...],
                                                 # is_displayed, is_enabled, text) fails stale; a
                                                 # re-find works. Each one fired is logged to
                                                 # $MOBISCOUT_FAKE_APP.stale.log
-             "session_killers": [[screen_idx, by, value], ...]}  # tapping it kills the SESSION
+             "session_killers": [[screen_idx, by, value], ...],  # tapping it kills the SESSION
                                                                 # (an Appium/driver crash): every
                                                                 # command fails until a new one opens
+             "launch": {"caps": {name: value}, "script": "mobile: ...", "params": {key: value}},
+             "gate": screen_idx}  # an app that needs launch arguments: it opens on `gate` unless
+                                  # the session's capabilities hold `caps` ("appium:" optional) and
+                                  # each relaunch (of a stopped app) is `script` with `params`;
+                                  # activate_app is a relaunch without them. Every relaunch is
+                                  # logged to $MOBISCOUT_FAKE_APP.launch.log as {"how", "ok"}
 """
 
 import json
@@ -124,7 +130,7 @@ class _Element:
 
 
 class _Driver:
-    def __init__(self, model):
+    def __init__(self, model, caps=None):
         self._screens = [{tuple(loc) for loc in scr} for scr in model.get("screens", [])]
         self._transitions = {(t[0], t[1], t[2]): t[3] for t in model.get("transitions", [])}
         self._reveals = {}
@@ -140,7 +146,23 @@ class _Driver:
         self._revealed = set()  # (screen, by, value) unlocked by a scroll
         self._typed = {}  # (by, value) -> text, to model input validation
         self._stale_once = [tuple(entry) for entry in model.get("stale_once", [])]
+        self._launch = model.get("launch")
+        self._gate = model.get("gate")
         self.current = self._start
+        if self._launch:
+            given = {k.replace("appium:", "", 1): v for k, v in (caps or {}).items()}
+            if any(given.get(k.replace("appium:", "", 1)) != v for k, v in self._launch["caps"].items()):
+                self.current = self._gate
+
+    def _relaunch(self, how, ok):
+        """Start the stopped app: where it opens depends on whether it got its launch arguments."""
+        with open(os.environ["MOBISCOUT_FAKE_APP"] + ".launch.log", "a", encoding="utf-8") as log:
+            log.write(json.dumps({"how": how, "ok": ok}) + "\n")
+        self._running = True
+        self._history = []
+        self.current = self._start if ok else self._gate
+        self._revealed.clear()
+        self._typed.clear()
 
     # navigation
     def _valid_input(self):
@@ -195,8 +217,16 @@ class _Driver:
         self._check()
         return 4 if self._running else 1  # running in the foreground / not running
 
+    def terminate_app(self, *_a, **_k):
+        self._check()
+        self._running = False
+
     def activate_app(self, *_a, **_k):
         self._check()
+        if self._launch:
+            if not self._running:  # a running app just comes to the front
+                self._relaunch("activateApp", False)
+            return
         self._running = True
         self._history = []
         self.current = self._start
@@ -214,6 +244,14 @@ class _Driver:
         return [_Element(self, by, value)] if self._present(by, value) else []
 
     def execute_script(self, name, *args):
+        if self._launch and name in ("mobile: clearApp", "mobile: terminateApp"):
+            self._running = False
+        if self._launch and name in ("mobile: launchApp", "mobile: startActivity", "mobile: activateApp"):
+            params = args[0] if args else {}
+            if not self._running:  # a running app ignores launch arguments: it comes to the front
+                wanted = self._launch["params"] if name == self._launch["script"] else None
+                self._relaunch(name, wanted is not None and all(params.get(k) == v for k, v in wanted.items()))
+            return None
         # A scroll reveals this screen's below-the-fold elements.
         if "scroll" in str(name).lower():
             for loc in self._reveals.get(self.current, ()):
@@ -262,7 +300,7 @@ def _install(model):
         if os.environ.get("MOBISCOUT_FAKE_CAPS"):
             with open(os.environ["MOBISCOUT_FAKE_CAPS"], "a", encoding="utf-8") as f:
                 f.write(json.dumps(getattr(options, "capabilities", {})) + "\n")
-        return _Driver(driver_holder["model"])
+        return _Driver(driver_holder["model"], getattr(options, "capabilities", {}))
 
     appium = types.ModuleType("appium")
     appium_webdriver = types.ModuleType("appium.webdriver")

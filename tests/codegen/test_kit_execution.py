@@ -142,8 +142,10 @@ def _shop() -> CrawlResult:
     return res
 
 
-def _emit_kit(result: CrawlResult, tmp: Path, fuzz: bool = False, waypoints=None) -> Path:
-    model = build_test_model(result, app_package="com.x", app_activity=".Main", fuzz=fuzz, waypoints=waypoints)
+def _emit_kit(result: CrawlResult, tmp: Path, fuzz: bool = False, waypoints=None, launch_args=None) -> Path:
+    model = build_test_model(
+        result, app_package="com.x", app_activity=".Main", fuzz=fuzz, waypoints=waypoints, launch_args=launch_args
+    )
     kit = tmp / "kit"
     kit.mkdir()
     for name, content in get_emitter("python_pytest").emit(model).items():
@@ -346,11 +348,11 @@ def test_no_navigation_test_rests_on_a_positional_locator(tmp_path):
 # --- the POM kit (--style pom): pages/ + conftest + tests that drive the page objects ---
 
 
-def _emit_pom_kit(result: CrawlResult, tmp: Path) -> Path:
+def _emit_pom_kit(result: CrawlResult, tmp: Path, launch_args=None) -> Path:
     """The framework-structured kit, run device-free. Its own conftest carries the driver
     fixture the POM tests need, so the fake app is PREPENDED to it rather than replacing
     it — the generated `webdriver.Remote(...)` then runs against the fake."""
-    model = build_test_model(result, app_package="com.x", app_activity=".Main")
+    model = build_test_model(result, app_package="com.x", app_activity=".Main", launch_args=launch_args)
     kit = tmp / "pom"
     for name, content in build_framework_kit(result, model, "com.x").items():
         path = kit / name
@@ -597,10 +599,12 @@ def test_pom_conftest_reads_the_appium_server_env_var():
 # --- a non-pytest target: the same crawl must not pass in one target and fail in another ---
 
 
-def _emit_bdd_kit(result: CrawlResult, tmp: Path, waypoints=None) -> Path:
+def _emit_bdd_kit(result: CrawlResult, tmp: Path, waypoints=None, launch_args=None) -> Path:
     """The python_pytest_bdd kit (feature file + step definitions). Its step module owns
     the driver fixture, so the fake app replaces the conftest outright."""
-    model = build_test_model(result, app_package="com.x", app_activity=".Main", waypoints=waypoints)
+    model = build_test_model(
+        result, app_package="com.x", app_activity=".Main", waypoints=waypoints, launch_args=launch_args
+    )
     kit = tmp / "bdd"
     for name, content in get_emitter("python_pytest_bdd").emit(model).items():
         path = kit / name
@@ -722,7 +726,7 @@ def test_flat_bdd_kit_runs_its_empty_input_scenario(tmp_path):
     assert re.search(r"empty_fields_is_rejected\S* PASSED", proc.stdout), proc.stdout
 
 
-def _emit_python_bdd_kit(result: CrawlResult, tmp: Path, flavour: str) -> Path:
+def _emit_python_bdd_kit(result: CrawlResult, tmp: Path, flavour: str, launch_args=None) -> Path:
     """A Page-Object BDD suite (pytest-bdd or Behave), run device-free: the fake app is
     prepended to the pytest-bdd conftest, and installed in-process ahead of Behave."""
     from framework.codegen.framework_bdd_python import render_behave, render_pytest_bdd
@@ -730,7 +734,9 @@ def _emit_python_bdd_kit(result: CrawlResult, tmp: Path, flavour: str) -> Path:
 
     ios = next(iter(result.screens.values())).platform == "ios"
     package = "" if ios else "com.x"
-    model = build_test_model(result, app_package="com.x", app_activity=None if ios else ".Main")
+    model = build_test_model(
+        result, app_package="com.x", app_activity=None if ios else ".Main", launch_args=launch_args
+    )
     render = render_behave if flavour == "behave" else render_pytest_bdd
     kit = tmp / flavour
     for name, content in render(build_framework_model(result, model, package or "com.x")).items():
@@ -865,19 +871,31 @@ def _re_rendering(app: dict) -> dict:
 _PY_KITS = ["pom", "pom_pytest_bdd", "pom_behave", "flat", "flat_bdd"]
 
 
-def _run_python_kit(result: CrawlResult, tmp: Path, kit: str, app: dict):
-    """Emit ``kit`` for ``result`` and run it against ``app``; returns the completed process
-    and what the fake made go stale during the run (kit_fake_conftest ``stale_once``)."""
+def _emit_python_kit(result: CrawlResult, tmp: Path, kit: str, launch_args=None) -> Path:
+    """Emit Python kit ``kit`` (one of ``_PY_KITS``) for ``result``; returns its folder."""
     if kit in ("pom_pytest_bdd", "pom_behave"):
         flavour = kit[len("pom_") :]
         pytest.importorskip("behave" if flavour == "behave" else "pytest_bdd")
-        path = _emit_python_bdd_kit(result, tmp, flavour)
-        proc = _run_python_bdd(path, app, flavour)
-    else:
-        if kit == "flat_bdd":
-            pytest.importorskip("pytest_bdd")
-        path = {"pom": _emit_pom_kit, "flat": _emit_kit, "flat_bdd": _emit_bdd_kit}[kit](result, tmp)
-        proc = _run_pytest(path, app, verbose=True)
+        return _emit_python_bdd_kit(result, tmp, flavour, launch_args=launch_args)
+    if kit == "flat_bdd":
+        pytest.importorskip("pytest_bdd")
+    return {"pom": _emit_pom_kit, "flat": _emit_kit, "flat_bdd": _emit_bdd_kit}[kit](
+        result, tmp, launch_args=launch_args
+    )
+
+
+def _run_emitted_python_kit(path: Path, kit: str, app: dict) -> subprocess.CompletedProcess:
+    """Run the emitted Python kit ``kit`` at ``path`` against ``app``."""
+    if kit in ("pom_pytest_bdd", "pom_behave"):
+        return _run_python_bdd(path, app, kit[len("pom_") :])
+    return _run_pytest(path, app, verbose=True)
+
+
+def _run_python_kit(result: CrawlResult, tmp: Path, kit: str, app: dict):
+    """Emit ``kit`` for ``result`` and run it against ``app``; returns the completed process
+    and what the fake made go stale during the run (kit_fake_conftest ``stale_once``)."""
+    path = _emit_python_kit(result, tmp, kit)
+    proc = _run_emitted_python_kit(path, kit, app)
     log = path / "_fake_app.json.stale.log"
     return proc, log.read_text(encoding="utf-8") if log.exists() else ""
 
@@ -923,3 +941,95 @@ def test_a_stale_element_reached_by_scrolling_is_still_retried(tmp_path, kit):
     proc, fired = _run_python_kit(result, tmp_path, kit, app)
     assert proc.returncode == 0, f"{kit} kit failed on a stale below-fold element:\n{proc.stdout}\n{proc.stderr}"
     assert fired, "nothing went stale: the test proves nothing"
+
+
+# --- launch arguments: the session AND every relaunch carry them (live gates 2026-12-20) ---
+#
+# ChaosBank starts past its sign-in only with the launch arguments the crawl used. The C# kit
+# relaunched each test with a plain ActivateApp, which drops them, and failed 20/20 on the
+# sign-in gate; the Android kits never passed them at all. The fake app below opens on an empty
+# gate unless it gets them — when the session opens and on every relaunch.
+
+# The crawl's launch arguments and how each Appium driver takes them, written out from the driver
+# docs (XCUITest: `appium:processArguments`, `mobile: launchApp` arguments; UiAutomator2:
+# `appium:optionalIntentArguments`, `mobile: startActivity` extras as [type, key, value]) — not
+# derived with the emitter's own helper.
+LAUNCH_ARGS = {"android": ["--es", "START_UNLOCKED", "true", "--ez", "DEMO", "true"], "ios": ["-StartUnlocked", "YES"]}
+LAUNCH = {
+    "android": {
+        "caps": {"appium:optionalIntentArguments": "--es START_UNLOCKED true --ez DEMO true"},
+        "script": "mobile: startActivity",
+        "params": {"extras": [["s", "START_UNLOCKED", "true"], ["z", "DEMO", "true"]]},
+    },
+    "ios": {
+        "caps": {"appium:processArguments": {"args": ["-StartUnlocked", "YES"]}},
+        "script": "mobile: launchApp",
+        "params": {"arguments": ["-StartUnlocked", "YES"]},
+    },
+}
+
+
+def needs_launch_args(app: dict, platform: str, launch=None) -> dict:
+    """``app`` (a fake-app model) as an app that opens on an empty gate unless it is started
+    with ``launch`` (by default the crawl's launch arguments, as ``platform``'s driver takes them)."""
+    app["screens"].append([])
+    app["gate"] = len(app["screens"]) - 1
+    app["launch"] = launch or LAUNCH[platform]
+    return app
+
+
+def other_launch_args(platform: str) -> dict:
+    """What an app that needs DIFFERENT launch arguments expects — the negative control."""
+    other = json.loads(json.dumps(LAUNCH[platform]))
+    for values in (other["caps"], other["params"]):
+        for key in values:
+            values[key] = json.loads(json.dumps(values[key]).replace("true", "false").replace("YES", "NO"))
+    return other
+
+
+def launches(log: Path) -> list:
+    """The relaunches the fake app logged: [{"how", "ok"}, ...]."""
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+
+
+@pytest.mark.parametrize("platform", ["android", "ios"])
+@pytest.mark.parametrize("kit", _PY_KITS)
+def test_the_session_and_every_relaunch_carry_the_crawls_launch_args(tmp_path, monkeypatch, kit, platform):
+    result = _ios_login_catalog() if platform == "ios" else _shared_chrome()
+    package = "" if platform == "ios" else "com.x"
+    path = _emit_python_kit(result, tmp_path, kit, launch_args=LAUNCH_ARGS[platform])
+    caps_file = tmp_path / "caps.jsonl"
+    monkeypatch.setenv("MOBISCOUT_FAKE_CAPS", str(caps_file))
+
+    proc = _run_emitted_python_kit(path, kit, needs_launch_args(_fake_app(result, package), platform))
+    assert proc.returncode == 0, f"{kit} on {platform} opened on the gate:\n{proc.stdout}\n{proc.stderr}"
+    sessions = [json.loads(line) for line in caps_file.read_text(encoding="utf-8").splitlines()]
+    ((cap, value),) = LAUNCH[platform]["caps"].items()
+    assert sessions and all(
+        {k.replace("appium:", "", 1): v for k, v in s.items()}.get(cap.replace("appium:", "", 1)) == value
+        for s in sessions
+    ), sessions
+    relaunched = launches(path / "_fake_app.json.launch.log")
+    assert all(r["ok"] for r in relaunched), relaunched
+    if kit != "flat_bdd":  # the flat BDD kit opens a new session per scenario instead of relaunching
+        assert relaunched, "the kit never relaunched the app: the test proves nothing"
+
+    # The teeth: an app that needs other launch arguments keeps the same kit on its gate.
+    (path / "_fake_app.json.launch.log").unlink(missing_ok=True)
+    other = needs_launch_args(_fake_app(result, package), platform, other_launch_args(platform))
+    proc = _run_emitted_python_kit(path, kit, other)
+    assert proc.returncode != 0, f"{kit} on {platform} passed on an app it never got past the gate of:\n{proc.stdout}"
+
+
+def test_a_relaunch_without_the_launch_args_lands_on_the_gate(tmp_path):
+    # The regression itself: the kit as it was (each test restarted with a plain activate_app)
+    # is red on the same app the kit above is green on.
+    result = _shared_chrome()
+    path = _emit_pom_kit(result, tmp_path, launch_args=LAUNCH_ARGS["android"])
+    conftest = path / "conftest.py"
+    source = conftest.read_text(encoding="utf-8")
+    assert "        _launch(driver)\n" in source
+    conftest.write_text(source.replace("        _launch(driver)\n", "        driver.activate_app(APP)\n"), "utf-8")
+    proc = _run_pytest(path, needs_launch_args(_fake_app(result, "com.x"), "android"), verbose=True)
+    assert proc.returncode != 0, proc.stdout
+    assert {"how": "activateApp", "ok": False} in launches(path / "_fake_app.json.launch.log")

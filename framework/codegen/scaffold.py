@@ -108,11 +108,16 @@ def _js_webdriverio(model: TestModel, server: str, target: str) -> Dict[str, str
         )
     else:
         activity = f"    'appium:appActivity': '{model.app_activity}',\n" if model.app_activity else ""
+        # On Android they are `am start` options (intent extras), passed as one string.
+        launch_args = ""
+        if model.launch_args:
+            launch_args = f"    'appium:optionalIntentArguments': {json.dumps(' '.join(model.launch_args))},\n"
         cap = (
             "    platformName: 'Android',\n"
             "    'appium:automationName': 'UiAutomator2',\n"
             f"    'appium:appPackage': '{model.app_package}',\n"
             f"{activity}"
+            f"{launch_args}"
             "    ...device(),\n"
         )
 

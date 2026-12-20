@@ -69,6 +69,11 @@ class {{ class_name }} {
 {% if model.app_activity %}
         options.setAppActivity({{ model.app_activity | kotlin_str }})
 {% endif %}
+{% if model.launch_args %}
+        // Launch arguments used during the crawl (intent extras, e.g. skip a login gate) — pass them
+        // so the test starts in the same state the flow was recorded in.
+        options.setCapability("optionalIntentArguments", {{ model.launch_args | join(" ") | kotlin_str }})
+{% endif %}
         device().forEach { (capability, value) -> options.setCapability(capability, value) } // which device: see device()
         driver = AndroidDriver(URL(SERVER), options)
 {% endif %}

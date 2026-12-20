@@ -626,6 +626,7 @@ def write_kit(
         errors=errors,
         scaffold_readme=scaffold_readme,
         udid=udid,
+        launch_args=model.launch_args,
     )
     report.info.append(f"How to run it: {out / 'README.md'}")
     return report

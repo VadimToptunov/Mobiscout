@@ -33,6 +33,7 @@ from framework.codegen.emitters._kotlin_common import by_expr, kotlin_str
 from framework.codegen.emitters._naming import camel, pascal
 from framework.codegen.framework_java import _methods, _var, platform_context
 from framework.codegen.framework_model import Call, FrameworkModel, PageDef, Scenario, repeated
+from framework.codegen.launch_args import intent_extras
 from framework.codegen.ir import Selector
 from framework.codegen.scaffold import APPIUM_JAVA_CLIENT_VERSION, SELENIUM_VERSION
 
@@ -87,6 +88,7 @@ def _env() -> Environment:
         kotlin_str_list=_kotlin_str_list,
         kdoc=_kdoc,
         by_items=_by_items,
+        intent_extras=intent_extras,
     )
     return env
 
@@ -194,7 +196,9 @@ def render_kotlin(fm: FrameworkModel) -> Dict[str, str]:
         f"{_SRC}/support/Session.kt": env.get_template("Session.kt.j2").render(
             ios=ios, app_package=fm.app_package, app_activity=fm.app_activity, launch_args=fm.launch_args, **ctx
         ),
-        f"{_SRC}/support/BaseTest.kt": env.get_template("BaseTest.kt.j2").render(ios=ios, **ctx),
+        f"{_SRC}/support/BaseTest.kt": env.get_template("BaseTest.kt.j2").render(
+            ios=ios, app_package=fm.app_package, app_activity=fm.app_activity, launch_args=fm.launch_args, **ctx
+        ),
         f"{_SRC}/pages/BasePage.kt": env.get_template("BasePage.kt.j2").render(
             ios=ios, busy=busy, app_package=fm.app_package, **ctx
         ),

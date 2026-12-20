@@ -1,0 +1,46 @@
+{# The launch arguments the crawl started the app with — shared by BaseTest (JUnit) and Hooks
+   (Cucumber). Session passes them as capabilities; every relaunch passes them again, since a
+   plain activateApp starts the app without them. #}
+
+{# The statement that starts the app with its launch arguments: ``drv`` runs it, ``app`` is the
+   app-id expression; continuation lines are indented 4 past the statement. #}
+{% macro call(drv, app, platform, app_id, app_activity, launch_args) -%}
+{% if platform == "ios" -%}
+{{ drv }}.executeScript("mobile: launchApp", mapOf("bundleId" to {{ app }}, "arguments" to listOf({{ launch_args | kotlin_str_list }})))
+{%- else -%}
+{{ drv }}.executeScript(
+    "mobile: startActivity",
+    mapOf(
+{% if app_activity %}
+        "component" to {{ (app_id ~ "/" ~ app_activity) | kotlin_str }},
+{% else %}
+        "package" to {{ app }},
+        "action" to "android.intent.action.MAIN",
+        "categories" to "android.intent.category.LAUNCHER",
+{% endif %}
+        "extras" to listOf({% for extra in launch_args | intent_extras %}listOf({{ extra | kotlin_str_list }}){% if not loop.last %}, {% endif %}{% endfor %}),
+    ),
+)
+{%- endif %}
+{%- endmacro %}
+
+{# Relaunch the app after it was terminated: with its launch arguments when the crawl had any,
+   else ``activate`` (the plain activateApp statement). ``apps``: the cross-platform kit's apps
+   (``Platform.IOS`` picks one at run time), else empty. The caller indents continuation lines. #}
+{% macro relaunch(drv, app, activate, platform, app_id, app_activity, launch_args, apps) -%}
+{% if apps -%}
+{% if apps.values() | selectattr("launch_args") | list -%}
+if (Platform.IOS) {
+    {{ (call(drv, app, "ios", apps["ios"].app_id, None, apps["ios"].launch_args) if apps["ios"].launch_args else activate) | indent(4) }}
+} else {
+    {{ (call(drv, app, "android", apps["android"].app_id, apps["android"].app_activity, apps["android"].launch_args) if apps["android"].launch_args else activate) | indent(4) }}
+}
+{%- else -%}
+{{ activate }}
+{%- endif %}
+{%- elif launch_args -%}
+{{ call(drv, app, platform, app_id, app_activity, launch_args) }}
+{%- else -%}
+{{ activate }}
+{%- endif %}
+{%- endmacro %}

@@ -29,6 +29,7 @@ from framework.codegen.emitters._js_common import js_str, selector_array
 from framework.codegen.emitters._naming import camel, pascal
 from framework.codegen.framework_java import platform_context
 from framework.codegen.framework_model import Call, FrameworkModel, PageDef, Scenario, repeated
+from framework.codegen.launch_args import intent_extras
 
 _TEMPLATES = os.path.join(os.path.dirname(__file__), "templates", "framework", "js")
 _PAGES = "test/pageobjects"
@@ -67,7 +68,12 @@ def _env() -> Environment:
         undefined=StrictUndefined,
     )
     env.filters.update(
-        js_str=js_str, js_opt_str=_js_opt_str, js_list=_js_list, jsdoc=_jsdoc, selector_array=selector_array
+        js_str=js_str,
+        js_opt_str=_js_opt_str,
+        js_list=_js_list,
+        jsdoc=_jsdoc,
+        selector_array=selector_array,
+        intent_extras=intent_extras,
     )
     return env
 

@@ -195,6 +195,11 @@ def driver():
 {% if model.app_activity %}
     options.app_activity = APP_ACTIVITY
 {% endif %}
+{% if model.launch_args %}
+    # Launch arguments used during the crawl (intent extras, e.g. skip a login gate) — pass them
+    # so the steps start in the same state the flow was recorded in.
+    options.set_capability("optionalIntentArguments", {{ model.launch_args | join(" ") | py_str }})
+{% endif %}
 {% endif %}
     for _cap, _value in _device().items():
         options.set_capability(_cap, _value)

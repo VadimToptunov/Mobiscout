@@ -283,6 +283,7 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
         scaffold_readme=scaffold_readme,
         tests_elsewhere=config.get("tests") is False,
         udid=config.get("udid"),
+        launch_args=model.launch_args,
     )
 
     return {
@@ -946,6 +947,7 @@ def build_cross_platform_kit(
             errors=errors,
             out=out,
             credentials=kit_credentials(rendered),
+            launch_args={p: app.launch_args for p, app in fm.apps.items()},
         ),
     )
     first_test = primary_test(rendered, fm)

@@ -231,7 +231,9 @@ def render_java_cucumber(fm: FrameworkModel) -> Dict[str, str]:
     files[f"{src}/support/Session.java"] = env.get_template("Session.java.j2").render(
         ios=ios, app_package=fm.app_package, app_activity=fm.app_activity, launch_args=fm.launch_args, **ctx
     )
-    files[f"{src}/support/Hooks.java"] = env.get_template("Hooks.java.j2").render(**ctx)
+    files[f"{src}/support/Hooks.java"] = env.get_template("Hooks.java.j2").render(
+        ios=ios, app_package=fm.app_package, app_activity=fm.app_activity, launch_args=fm.launch_args, **ctx
+    )
     files.update(_features(bm))
     for p in _step_pages(bm):
         files[f"{src}/steps/{pascal(p)}Steps.java"] = _java_steps(bm, p)
@@ -249,7 +251,13 @@ def render_kotlin_cucumber(fm: FrameworkModel) -> Dict[str, str]:
     env = _kotlin_env()
     files["build.gradle.kts"] = env.get_template("cucumber.build.gradle.kts.j2").render(**_versions())
     files[f"{src}/RunCucumberTest.kt"] = env.get_template("RunCucumberTest.kt.j2").render()
-    files[f"{src}/support/Hooks.kt"] = env.get_template("Hooks.kt.j2").render(**platform_context(fm))
+    files[f"{src}/support/Hooks.kt"] = env.get_template("Hooks.kt.j2").render(
+        ios=fm.platform.value == "ios",
+        app_package=fm.app_package,
+        app_activity=fm.app_activity,
+        launch_args=fm.launch_args,
+        **platform_context(fm),
+    )
     files.update(_features(bm))
     for p in _step_pages(bm):
         files[f"{src}/steps/{pascal(p)}Steps.kt"] = _kotlin_steps(bm, p)

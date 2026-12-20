@@ -12,7 +12,12 @@ The app model is the one tests/support/kit_fake_conftest.py reads::
      "stale_once": [[by, value], ...],              # a re-rendering element: the first action
                                                     # on it in a session answers "stale element
                                                     # reference"; a re-find gets a fresh one
-     "back_works": bool}
+     "back_works": bool,
+     "launch": {"caps": {name: value}, "script": "mobile: ...", "params": {key: value}},
+     "gate": int}  # an app that needs launch arguments: it opens on screen `gate` unless the new
+                   # session asked for `caps` ("appium:" optional) and each relaunch of the
+                   # stopped app is `script` with `params` — activateApp is a relaunch without
+                   # them. Each relaunch is recorded in ``server.launches`` as {"how", "ok"}.
 
 ``by`` is the W3C/Appium ``using`` string ("id", "accessibility id", "xpath", "class name",
 "-android uiautomator", ...), so a kit in any language resolves the same locators.
@@ -50,7 +55,7 @@ class _WebDriverError(Exception):
 class _App:
     """The fake app a session drives."""
 
-    def __init__(self, model: Dict[str, Any]):
+    def __init__(self, model: Dict[str, Any], caps: Optional[Dict[str, Any]] = None):
         self.screens = [{tuple(loc) for loc in scr} for scr in model.get("screens", [])]
         self.transitions = {(t[0], t[1], t[2]): t[3] for t in model.get("transitions", [])}
         self.crashes = {tuple(c) for c in model.get("crashes", [])}
@@ -62,6 +67,12 @@ class _App:
         self.history: List[int] = []
         self.typed: Dict[Tuple[str, str], str] = {}
         self.stale_once = {tuple(loc) for loc in model.get("stale_once", [])}
+        self.needs = model.get("launch")
+        self.gate = model.get("gate", self.start)
+        if self.needs:
+            given = {k.replace("appium:", "", 1): v for k, v in (caps or {}).items()}
+            if any(given.get(k.replace("appium:", "", 1)) != v for k, v in self.needs["caps"].items()):
+                self.current = self.gate
 
     def present(self, by: str, value: str) -> bool:
         return self.running and (by, value) in self.screens[self.current]
@@ -100,6 +111,18 @@ class _App:
         self.current, self.running, self.history = self.start, True, []
         self.typed.clear()
 
+    def relaunch(self, how: str, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Start the app the way ``how`` (a ``mobile:`` script, or activateApp) does, for an app
+        that needs launch arguments: a stopped app opens on the gate unless they came along; a
+        running one just comes to the front. Returns the relaunch, if it was one."""
+        if self.running:
+            return None
+        wanted = self.needs["params"] if how == self.needs["script"] else None
+        ok = wanted is not None and all(params.get(k) == v for k, v in wanted.items())
+        self.launch()
+        self.current = self.start if ok else self.gate
+        return {"how": how, "ok": ok}
+
 
 class _Server(ThreadingHTTPServer):
     """Closing must not wait for clients' idle keep-alive connections to end."""
@@ -116,6 +139,7 @@ class FakeAppiumServer:
         self.dead: Set[str] = set()
         self.unknown: List[str] = []
         self.session_requests: List[Dict[str, Any]] = []  # each new-session request's capabilities
+        self.launches: List[Dict[str, Any]] = []  # each relaunch of an app that needs launch arguments
         self.elements: Dict[str, Tuple[str, str]] = {}
         self._ids = itertools.count(1)
         self._lock = threading.Lock()
@@ -142,8 +166,9 @@ class FakeAppiumServer:
             return {"ready": True, "message": "fake appium"}
         path = re.sub(r"^/wd/hub", "", path)
         if method == "POST" and path == "/session":
-            self.session_requests.append(body.get("capabilities") or {})
-            return self._new_session()
+            caps = body.get("capabilities") or {}
+            self.session_requests.append(caps)
+            return self._new_session({**caps.get("alwaysMatch", {}), **(caps.get("firstMatch") or [{}])[0]})
         m = re.match(r"^/session/([^/]+)(/.*)?$", path)
         if not m:
             return self._unknown(method, path)
@@ -154,10 +179,10 @@ class FakeAppiumServer:
         app = self._session(sid)
         return self._command(sid, app, method, rest, body)
 
-    def _new_session(self) -> Dict[str, Any]:
+    def _new_session(self, caps: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
             sid = f"session-{next(self._ids)}"
-            self.sessions[sid] = _App(self.model)
+            self.sessions[sid] = _App(self.model, caps)
         return {"sessionId": sid, "capabilities": {"platformName": "Android", "automationName": "Fake"}}
 
     def _session(self, sid: str) -> _App:
@@ -177,7 +202,7 @@ class FakeAppiumServer:
             app.running = False
             return True
         if rest in ("/appium/device/activate_app",):
-            app.launch()
+            self._activate(app, "activateApp", {})
             return None
         if rest == "/appium/settings":
             return {}
@@ -187,7 +212,8 @@ class FakeAppiumServer:
         if rest == "/window/rect":
             return {"x": 0, "y": 0, "width": 1080, "height": 1920}
         if rest in ("/execute/sync", "/execute"):
-            return self._execute(app, body.get("script", ""))
+            args = body.get("args") or [{}]
+            return self._execute(app, body.get("script", ""), args[0] if isinstance(args[0], dict) else {})
         if rest in ("/timeouts", "/appium/device/hide_keyboard"):
             return None
         if rest == "/appium/device/is_keyboard_shown":
@@ -231,7 +257,16 @@ class FakeAppiumServer:
             return {"x": 0, "y": 0, "width": 300, "height": 60}
         return ""  # text / attribute
 
-    def _execute(self, app: _App, script: str) -> Any:
+    def _activate(self, app: _App, how: str, params: Dict[str, Any]) -> None:
+        """Start (or bring to the front) the app — with or without its launch arguments."""
+        if not app.needs:
+            app.launch()
+            return
+        launched = app.relaunch(how, params)
+        if launched:
+            self.launches.append(launched)
+
+    def _execute(self, app: _App, script: str, params: Dict[str, Any]) -> Any:
         script = re.sub(r"^mobile:\s*", "mobile: ", script.strip())  # Appium accepts both spellings
         if script in ("mobile: scroll", "mobile: scrollGesture"):
             return False  # nothing further below the fold
@@ -241,11 +276,11 @@ class FakeAppiumServer:
             return None
         if script == "mobile: queryAppState":
             return _RUNNING_IN_FOREGROUND if app.running else _NOT_RUNNING
-        if script == "mobile: terminateApp":
+        if script in ("mobile: terminateApp", "mobile: clearApp"):
             app.running = False
             return True
-        if script == "mobile: activateApp":
-            app.launch()
+        if script in ("mobile: activateApp", "mobile: launchApp", "mobile: startActivity"):
+            self._activate(app, script, params)
             return None
         return self._unknown("EXECUTE", script)
 

@@ -27,6 +27,7 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined
 from framework.codegen.emitters._java_common import by_expr, java_str
 from framework.codegen.emitters._naming import camel, pascal
 from framework.codegen.framework_model import Call, FrameworkModel, PageDef, Scenario, repeated
+from framework.codegen.launch_args import intent_extras
 from framework.codegen.ir import Selector
 
 _TEMPLATES = os.path.join(os.path.dirname(__file__), "templates", "framework", "java")
@@ -90,6 +91,7 @@ def _env() -> Environment:
         java_str_list=_java_str_list,
         javadoc=_javadoc,
         by_items=_by_items,
+        intent_extras=intent_extras,
     )
     return env
 

@@ -17,7 +17,15 @@ import pytest
 
 from framework.crawler.page_kit import build_target_framework
 from framework.crawler.to_codegen import build_test_model
-from tests.codegen.test_kit_execution import _fake_app, _ios_login_catalog, _re_rendering, _shared_chrome
+from tests.codegen.test_kit_execution import (
+    LAUNCH,
+    LAUNCH_ARGS,
+    _fake_app,
+    _ios_login_catalog,
+    _re_rendering,
+    _shared_chrome,
+    needs_launch_args,
+)
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "support"))
 from fake_appium_server import FakeAppiumServer  # noqa: E402
@@ -64,8 +72,10 @@ def _requested(caps: dict) -> dict:
     return {**caps.get("alwaysMatch", {}), **(caps.get("firstMatch") or [{}])[0]}
 
 
-def _emit(target: str, result, tmp_path: Path, ios: bool) -> None:
-    model = build_test_model(result, app_package="com.x", app_activity=None if ios else ".Main")
+def _emit(target: str, result, tmp_path: Path, ios: bool, launch_args=None) -> None:
+    model = build_test_model(
+        result, app_package="com.x", app_activity=None if ios else ".Main", launch_args=launch_args
+    )
     for rel, content in (build_target_framework(target, result, model, "com.x") or {}).items():
         path = tmp_path / rel
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -82,9 +92,11 @@ def test_kit_runs_green_on_a_healthy_app_and_red_when_a_tap_goes_nowhere(target,
     ios = platform == "ios"
     result = _ios_login_catalog() if ios else _shared_chrome()
     package = "" if ios else "com.x"
-    _emit(target, result, tmp_path, ios)
+    # A crawl that started the app with launch arguments: the app opens on a gate without them
+    # (the C# kit's plain ActivateApp relaunch failed 20/20 on a live simulator that way).
+    _emit(target, result, tmp_path, ios, launch_args=LAUNCH_ARGS[platform])
 
-    with FakeAppiumServer(_fake_app(result, package)) as server:
+    with FakeAppiumServer(needs_launch_args(_fake_app(result, package), platform)) as server:
         # The device the user names is the device the session asks for.
         healthy = _run(tmp_path, tool, args, server, MOBISCOUT_UDID="DEVICE-FROM-ENV")
         assert not server.unknown, f"the kit called endpoints the fake does not serve: {server.unknown}"
@@ -92,10 +104,14 @@ def test_kit_runs_green_on_a_healthy_app_and_red_when_a_tap_goes_nowhere(target,
         healthy.returncode == 0
     ), f"{target} failed on a healthy app:\n{healthy.stdout[-5000:]}\n{healthy.stderr[-2000:]}"
     assert server.session_requests, "the kit opened no session"
+    ((cap, value),) = LAUNCH[platform]["caps"].items()
     for caps in server.session_requests:
         assert _requested(caps).get("appium:udid") == "DEVICE-FROM-ENV", caps
+        assert _requested(caps).get(cap) == value, caps
+    # Every relaunch between tests carried them too.
+    assert server.launches and all(r["ok"] for r in server.launches), server.launches
 
-    broken = _fake_app(result, package)
+    broken = needs_launch_args(_fake_app(result, package), platform)
     broken["transitions"] = []
     with FakeAppiumServer(broken) as server:
         proc = _run(tmp_path, tool, args, server)

@@ -92,6 +92,9 @@ public final class Session {
                     .setAppActivity({{ apps["android"].app_activity | java_str }})
 {% endif %}
                     .setNoReset(true); // keep app data; each scenario restarts the app itself
+{% if apps["android"].launch_args %}
+            options.setCapability("appium:optionalIntentArguments", {{ apps["android"].launch_args | join(" ") | java_str }});
+{% endif %}
             options.setCapability("appium:disableWindowAnimation", true); // animations only cost time
             device().forEach(options::setCapability); // which device: see device()
             AndroidDriver session = new AndroidDriver(server, options);
@@ -192,6 +195,9 @@ public final class Session {
                     .setAppActivity({{ app_activity | java_str }})
 {% endif %}
                     .setNoReset(true); // keep app data; each scenario restarts the app itself
+{% if launch_args %}
+            options.setCapability("appium:optionalIntentArguments", {{ launch_args | join(" ") | java_str }});
+{% endif %}
             options.setCapability("appium:disableWindowAnimation", true); // animations only cost time
             device().forEach(options::setCapability); // which device: see device()
             AndroidDriver session = new AndroidDriver(URI.create(SERVER).toURL(), options);

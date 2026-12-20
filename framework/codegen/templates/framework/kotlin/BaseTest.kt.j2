@@ -1,3 +1,4 @@
+{% import "_launch.j2" as launch %}
 {% if multi %}
 package mobiscout.support
 
@@ -24,7 +25,7 @@ abstract class BaseTest {
         } catch (ignored: RuntimeException) {
             // the app was not running
         }
-        Session.apps.activateApp(Session.APP)
+        {{ launch.relaunch("Session.driver", "Session.APP", "Session.apps.activateApp(Session.APP)", None, None, None, None, apps) | indent(8) }}
     }
 
     /** Skip the calling test unless this run drives [platform] (Back is Android-only). */
@@ -59,7 +60,7 @@ abstract class BaseTest {
         } catch (ignored: RuntimeException) {
             // the app was not running
         }
-        driver.activateApp(Session.APP)
+        {{ launch.relaunch("driver", "Session.APP", "driver.activateApp(Session.APP)", "ios" if ios else "android", app_package, app_activity, launch_args, {}) | indent(8) }}
     }
 }
 {% endif %}

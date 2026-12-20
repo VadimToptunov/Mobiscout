@@ -1,3 +1,26 @@
+{# The statement that starts the app with the launch arguments the crawl used: a plain ActivateApp
+   starts it without them, and the app opens on the screen they let the crawl skip. #}
+{% macro launch(platform, app_id, app_activity, launch_args) -%}
+{% if platform == "ios" -%}
+Driver.ExecuteScript(
+    "mobile: launchApp",
+    new Dictionary<string, object> { ["bundleId"] = App, ["arguments"] = new[] { {{ launch_args | cs_str_list }} } });
+{%- else -%}
+Driver.ExecuteScript(
+    "mobile: startActivity",
+    new Dictionary<string, object>
+    {
+{% if app_activity %}
+        ["component"] = {{ (app_id ~ "/" ~ app_activity) | cs_str }},
+{% else %}
+        ["package"] = App,
+        ["action"] = "android.intent.action.MAIN",
+        ["categories"] = "android.intent.category.LAUNCHER",
+{% endif %}
+        ["extras"] = new[] { {% for extra in launch_args | intent_extras %}new[] { {{ extra | cs_str_list }} }{% if not loop.last %}, {% endif %}{% endfor %} },
+    });
+{%- endif %}
+{%- endmacro %}
 {# Which device the session drives. ``ios``: "yes" | "no" | "multi" (TargetPlatform.IsIos decides at run time). #}
 {% macro device(ios) %}
     /// <summary>
@@ -119,7 +142,18 @@ public static class Session
         {
             // the app was not running
         }
+{% if apps.values() | selectattr("launch_args") | list %}
+        if (TargetPlatform.IsIos)
+        {
+            {{ (launch("ios", apps["ios"].app_id, None, apps["ios"].launch_args) if apps["ios"].launch_args else "apps.ActivateApp(App);") | indent(12) }}
+        }
+        else
+        {
+            {{ (launch("android", apps["android"].app_id, apps["android"].app_activity, apps["android"].launch_args) if apps["android"].launch_args else "apps.ActivateApp(App);") | indent(12) }}
+        }
+{% else %}
         apps.ActivateApp(App);
+{% endif %}
     }
 
     /// <summary>Close the session, if one is open.</summary>
@@ -182,6 +216,9 @@ public static class Session
         android.AddAdditionalAppiumOption("appPackage", App);
 {% if apps["android"].app_activity %}
         android.AddAdditionalAppiumOption("appActivity", {{ apps["android"].app_activity | cs_str }});
+{% endif %}
+{% if apps["android"].launch_args %}
+        android.AddAdditionalAppiumOption("optionalIntentArguments", {{ apps["android"].launch_args | join(" ") | cs_str }});
 {% endif %}
         android.AddAdditionalAppiumOption("disableWindowAnimation", true); // animations only cost time
         android.AddAdditionalAppiumOption("noReset", true); // keep app data; each test restarts the app itself
@@ -253,7 +290,11 @@ public static class Session
         {
             // the app was not running
         }
+{% if launch_args %}
+        {{ launch("ios" if ios else "android", app_package, app_activity, launch_args) | indent(8) }}
+{% else %}
         Driver.ActivateApp(App);
+{% endif %}
     }
 
     /// <summary>Close the session, if one is open.</summary>
@@ -314,6 +355,9 @@ public static class Session
         options.AddAdditionalAppiumOption("appPackage", App);
 {% if app_activity %}
         options.AddAdditionalAppiumOption("appActivity", {{ app_activity | cs_str }});
+{% endif %}
+{% if launch_args %}
+        options.AddAdditionalAppiumOption("optionalIntentArguments", {{ launch_args | join(" ") | cs_str }});
 {% endif %}
         options.AddAdditionalAppiumOption("disableWindowAnimation", true); // animations only cost time
 {% endif %}
