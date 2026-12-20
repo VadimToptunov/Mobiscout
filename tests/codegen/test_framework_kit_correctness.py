@@ -366,21 +366,32 @@ def test_java_cucumber_steps_receive_the_exact_value(tmp_path):
     source = (
         "public class Unescape {\n"
         + _JAVA_TEXT
+        # Print every char as its code point: a JDK whose stdout ignores the UTF-8 flag (the
+        # Windows runner's) would turn U+2028 into "?" and fail the check, not the unescaping.
+        + "    static String cps(String s) {\n"
+        + "        StringBuilder b = new StringBuilder();\n"
+        + "        for (int i = 0; i < s.length(); i++) b.append((int) s.charAt(i)).append(' ');\n"
+        + "        return b.toString().trim();\n"
+        + "    }\n"
         + "    public static void main(String[] args) {\n"
-        + "".join(f'        System.out.println(text({java_str(v)}).replace("\\n", "<LF>"));\n' for v in given)
+        + "".join(f"        System.out.println(cps(text({java_str(v)})));\n" for v in given)
         + "    }\n}\n"
     )
     (tmp_path / "Unescape.java").write_text(source, encoding="utf-8")
     run = subprocess.run(
-        ["java", "-Dstdout.encoding=UTF-8", str(tmp_path / "Unescape.java")],
+        ["java", str(tmp_path / "Unescape.java")],
         capture_output=True,
         text=True,
-        encoding="utf-8",
+        encoding="ascii",
         check=True,
     )
-    # Split on the line separator println writes only: a value's U+2028 is not a line break.
-    printed = [line.rstrip("\r") for line in run.stdout.split("\n")[:-1]]
-    assert printed == [v.replace("\n", "<LF>") for v in _STEP_VALUES * 2], json.dumps(given)
+    printed = run.stdout.splitlines()
+
+    def cps(value):  # UTF-16 code units, as Java's charAt sees them
+        raw = value.encode("utf-16-le")
+        return " ".join(str(int.from_bytes(raw[i : i + 2], "little")) for i in range(0, len(raw), 2))
+
+    assert printed == [cps(v) for v in _STEP_VALUES * 2], json.dumps(given)
 
 
 @pytest.mark.parametrize("target", ["python_pytest_bdd", "java_cucumber", "js_cucumber", "csharp_reqnroll"])
