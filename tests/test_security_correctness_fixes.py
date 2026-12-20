@@ -173,7 +173,12 @@ class TestSastSeverityCweMapping:
 
     def test_trustmanager_not_command_injection(self, tmp_path):
         src = tmp_path / "Net.java"
-        src.write_text("class Insecure implements X509TrustManager {}\n", encoding="utf-8")
+        src.write_text(
+            "class Insecure implements X509TrustManager {\n"
+            "    public void checkServerTrusted(X509Certificate[] chain, String authType) {}\n"
+            "}\n",
+            encoding="utf-8",
+        )
         findings = InsecureAPIAnalyzer().analyze(src)
         tm = [f for f in findings if "TrustManager" in f.title]
         assert tm, "expected a TrustManager finding"

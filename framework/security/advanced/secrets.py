@@ -16,6 +16,22 @@ from framework.security.advanced.base import (
 
 logger = logging.getLogger(__name__)
 
+# Google/Firebase API keys (AIza...) ship inside every app that uses Maps or Firebase, by design;
+# what protects one is its API-key restrictions, not secrecy. Reported at low, with that advice.
+_PUBLIC_BY_DESIGN = {"Google API Key", "Firebase API Key"}
+_PUBLIC_KEY_DESCRIPTION = (
+    "A Google API key (AIza...) was found. These keys are designed to ship inside apps "
+    "(google-services.json, strings.xml, Info.plist), so finding one in the code is expected; "
+    "what protects it is its API-key restrictions."
+)
+_PUBLIC_KEY_REMEDIATION = (
+    "In the Google Cloud console, restrict this key: to your app (Android package name + "
+    "signing-certificate SHA-1, or iOS bundle id) and to only the APIs it needs."
+)
+# Labelled patterns (`password = "..."`) whose value may be a setting NAME: a preference-key
+# constant (`PASSWORD_KEY = "user_password_pref"`) is reported at low, "possible".
+_NAMEABLE = {"Password in Code", "Generic Secret", "Generic API Key"}
+
 
 class HardcodedSecretsScanner:
     """
@@ -108,6 +124,10 @@ class HardcodedSecretsScanner:
                 # Check for false positives
                 if self.is_false_positive(matched_text, context):
                     continue
+                # A Google API key is reported once, by its own spec: a generic label pattern
+                # (`MAPS_API_KEY = "AIza..."`) matching the same key would report it again, at high.
+                if pattern.name != "Google API Key" and re.search(patterns.GOOGLE_API_KEY, matched_text):
+                    continue
 
                 # Entropy check (if threshold > 0)
                 if pattern.entropy_threshold > 0:
@@ -123,32 +143,67 @@ class HardcodedSecretsScanner:
                 line_num = content[: match.start()].count("\n") + 1
 
                 vuln_id = hashlib.sha256(f"{filename}:{line_num}:{pattern.name}".encode()).hexdigest()[:12]
-
+                # The whole assignment (`const val PASSWORD_KEY = "..."`): the identifier decides
+                # whether the value names a stored setting.
+                line_start = content.rfind("\n", 0, match.start()) + 1
+                line_end = content.find("\n", match.end())
+                statement = content[line_start : line_end if line_end != -1 else len(content)]
                 vulnerabilities.append(
-                    SecurityVulnerability(
-                        id=f"SECRET-{vuln_id}",
-                        title=f"Hardcoded {pattern.name} Detected",
-                        description=f"A hardcoded {pattern.name} was found in the source code. "
-                        f"This could lead to unauthorized access if the code is exposed.",
-                        owasp_category=OWASPMobileTop10.M1_IMPROPER_CREDENTIAL_USAGE,
-                        risk_level=pattern.severity,
-                        cvss_score=8.5 if pattern.severity == RiskLevel.CRITICAL else 7.0,
-                        cwe_ids=[798, 259],  # CWE-798: Hardcoded Credentials
-                        location=f"{filename}:{line_num}",
-                        evidence=f"Pattern: {pattern.name}\nMatch: {matched_text[:50]}...",
-                        remediation="Remove hardcoded secrets and use secure secret management:\n"
-                        "1. Use environment variables\n"
-                        "2. Use secure vaults (AWS Secrets Manager, HashiCorp Vault)\n"
-                        "3. Use Android Keystore / iOS Keychain for mobile apps\n"
-                        "4. Rotate the compromised credentials immediately",
-                        references=[
-                            "https://owasp.org/www-community/vulnerabilities/Use_of_hard-coded_password",
-                            "https://cwe.mitre.org/data/definitions/798.html",
-                        ],
-                    )
+                    self._vulnerability(pattern, matched_text, statement, filename, line_num, vuln_id)
                 )
 
         return vulnerabilities
+
+    @staticmethod
+    def _vulnerability(
+        pattern: SecretPattern, matched_text: str, statement: str, filename: str, line_num: int, vuln_id: str
+    ) -> SecurityVulnerability:
+        """The finding for one match: low for a public-by-design Google key, low and "possible" for
+        a labelled value whose ``statement`` is a constant naming a stored setting, otherwise at the
+        pattern's severity."""
+        risk_level = pattern.severity
+        title = f"Hardcoded {pattern.name} Detected"
+        description = (
+            f"A hardcoded {pattern.name} was found in the source code. "
+            f"This could lead to unauthorized access if the code is exposed."
+        )
+        remediation = (
+            "Remove hardcoded secrets and use secure secret management:\n"
+            "1. Use environment variables\n"
+            "2. Use secure vaults (AWS Secrets Manager, HashiCorp Vault)\n"
+            "3. Use Android Keystore / iOS Keychain for mobile apps\n"
+            "4. Rotate the compromised credentials immediately"
+        )
+        metadata = {}
+        if pattern.name in _PUBLIC_BY_DESIGN:
+            description, remediation = _PUBLIC_KEY_DESCRIPTION, _PUBLIC_KEY_REMEDIATION
+        elif pattern.name in _NAMEABLE and patterns.names_a_setting(statement):
+            risk_level = RiskLevel.LOW
+            title = f"Possible {pattern.name}: the constant looks like a storage key name"
+            description = (
+                "The constant reads as the name of a stored setting (a preferences / UserDefaults key), "
+                "not as a secret. Check that it is not used as a password or key."
+            )
+            remediation = "If this is only a setting name, nothing to do; otherwise move the secret out of the code."
+            metadata = {"confidence": "possible"}
+        cvss = {RiskLevel.CRITICAL: 8.5, RiskLevel.LOW: 3.0}.get(risk_level, 7.0)
+        return SecurityVulnerability(
+            id=f"SECRET-{vuln_id}",
+            title=title,
+            description=description,
+            owasp_category=OWASPMobileTop10.M1_IMPROPER_CREDENTIAL_USAGE,
+            risk_level=risk_level,
+            cvss_score=cvss,
+            cwe_ids=[798, 259],  # CWE-798: Hardcoded Credentials
+            location=f"{filename}:{line_num}",
+            evidence=f"Pattern: {pattern.name}\nMatch: {matched_text[:50]}...",
+            remediation=remediation,
+            references=[
+                "https://owasp.org/www-community/vulnerabilities/Use_of_hard-coded_password",
+                "https://cwe.mitre.org/data/definitions/798.html",
+            ],
+            metadata=metadata,
+        )
 
     def scan_file(self, file_path: Path) -> List[SecurityVulnerability]:
         """Scan a file for hardcoded secrets"""

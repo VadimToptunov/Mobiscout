@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 from typing import Dict, List
 
+from framework.security import patterns
 from framework.security.sast._scan import regex_hits
 from framework.security.sast.base import (
     VulnerabilityType,
@@ -150,21 +151,57 @@ class CryptoAnalyzer:
             for ki in range(len(self.KEY_PATTERNS)):
                 confirm = self.KEY_CONFIRM.get(ki)
                 if (n_algo + ki) in line_hits and (confirm is None or confirm.search(line)):
-                    findings.append(
-                        SASTFinding(
-                            vulnerability_type=VulnerabilityType.HARDCODED_KEY,
-                            severity=Severity.CRITICAL,
-                            title="Hardcoded cryptographic key",
-                            description="Cryptographic key is hardcoded in source code",
-                            file_path=file_path,
-                            line_number=i,
-                            code_snippet=line.strip()[:100],
-                            recommendation="Store keys in secure key management systems or environment variables",
-                            cwe_id="CWE-321",
-                            owasp_category="M10: Insufficient Cryptography",
-                        )
-                    )
+                    findings.append(self._hardcoded_key(file_path, i, line))
         return findings
+
+    @staticmethod
+    def _hardcoded_key(file_path: str, line_number: int, line: str) -> SASTFinding:
+        """A hardcoded-key finding; ``low`` for a Google API key (public by design, protected by
+        its restrictions) and ``low``, "possible" for a constant naming a stored setting
+        (``PASSWORD_KEY = "user_password_pref"``, see ``patterns.names_a_setting``)."""
+        if patterns.is_google_api_key(patterns.assignment(line)[1]):
+            return SASTFinding(
+                vulnerability_type=VulnerabilityType.HARDCODED_KEY,
+                severity=Severity.LOW,
+                title="Google API key in code (public by design)",
+                description="A Google API key (AIza...) is designed to ship inside apps; what protects it "
+                "is its API-key restrictions, not secrecy.",
+                file_path=file_path,
+                line_number=line_number,
+                code_snippet=line.strip()[:100],
+                recommendation="In the Google Cloud console, restrict this key to your app (Android package "
+                "name + signing-certificate SHA-1, or iOS bundle id) and to only the APIs it needs",
+                cwe_id="CWE-321",
+                owasp_category="M10: Insufficient Cryptography",
+            )
+        if patterns.names_a_setting(line):
+            return SASTFinding(
+                vulnerability_type=VulnerabilityType.HARDCODED_KEY,
+                severity=Severity.LOW,
+                title="Possible hardcoded key: the constant looks like a storage key name",
+                description="The constant reads as the name of a stored setting (a preferences / UserDefaults "
+                "key), not as key material. Check that it is not used as a key or password.",
+                file_path=file_path,
+                line_number=line_number,
+                code_snippet=line.strip()[:100],
+                recommendation="If this is only a setting name, nothing to do. If it is used as a key or "
+                "password, move it to the Android Keystore / iOS Keychain",
+                cwe_id="CWE-321",
+                owasp_category="M10: Insufficient Cryptography",
+                metadata={"confidence": "possible"},
+            )
+        return SASTFinding(
+            vulnerability_type=VulnerabilityType.HARDCODED_KEY,
+            severity=Severity.CRITICAL,
+            title="Hardcoded cryptographic key",
+            description="Cryptographic key is hardcoded in source code",
+            file_path=file_path,
+            line_number=line_number,
+            code_snippet=line.strip()[:100],
+            recommendation="Store keys in secure key management systems or environment variables",
+            cwe_id="CWE-321",
+            owasp_category="M10: Insufficient Cryptography",
+        )
 
     def analyze(self, file_path: Path) -> List[SASTFinding]:
         """Analyze one file for cryptographic weaknesses."""

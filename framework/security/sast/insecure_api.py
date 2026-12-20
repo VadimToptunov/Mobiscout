@@ -17,6 +17,75 @@ logger = logging.getLogger(__name__)
 
 VT = VulnerabilityType
 
+# The languages a rule is about, by file extension.
+_PY = frozenset({".py"})
+_JS = frozenset({".js", ".ts"})
+_JVM = frozenset({".java", ".kt"})
+_APPLE = frozenset({".swift", ".m", ".h"})
+_XML = frozenset({".xml"})
+_PLIST = frozenset({".plist"})
+
+# TLS validation that accepts everything (Java/Kotlin). Naming a TrustManager/HostnameVerifier
+# type is not a finding: TrustManagerFactory is how correct pinning code is written. These match
+# only an override that trusts every certificate/hostname, across lines.
+_COMMENTS = r"(?:\s*(?://[^\n]*|/\*.*?\*/))*"
+# A checkServerTrusted declaration: `{` opens a body checked by ``_does_nothing``; `= Unit` is empty.
+_CHECK_SERVER_TRUSTED = re.compile(
+    r"\bcheckServerTrusted\s*\([^)]*\)\s*(?::\s*Unit\s*)?(?:throws\s+[\w.,\s]+?)?\s*(?:\{|=\s*Unit\b)", re.S
+)
+# What a body that accepts every certificate may still hold: comments, strings, log calls, `;`
+# and a bare `return`. Anything else (a throw, a delegate call, a helper) may validate.
+_STRIPPED = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"', re.S)
+_LOG_CALL = re.compile(
+    r"\b(?:(?:android\.util\.)?Log|Timber|System\.(?:out|err)|log|logger|LOG|LOGGER)\.\w+\s*"
+    r"\((?:[^()]|\([^()]*\))*\)|\bprintln\s*\((?:[^()]|\([^()]*\))*\)"
+)
+_NO_OP = re.compile(r"[\s;]*(?:return\b[\s;]*)?")
+
+
+def _does_nothing(content: str, open_brace: int) -> bool:
+    """Whether the ``{...}`` body opening at ``open_brace`` only logs (or is empty)."""
+    depth = 0
+    for i in range(open_brace, len(content)):
+        depth += {"{": 1, "}": -1}.get(content[i], 0)
+        if depth == 0:
+            body = _LOG_CALL.sub("", _STRIPPED.sub("", content[open_brace + 1 : i]))
+            return bool(_NO_OP.fullmatch(body))
+    return False
+
+
+_TRUST_ALL = (
+    (
+        # checkServerTrusted whose body does nothing but log ({}, comments, `;`, a bare return,
+        # Log.d(...)) or Kotlin `= Unit`.
+        _CHECK_SERVER_TRUSTED,
+        "X509TrustManager",
+        "Custom X509TrustManager accepts every server certificate (checkServerTrusted does nothing)",
+    ),
+    (
+        # HostnameVerifier.verify(hostname, SSLSession) that returns true.
+        re.compile(
+            r"\bverify\s*\([^)]*SSLSession[^)]*\)\s*(?::\s*Boolean\s*)?"
+            r"(?:=\s*true\b|\{" + _COMMENTS + r"\s*return\s+true\s*;?\s*\})",
+            re.S,
+        ),
+        "HostnameVerifier",
+        "HostnameVerifier accepts every hostname (verify returns true)",
+    ),
+    (
+        # A hostname-verifier lambda that returns true: `HostnameVerifier { _, _ -> true }`,
+        # OkHttp `hostnameVerifier { _, _ -> true }`, Java `setHostnameVerifier((h, s) -> true)`;
+        # or a library verifier that accepts all hostnames.
+        re.compile(
+            r"(?i:hostnameverifier)\s*[({]\s*\(?[^(){};]*?\)?\s*->\s*\{?\s*(?:return(?:@\w+)?\s+)?true\b"
+            r"|\b(?:AllowAllHostnameVerifier\s*\(|NoopHostnameVerifier(?:\.INSTANCE|\s*\())",
+            re.S,
+        ),
+        "HostnameVerifier",
+        "HostnameVerifier accepts every hostname",
+    ),
+)
+
 
 class InsecureAPIAnalyzer:
     """
@@ -25,58 +94,101 @@ class InsecureAPIAnalyzer:
     Detects usage of dangerous or deprecated APIs.
     """
 
-    # Each entry: (VulnerabilityType, severity_override, cwe_override, description).
-    # The vulnerability type is the *correct* class for the API (a TrustManager
-    # is improper cert validation, not command injection). severity/cwe override
-    # the per-type defaults from VULN_TYPE_DEFAULTS only when the specific API
-    # warrants it; None means "inherit the canonical default".
+    # Each entry: (extensions, VulnerabilityType, severity_override, cwe_override, description).
+    # ``extensions`` scopes the rule to the language it is about: a Python rule must not fire on
+    # Kotlin ``Pattern.compile(`` or a JS ``regex.exec(``. The vulnerability type is the *correct*
+    # class for the API; severity/cwe override the per-type defaults from VULN_TYPE_DEFAULTS only
+    # when the specific API warrants it; None means "inherit the canonical default".
     INSECURE_APIS = {
-        # Python
-        "eval(": (VT.COMMAND_INJECTION, Severity.CRITICAL, "CWE-95", "Arbitrary code execution via eval()"),
-        "exec(": (VT.COMMAND_INJECTION, Severity.CRITICAL, "CWE-95", "Arbitrary code execution via exec()"),
-        "compile(": (VT.COMMAND_INJECTION, None, "CWE-95", "Dynamic code compilation"),
-        "pickle.load": (VT.UNSAFE_DESERIALIZATION, None, None, "Unsafe deserialization with pickle"),
-        "yaml.load(": (VT.UNSAFE_DESERIALIZATION, None, None, "Unsafe YAML deserialization (use safe_load)"),
-        "marshal.load": (VT.UNSAFE_DESERIALIZATION, None, None, "Unsafe deserialization with marshal"),
-        "shelve.open": (VT.UNSAFE_DESERIALIZATION, Severity.MEDIUM, None, "Shelve uses pickle internally"),
-        "os.system(": (VT.COMMAND_INJECTION, None, None, "Command injection risk with os.system"),
-        "subprocess.call.*shell=True": (VT.COMMAND_INJECTION, None, None, "Shell injection with shell=True"),
-        "tempfile.mktemp": (VT.RACE_CONDITION, None, "CWE-377", "Race condition in temp file creation"),
-        "assert ": (VT.DEAD_CODE, Severity.LOW, "CWE-617", "Assert can be disabled in production"),
-        # Android/Java
-        "setJavaScriptEnabled(true)": (VT.INSECURE_WEBVIEW, None, "CWE-79", "JavaScript enabled in WebView"),
-        "setAllowFileAccess(true)": (VT.INSECURE_WEBVIEW, None, "CWE-200", "File access enabled in WebView"),
-        "addJavascriptInterface": (VT.INSECURE_WEBVIEW, Severity.CRITICAL, None, "JavaScript interface injection risk"),
-        "MODE_WORLD_READABLE": (VT.INSECURE_STORAGE, Severity.HIGH, "CWE-732", "World-readable file permissions"),
-        "MODE_WORLD_WRITEABLE": (VT.INSECURE_STORAGE, Severity.CRITICAL, "CWE-732", "World-writable file permissions"),
-        'allowBackup="true"': (VT.BACKUP_ENABLED, None, None, "App backup enabled"),
-        'debuggable="true"': (VT.DEBUGGABLE, None, None, "Debug mode enabled"),
-        'usesCleartextTraffic="true"': (VT.CLEARTEXT_TRANSMISSION, None, None, "Cleartext traffic allowed"),
-        "TrustManager": (VT.IMPROPER_CERT_VALIDATION, None, None, "Custom TrustManager may bypass cert validation"),
-        "X509TrustManager": (VT.IMPROPER_CERT_VALIDATION, None, None, "Custom X509TrustManager detected"),
-        "HostnameVerifier": (VT.IMPROPER_CERT_VALIDATION, None, "CWE-297", "Custom HostnameVerifier detected"),
+        # Python (eval is also arbitrary code execution in JavaScript)
+        "eval(": (_PY | _JS, VT.COMMAND_INJECTION, Severity.CRITICAL, "CWE-95", "Arbitrary code execution via eval()"),
+        "exec(": (_PY, VT.COMMAND_INJECTION, Severity.CRITICAL, "CWE-95", "Arbitrary code execution via exec()"),
+        "compile(": (_PY, VT.COMMAND_INJECTION, None, "CWE-95", "Dynamic code compilation"),
+        "pickle.load": (_PY, VT.UNSAFE_DESERIALIZATION, None, None, "Unsafe deserialization with pickle"),
+        "yaml.load(": (_PY, VT.UNSAFE_DESERIALIZATION, None, None, "Unsafe YAML deserialization (use safe_load)"),
+        "marshal.load": (_PY, VT.UNSAFE_DESERIALIZATION, None, None, "Unsafe deserialization with marshal"),
+        "shelve.open": (_PY, VT.UNSAFE_DESERIALIZATION, Severity.MEDIUM, None, "Shelve uses pickle internally"),
+        "os.system(": (_PY, VT.COMMAND_INJECTION, None, None, "Command injection risk with os.system"),
+        "subprocess.call.*shell=True": (_PY, VT.COMMAND_INJECTION, None, None, "Shell injection with shell=True"),
+        "tempfile.mktemp": (_PY, VT.RACE_CONDITION, None, "CWE-377", "Race condition in temp file creation"),
+        "assert ": (_PY, VT.DEAD_CODE, Severity.LOW, "CWE-617", "Assert can be disabled in production"),
+        # Android/Java. Running an OS command (CWE-78): command injection when an argument is
+        # user-controlled.
+        "Runtime.exec": (_JVM, VT.COMMAND_INJECTION, None, None, "OS command execution via Runtime.exec"),
+        "ProcessBuilder": (_JVM, VT.COMMAND_INJECTION, None, None, "OS command execution via ProcessBuilder"),
+        "setJavaScriptEnabled(true)": (_JVM, VT.INSECURE_WEBVIEW, None, "CWE-79", "JavaScript enabled in WebView"),
+        "setAllowFileAccess(true)": (_JVM, VT.INSECURE_WEBVIEW, None, "CWE-200", "File access enabled in WebView"),
+        "addJavascriptInterface": (
+            _JVM,
+            VT.INSECURE_WEBVIEW,
+            Severity.CRITICAL,
+            None,
+            "JavaScript interface injection risk",
+        ),
+        "MODE_WORLD_READABLE": (_JVM, VT.INSECURE_STORAGE, Severity.HIGH, "CWE-732", "World-readable file permissions"),
+        "MODE_WORLD_WRITEABLE": (
+            _JVM,
+            VT.INSECURE_STORAGE,
+            Severity.CRITICAL,
+            "CWE-732",
+            "World-writable file permissions",
+        ),
+        'allowBackup="true"': (_XML, VT.BACKUP_ENABLED, None, None, "App backup enabled"),
+        'debuggable="true"': (_XML, VT.DEBUGGABLE, None, None, "Debug mode enabled"),
+        'usesCleartextTraffic="true"': (_XML, VT.CLEARTEXT_TRANSMISSION, None, None, "Cleartext traffic allowed"),
         "ALLOW_ALL_HOSTNAME_VERIFIER": (
+            _JVM,
             VT.IMPROPER_CERT_VALIDATION,
             Severity.CRITICAL,
             "CWE-297",
             "All hostnames accepted",
         ),
         # iOS/Swift
-        "NSAllowsArbitraryLoads": (VT.CLEARTEXT_TRANSMISSION, None, None, "ATS disabled - cleartext allowed"),
+        "NSAllowsArbitraryLoads": (_PLIST, VT.CLEARTEXT_TRANSMISSION, None, None, "ATS disabled - cleartext allowed"),
         "allowsInvalidSSLCertificate": (
+            _APPLE,
             VT.IMPROPER_CERT_VALIDATION,
             Severity.CRITICAL,
             None,
             "Invalid SSL certificates allowed",
         ),
-        "SecTrustSetAnchorCertificates": (VT.IMPROPER_CERT_VALIDATION, Severity.MEDIUM, None, "Custom trust anchor"),
-        "kSecAttrAccessibleAlways": (VT.INSECURE_STORAGE, Severity.HIGH, "CWE-311", "Keychain item always accessible"),
-        "evaluateJavaScript": (VT.INSECURE_WEBVIEW, Severity.MEDIUM, "CWE-79", "JavaScript evaluation in WebView"),
+        "SecTrustSetAnchorCertificates": (
+            _APPLE,
+            VT.IMPROPER_CERT_VALIDATION,
+            Severity.MEDIUM,
+            None,
+            "Custom trust anchor",
+        ),
+        "kSecAttrAccessibleAlways": (
+            _APPLE,
+            VT.INSECURE_STORAGE,
+            Severity.HIGH,
+            "CWE-311",
+            "Keychain item always accessible",
+        ),
+        "evaluateJavaScript": (
+            _APPLE,
+            VT.INSECURE_WEBVIEW,
+            Severity.MEDIUM,
+            "CWE-79",
+            "JavaScript evaluation in WebView",
+        ),
     }
 
-    # Regex rules as ordered pattern STRINGS (substrings become re.escape'd exact matches;
-    # wildcard rules keep their paren-escaped regex), so the whole set matches in ONE
-    # case-sensitive RegexSet pass via native.scan_lines instead of a search per rule per line.
+    # Rules whose match is not the literal key. The builtins match only as a bare call — never
+    # ``re.compile(``, ``ast.literal_eval(`` or a method — via a "not a word char or dot" guard
+    # (the Rust RegexSet has no lookbehind). Every other key is matched as an exact substring.
+    PATTERN_OVERRIDES = {
+        "eval(": r"(?:^|[^\w.$])eval\(",
+        "exec(": r"(?:^|[^\w.])exec\(",
+        "compile(": r"(?:^|[^\w.])compile\(",
+        "subprocess.call.*shell=True": r"subprocess\.call.*shell=True",
+        "Runtime.exec": r"Runtime\.getRuntime\(\)\s*\.exec\(",
+        "ProcessBuilder": r"\bProcessBuilder\s*\(",
+    }
+
+    # Regex rules as ordered pattern STRINGS, so the whole set matches in ONE case-sensitive
+    # RegexSet pass via native.scan_lines instead of a search per rule per line.
     _patterns: "List[str] | None" = None
     _metas: "List[tuple] | None" = None
 
@@ -87,31 +199,59 @@ class InsecureAPIAnalyzer:
         if pats is None or metas is None:
             pats, metas = [], []
             for pattern, meta in cls.INSECURE_APIS.items():
-                if "*" in pattern or "?" in pattern or "[" in pattern:
-                    pat = pattern.replace("(", r"\(").replace(")", r"\)")
-                else:
-                    pat = re.escape(pattern)  # exact substring, as a regex
-                pats.append(pat)
+                pats.append(cls.PATTERN_OVERRIDES.get(pattern, re.escape(pattern)))
                 metas.append((pattern, meta))
             cls._patterns, cls._metas = pats, metas
         return pats, metas
 
+    @staticmethod
+    def _trust_all(file_path: str, content: str) -> Dict[int, List[SASTFinding]]:
+        """Trust-all TLS overrides in a Java/Kotlin file, by line (see ``_TRUST_ALL``)."""
+        out: Dict[int, List[SASTFinding]] = {}
+        if Path(file_path).suffix.lower() not in _JVM:
+            return out
+        lines = content.splitlines()
+        for rx, name, desc in _TRUST_ALL:
+            for m in rx.finditer(content):
+                if rx is _CHECK_SERVER_TRUSTED and m.group().endswith("{") and not _does_nothing(content, m.end() - 1):
+                    continue
+                line_no = content.count("\n", 0, m.start()) + 1
+                severity, cwe = default_severity_and_cwe(VT.IMPROPER_CERT_VALIDATION)
+                out.setdefault(line_no, []).append(
+                    SASTFinding(
+                        vulnerability_type=VT.IMPROPER_CERT_VALIDATION,
+                        severity=severity,
+                        title=f"Insecure API usage: {name} accepts everything",
+                        description=desc,
+                        file_path=file_path,
+                        line_number=line_no,
+                        code_snippet=lines[line_no - 1].strip() if line_no <= len(lines) else "",
+                        cwe_id="CWE-297" if name == "HostnameVerifier" else cwe,
+                    )
+                )
+        return out
+
     def _findings(self, file_path: str, content: str, hits: Dict[int, set]) -> List[SASTFinding]:
         """Build findings for one file from its precomputed hits (``{line: {rule_idx}}``). Same
         emission as the per-line scan: comment lines are skipped whole, matched rules emit in
-        rule order — so the batched path yields exactly the same findings as ``analyze``."""
+        rule order — so the batched path yields exactly the same findings as ``analyze``. Only
+        the rules for the file's language apply."""
         _pats, metas = self._rules()
+        suffix = Path(file_path).suffix.lower()
+        trust_all = self._trust_all(file_path, content)
         findings: List[SASTFinding] = []
         for i, line in enumerate(content.splitlines(), 1):
             stripped = line.strip()
             if stripped.startswith(("#", "//", "/*", "*", '"""', "'''")):
                 continue  # comment line — no findings
             line_hits = hits.get(i, ())
-            if not line_hits:
+            if not line_hits and i not in trust_all:
                 continue
             for ri in range(len(metas)):
                 if ri in line_hits:
-                    pattern, (vuln_type, severity_override, cwe_override, desc) = metas[ri]
+                    pattern, (extensions, vuln_type, severity_override, cwe_override, desc) = metas[ri]
+                    if suffix not in extensions:
+                        continue
                     default_severity, default_cwe = default_severity_and_cwe(vuln_type)
                     findings.append(
                         SASTFinding(
@@ -125,6 +265,7 @@ class InsecureAPIAnalyzer:
                             cwe_id=cwe_override or default_cwe,
                         )
                     )
+            findings.extend(trust_all.get(i, ()))
         return findings
 
     def analyze(self, file_path: Path) -> List[SASTFinding]:

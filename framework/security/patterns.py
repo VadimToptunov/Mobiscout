@@ -146,13 +146,15 @@ ADVANCED_SECRET_SPECS: List[Tuple[str, str, str, float]] = [
         "CRITICAL",
         4.5,
     ),
-    # Google
-    ("Google API Key", GOOGLE_API_KEY, "HIGH", 4.0),
+    # Google. Google/Firebase API keys (AIza...) are designed to ship inside apps and are protected
+    # by API-key restrictions, not secrecy: low (the scanner explains why). One spec per key
+    # format, so an AIza key is one finding (the old "Google Maps API Key" spec duplicated it).
+    ("Google API Key", GOOGLE_API_KEY, "LOW", 4.0),
     ("Google OAuth Client ID", r"[0-9]+-[a-z0-9_]{32}\.apps\.googleusercontent\.com", "MEDIUM", 3.5),
     (
         "Firebase API Key",
         r'(?:firebase|FIREBASE)[_\-]?(?:API)?[_\-]?KEY["\'\s:=]+[A-Za-z0-9\-_]{39}',
-        "HIGH",
+        "LOW",
         4.0,
     ),
     # GitHub
@@ -191,7 +193,6 @@ ADVANCED_SECRET_SPECS: List[Tuple[str, str, str, float]] = [
     # JWT
     ("JWT Token", JWT, "MEDIUM", 4.0),
     # Mobile-specific
-    ("Google Maps API Key", r"AIza[0-9A-Za-z\\-_]{35}", "MEDIUM", 4.0),
     ("Facebook App Secret", r'(?:facebook|fb)[_\-]?(?:app)?[_\-]?secret["\'\s:=]+[a-f0-9]{32}', "HIGH", 4.0),
 ]
 
@@ -230,6 +231,57 @@ STRUCTURAL_FP_PATTERNS = [
     re.compile(r"\$\{[^}]+\}"),  # Variable substitution
     re.compile(r"%[sd]"),  # Format strings
 ]
+
+
+# A preference-key constant NAMES a stored setting (`PASSWORD_KEY = "user_password_pref"`); it is
+# not a hardcoded password. The identifier is the signal, never the value alone: a real password
+# can look like a name ("correct-horse-battery-staple"). Such a match is reported at low,
+# "possible", only when the value is name-shaped AND the identifier says it is a setting name:
+#   - it starts or ends with pref/prefs/preference(s): PREF_PASSWORD, authTokenPref;
+#   - it is a stored field + "key": PASSWORD_KEY, TOKEN_KEY, passwordKey (not AES_KEY, secretKey);
+#   - an UPPER_SNAKE constant whose value restates it: SECRET_KEY = "secret_key",
+#     KEY_PASSWORD = "password" (a leading KEY_/PREF_/EXTRA_/ARG_ dropped);
+#   - a bare KEY constant holding a dotted namespace: KEY = "chaosbank.session.token".
+_ASSIGNMENT = re.compile(r"""["']?([A-Za-z_$][\w$]*)["']?\s*(?::\s*[\w.<>?\[\], ]+?\s*)?[=:]\s*@?["']([^"'\n]*)["']""")
+_NAME_SHAPED = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:[._-][A-Za-z0-9]+)*")
+_IDENTIFIER_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
+_PREF_WORDS = {"pref", "prefs", "preference", "preferences"}
+_STORED_FIELDS = {"password", "passwd", "pwd", "passcode", "pin", "token", "username", "user", "login", "email"}
+_NAME_PREFIXES = {"key", "pref", "prefs", "extra", "arg"}
+
+
+def _words(name: str) -> List[str]:
+    """``name`` split into lowercase words (snake, kebab, dotted and camelCase)."""
+    return [w.lower() for w in _IDENTIFIER_WORD.findall(name)]
+
+
+def assignment(text: str) -> Tuple[str, str]:
+    """The first ``identifier = "value"`` (or ``"key": "value"``) in ``text``; ``("", "")`` if none."""
+    m = _ASSIGNMENT.search(text)
+    return (m.group(1), m.group(2)) if m else ("", "")
+
+
+def names_a_setting(text: str) -> bool:
+    """Whether the assignment in ``text`` is a constant naming a stored setting (see above)."""
+    identifier, value = assignment(text)
+    words = _words(identifier)
+    if not words or not _NAME_SHAPED.fullmatch(value):
+        return False
+    if words[0] in _PREF_WORDS or words[-1] in _PREF_WORDS:
+        return True
+    if len(words) > 1 and words[-1] == "key" and words[-2] in _STORED_FIELDS:
+        return True
+    if not identifier.isupper():
+        return False
+    if words == ["key"] and value.count(".") >= 2:
+        return True
+    stated = words[1:] if words[0] in _NAME_PREFIXES else words
+    return _words(value) in (words, stated)
+
+
+def is_google_api_key(value: str) -> bool:
+    """Whether ``value`` is a Google/Firebase API key (``AIza...``), public by design."""
+    return bool(re.fullmatch(GOOGLE_API_KEY, value))
 
 
 def is_placeholder_value(value: str) -> bool:
