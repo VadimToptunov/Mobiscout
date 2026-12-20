@@ -265,23 +265,24 @@ public class {{ class_name }} {
 
 {% if credentials(model) %}
     /**
-     * A sign-in value, read from the environment when the test runs: the kit never stores it.
-     * Not set, the test fails here and names the variable to set.
+     * A sign-in value: the environment variable {@code name} when it is set, else the kit's
+     * {@code .env}. In neither, the test fails here and names the variable.
      */
     private static String credential(String name) {
         String value = System.getenv(name);
         if (value == null) {
+            value = dotenv(name);
+        }
+        if (value == null) {
             throw new IllegalStateException(
-                "Set " + name + " to the test account's value (see the kit README); the kit does not store it.");
+                "Set " + name + " in the kit's .env file or in the environment (see the kit README).");
         }
         return value;
     }
 
+{{ dotenv_code | indent(4, true) }}
 {% if otp(model) %}
-    /**
-     * The current one-time code for the authenticator secret in the environment variable
-     * {@code name}: the kit stores neither the secret nor a code.
-     */
+    /** The current one-time code for the authenticator secret {@code name} holds (see credential). */
     private static String oneTimeCode(String name) {
         return totp(credential(name), System.currentTimeMillis() / 1000L);
     }

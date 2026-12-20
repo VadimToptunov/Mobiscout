@@ -143,7 +143,8 @@ class Step:
     selector: Optional[Selector] = None
     text: Optional[str] = None  # for TYPE
     # For TYPE: the environment variable whose value is typed at run time, instead of ``text``.
-    # A secret the crawl used (a sign-in password) is never written into the kit: only its name.
+    # A secret the crawl used (a sign-in password) is never written into the kit's tests: only its
+    # name (the value is in the kit's .env).
     env: Optional[str] = None
     # For TYPE with ``env``: the variable holds the account's base32 authenticator secret, and
     # the step types the current one-time code computed from it (RFC 6238), not the value.

@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Dict
 
 from framework.codegen.emitters._bdd_common import collect_targets, render_feature
-from framework.codegen.emitters._js_common import TOTP_CODE, js_str, selector_array
+from framework.codegen.emitters._js_common import DOTENV_CODE, TOTP_CODE, js_str, selector_array
 from framework.codegen.emitters._naming import kebab
 from framework.codegen.emitters.base import Emitter
 from framework.codegen.ir import TestModel
@@ -26,6 +26,7 @@ class JsCucumberEmitter(Emitter):
     def _register_filters(self) -> None:
         self.env.filters["js_str"] = js_str
         self.env.globals["totp_code"] = TOTP_CODE
+        self.env.globals["dotenv_code"] = DOTENV_CODE
 
     def emit(self, model: TestModel) -> Dict[str, str]:
         slug = kebab(model.name)

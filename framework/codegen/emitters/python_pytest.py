@@ -13,7 +13,7 @@ from typing import Dict, List, Tuple
 
 from framework.codegen.emitters._naming import snake
 from framework.codegen.emitters._naming import ua_escape
-from framework.codegen.emitters._python_common import TOTP_CODE, by_value, keycode, py_str
+from framework.codegen.emitters._python_common import DOTENV_CODE, TOTP_CODE, by_value, keycode, py_str
 from framework.codegen.emitters.base import Emitter
 from framework.codegen.ir import Selector, Step, TestModel, uses_flutter_finders
 from framework.codegen.targets import Target, register
@@ -41,6 +41,7 @@ class PythonPytestEmitter(Emitter):
         self.env.filters["py_str"] = py_str
         self.env.filters["keycode"] = keycode
         self.env.globals["totp_code"] = TOTP_CODE
+        self.env.globals["dotenv_code"] = DOTENV_CODE
         # Resolve a type-step to its unique TEST_DATA key (built per emit). Both the
         # TEST_DATA dict and the send_keys body go through this, so they never drift.
         self.env.filters["data_key"] = lambda step: self._assigned[(_field_key(step.selector), step.text or "")]

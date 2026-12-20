@@ -168,15 +168,46 @@ def _enter(driver, text, target):
     _settle(driver)
 
 
-@when(parsers.parse('I enter the value of {name} into "{target}"'))
-def _enter_credential(driver, name, target):
-    """A sign-in value, read from the environment when the scenario runs: the kit never stores it.
-    Not set, the scenario fails here and names the variable to set."""
+def _dotenv(name):
+    """``name``'s value in the kit's ``.env`` (the nearest one above this file), or None."""
+    import pathlib
+    import re
+
+    here = pathlib.Path(__file__).resolve().parent
+    for folder in (here, *here.parents):
+        if (folder / ".env").is_file():
+            lines = (folder / ".env").read_text(encoding="utf-8").splitlines()
+            break
+    else:
+        return None
+    for line in lines:
+        key, eq, value = line.strip().partition("=")
+        if key.startswith("#") or not eq or key.strip() != name:
+            continue
+        value = value.strip()
+        if len(value) > 1 and value[0] == value[-1] == "'":
+            return value[1:-1]
+        if len(value) > 1 and value[0] == value[-1] == '"':
+            return re.sub(r"\\(.)", lambda m: "\n" if m.group(1) == "n" else m.group(1), value[1:-1])
+        return value
+    return None
+
+
+def _credential(name):
+    """A sign-in value: the environment variable ``name`` when it is set, else the kit's ``.env``.
+    In neither, the scenario fails here and names the variable."""
     value = os.environ.get(name)
     if value is None:
-        pytest.fail(
-            f"Set {name} to the test account's value (see the kit README); the kit does not store it.", pytrace=False
-        )
+        value = _dotenv(name)
+    if value is None:
+        pytest.fail(f"Set {name} in the kit's .env file or in the environment (see the kit README).", pytrace=False)
+    return value
+
+
+@when(parsers.parse('I enter the value of {name} into "{target}"'))
+def _enter_credential(driver, name, target):
+    """A sign-in value (see _credential)."""
+    value = _credential(name)
     _on_element(driver, target, lambda e: e.send_keys(value))
     _settle(driver)
 
@@ -197,14 +228,9 @@ def _totp(secret, epoch_seconds):
 
 @when(parsers.parse('I enter the one-time code from {name} into "{target}"'))
 def _enter_one_time_code(driver, name, target):
-    """The current one-time code for the authenticator secret in the environment variable ``name``:
-    the kit stores neither the secret nor a code. Not set, the scenario fails here and names it."""
-    secret = os.environ.get(name)
-    if secret is None:
-        pytest.fail(
-            f"Set {name} to the test account's value (see the kit README); the kit does not store it.", pytrace=False
-        )
-    _on_element(driver, target, lambda e: e.send_keys(_totp(secret, time.time())))
+    """The current one-time code for the authenticator secret ``name`` holds (see _credential)."""
+    code = _totp(_credential(name), time.time())
+    _on_element(driver, target, lambda e: e.send_keys(code))
     _settle(driver)
 
 

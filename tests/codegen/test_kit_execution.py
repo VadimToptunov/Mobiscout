@@ -625,12 +625,13 @@ def test_bdd_kit_reaches_a_below_fold_element_like_the_pytest_kit(tmp_path):
     assert bdd.returncode == 0, f"BDD kit did not scroll to the below-fold element:\n{bdd.stdout}\n{bdd.stderr}"
 
 
-# The sign-in the crawl passed. The kit types it from the environment; these values never reach it.
-_LOGIN = [{"action": "fill", "data": {"fields": {"user": "crawl-user", "password": "pw"}, "submit": "Sign in"}}]
+# The sign-in the crawl passed. The kit's tests name the variables; the values go to its .env only.
+_LOGIN = [{"action": "fill", "data": {"fields": {"user": "crawl-user", "password": "crawl-pass"}, "submit": "Sign in"}}]
+_LOGIN_VARS = ["MOBISCOUT_LOGIN_USER", "MOBISCOUT_LOGIN_PASSWORD"]
 
 
 # ...and an authenticator gate after it, passed with codes computed from this secret.
-_OTP = {"action": "totp", "data": {"secret": "CRAWLSECRETCRAWLSECRET", "submit": "Verify"}}
+_OTP = {"action": "totp", "data": {"secret": "CRAWLSECRETCRAWL", "submit": "Verify"}}
 
 
 def _gated_shop(waypoints=_LOGIN):
@@ -657,32 +658,67 @@ def _gated_shop(waypoints=_LOGIN):
     return result, model
 
 
+def _write_env(root: Path, names, waypoints) -> Path:
+    """The kit's .env as the pipeline writes it, at ``root`` — the kit root, one folder above
+    the tests (as a target folder sits under it)."""
+    from framework.crawler.credentials import kit_env
+
+    env = root / ".env"
+    env.write_text(kit_env(names, waypoints), encoding="utf-8", newline="\n")
+    return env
+
+
 @pytest.mark.parametrize("kind", ["pytest", "bdd"])
-def test_a_gated_kit_signs_in_with_the_environment_values(tmp_path, monkeypatch, kind):
+def test_a_gated_kit_signs_in_from_its_env_file_or_the_environment(tmp_path, monkeypatch, kind):
     if kind == "bdd":
         pytest.importorskip("pytest_bdd")
     result, model = _gated_shop()
     emit = _emit_bdd_kit if kind == "bdd" else _emit_kit
     kit = emit(result, tmp_path, waypoints=_LOGIN)
     source = "\n".join(p.read_text(encoding="utf-8") for p in kit.rglob("*") if p.suffix in (".py", ".feature"))
-    assert "MOBISCOUT_LOGIN_PASSWORD" in source and "crawl-user" not in source and '"pw"' not in source
+    assert "MOBISCOUT_LOGIN_PASSWORD" in source and "crawl-user" not in source and "crawl-pass" not in source
+    env = _write_env(tmp_path, _LOGIN_VARS, _LOGIN)
+    for name in _LOGIN_VARS:
+        monkeypatch.delenv(name, raising=False)
 
-    monkeypatch.setenv("MOBISCOUT_LOGIN_USER", "qa-user")
-    monkeypatch.setenv("MOBISCOUT_LOGIN_PASSWORD", "long-enough")
+    # Nothing set in the environment: the kit signs in with the crawl's values, from its .env.
     proc = _run_pytest(kit, model, verbose=True)
     assert proc.returncode == 0, f"the signed-in kit failed on a healthy app:\n{proc.stdout}\n{proc.stderr}"
     # The behind-the-sign-in test is the one that types the credentials.
     assert re.search(r"catalog_screen_shows_\S* PASSED", proc.stdout), proc.stdout
 
-    # The fake rejects a too-short password: the run types what the environment holds.
+    # A variable set in the environment wins over .env: the fake rejects a too-short password.
     monkeypatch.setenv("MOBISCOUT_LOGIN_PASSWORD", "abc")
     assert _run_pytest(kit, model).returncode != 0
 
-    # Not set: the test that signs in fails and names the variable — no silent pass.
+    # ...and the environment alone is enough.
+    env.unlink()
+    monkeypatch.setenv("MOBISCOUT_LOGIN_USER", "qa-user")
+    monkeypatch.setenv("MOBISCOUT_LOGIN_PASSWORD", "long-enough")
+    assert _run_pytest(kit, model).returncode == 0
+
+    # In neither: the test that signs in fails and names the variable and .env — no silent pass.
     monkeypatch.delenv("MOBISCOUT_LOGIN_PASSWORD")
     proc = _run_pytest(kit, model)
     assert proc.returncode != 0
-    assert "Set MOBISCOUT_LOGIN_PASSWORD to the test account's value" in proc.stdout, proc.stdout
+    assert "Set MOBISCOUT_LOGIN_PASSWORD in the kit's .env file or in the environment" in proc.stdout, proc.stdout
+
+
+def test_a_kit_whose_user_and_password_are_the_same_signs_in_from_its_env_file(tmp_path, monkeypatch):
+    # A test account like demo/demo: the .env holds both variables, not just the last one with
+    # that value, so the kit still runs with nothing set in the environment.
+    same = [
+        {"action": "fill", "data": {"fields": {"user": "same-value", "password": "same-value"}, "submit": "Sign in"}}
+    ]
+    result, model = _gated_shop(same)
+    kit = _emit_kit(result, tmp_path, waypoints=same)
+    _write_env(tmp_path, _LOGIN_VARS, same)
+    for name in _LOGIN_VARS:
+        monkeypatch.delenv(name, raising=False)
+
+    proc = _run_pytest(kit, model, verbose=True)
+    assert proc.returncode == 0, f"the kit did not sign in from its .env:\n{proc.stdout}\n{proc.stderr}"
+    assert re.search(r"catalog_screen_shows_\S* PASSED", proc.stdout), proc.stdout
 
 
 @pytest.mark.parametrize("kind", ["pytest", "bdd"])
@@ -697,19 +733,19 @@ def test_a_kit_behind_a_one_time_code_computes_it_from_the_secret(tmp_path, monk
     kit = emit(result, tmp_path, waypoints=waypoints)
     source = "\n".join(p.read_text(encoding="utf-8") for p in kit.rglob("*") if p.suffix in (".py", ".feature"))
     assert "MOBISCOUT_OTP_SECRET" in source and "CRAWLSECRET" not in source
+    env = _write_env(tmp_path, [*_LOGIN_VARS, "MOBISCOUT_OTP_SECRET"], waypoints)
+    for name in [*_LOGIN_VARS, "MOBISCOUT_OTP_SECRET"]:
+        monkeypatch.delenv(name, raising=False)
 
-    monkeypatch.setenv("MOBISCOUT_LOGIN_USER", "qa-user")
-    monkeypatch.setenv("MOBISCOUT_LOGIN_PASSWORD", "long-enough")
-    monkeypatch.setenv("MOBISCOUT_OTP_SECRET", "JBSWY3DPEHPK3PXP")
     proc = _run_pytest(kit, model, verbose=True)
     assert proc.returncode == 0, f"the kit did not pass the code screen:\n{proc.stdout}\n{proc.stderr}"
     assert re.search(r"catalog_screen_shows_\S* PASSED", proc.stdout), proc.stdout
 
-    # Not set: the test fails at the code screen and names the variable.
-    monkeypatch.delenv("MOBISCOUT_OTP_SECRET")
+    # In neither the environment nor .env: the test fails at the code screen and names the variable.
+    env.write_text(env.read_text(encoding="utf-8").replace("MOBISCOUT_OTP_SECRET=", "# "), encoding="utf-8")
     proc = _run_pytest(kit, model)
     assert proc.returncode != 0
-    assert "Set MOBISCOUT_OTP_SECRET to the test account's value" in proc.stdout, proc.stdout
+    assert "Set MOBISCOUT_OTP_SECRET in the kit's .env file or in the environment" in proc.stdout, proc.stdout
 
 
 def test_flat_bdd_kit_runs_its_empty_input_scenario(tmp_path):

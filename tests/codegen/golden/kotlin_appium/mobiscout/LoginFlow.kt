@@ -150,17 +150,35 @@ class LoginFlow {
     }
 
     /**
-     * A sign-in value, read from the environment when the test runs: the kit never stores it.
-     * Not set, the test fails here and names the variable to set.
+     * A sign-in value: the environment variable [name] when it is set, else the kit's `.env`.
+     * In neither, the test fails here and names the variable.
      */
     private fun credential(name: String): String =
-        System.getenv(name)
-            ?: error("Set $name to the test account's value (see the kit README); the kit does not store it.")
+        System.getenv(name) ?: dotenv(name)
+            ?: error("Set $name in the kit's .env file or in the environment (see the kit README).")
 
-    /**
-     * The current one-time code for the authenticator secret in the environment variable
-     * [name]: the kit stores neither the secret nor a code.
-     */
+    /** [name]'s value in the kit's .env (the nearest one above the working directory), or null. */
+    private fun dotenv(name: String): String? {
+        var dir: java.io.File? = java.io.File("").absoluteFile
+        while (dir != null && !java.io.File(dir, ".env").isFile) dir = dir.parentFile
+        if (dir == null) return null
+        for (raw in java.io.File(dir, ".env").readLines(Charsets.UTF_8)) {
+            val line = raw.trim()
+            val eq = line.indexOf('=')
+            if (line.startsWith("#") || eq < 0 || line.substring(0, eq).trim() != name) continue
+            val value = line.substring(eq + 1).trim()
+            if (value.length > 1 && value.startsWith("'") && value.endsWith("'")) return value.substring(1, value.length - 1)
+            if (value.length > 1 && value.startsWith("\"") && value.endsWith("\"")) {
+                return Regex("\\\\(.)").replace(value.substring(1, value.length - 1)) {
+                    if (it.groupValues[1] == "n") "\n" else it.groupValues[1]
+                }
+            }
+            return value
+        }
+        return null
+    }
+
+    /** The current one-time code for the authenticator secret [name] holds (see credential). */
     private fun oneTimeCode(name: String): String = totp(credential(name), System.currentTimeMillis() / 1000L)
 
     /** The current one-time code (RFC 6238: HMAC-SHA1, 30 s, 6 digits) for a base32 secret. */

@@ -79,3 +79,39 @@ function totp(base32Secret, epochSeconds) {
     return String(code).padStart(6, '0');
 }
 """
+
+
+# A sign-in value the kit's tests read (Step.env) when it is not set in the environment: the
+# kit's ``.env``, which holds the values the crawl signed in with. Found by walking up from the
+# test file, so it is read whatever directory the tests are run from. A tiny KEY=VALUE reader
+# (whole-line ``#`` comments, blank lines, CRLF, '...' literal, "..." with backslash escapes)
+# rendered into the test file (Node's fs), so the kit needs no dotenv package.
+DOTENV_CODE = r"""// `name`'s value in the kit's .env (the nearest one above this file), or undefined.
+function dotenv(name) {
+    const fs = require('fs');
+    const path = require('path');
+    let dir = __dirname;
+    while (!(fs.existsSync(path.join(dir, '.env')) && fs.statSync(path.join(dir, '.env')).isFile())) {
+        if (path.dirname(dir) === dir) {
+            return undefined;
+        }
+        dir = path.dirname(dir);
+    }
+    for (const raw of fs.readFileSync(path.join(dir, '.env'), 'utf8').split('\n')) {
+        const line = raw.trim();
+        const eq = line.indexOf('=');
+        if (line.startsWith('#') || eq < 0 || line.slice(0, eq).trim() !== name) {
+            continue;
+        }
+        const value = line.slice(eq + 1).trim();
+        if (value.length > 1 && value.startsWith("'") && value.endsWith("'")) {
+            return value.slice(1, -1);
+        }
+        if (value.length > 1 && value.startsWith('"') && value.endsWith('"')) {
+            return value.slice(1, -1).replace(/\\(.)/g, (_, c) => (c === 'n' ? '\n' : c));
+        }
+        return value;
+    }
+    return undefined;
+}
+"""

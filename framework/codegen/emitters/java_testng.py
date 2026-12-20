@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Dict
 
-from framework.codegen.emitters._java_common import TOTP_CODE, by_array, by_expr, java_str
+from framework.codegen.emitters._java_common import DOTENV_CODE, TOTP_CODE, by_array, by_expr, java_str
 from framework.codegen.emitters._naming import ua_escape
 from framework.codegen.emitters._naming import camel, pascal
 from framework.codegen.emitters.base import Emitter
@@ -34,6 +34,7 @@ class JavaTestNGEmitter(Emitter):
         self.env.filters["by_array"] = lambda sel: by_array(sel, self._platform)
         self.env.filters["java_str"] = java_str
         self.env.globals["totp_code"] = TOTP_CODE
+        self.env.globals["dotenv_code"] = DOTENV_CODE
         self.env.filters["camel"] = camel
 
     def emit(self, model: TestModel) -> Dict[str, str]:

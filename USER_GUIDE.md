@@ -62,12 +62,15 @@ mobiscout crawl --package com.example.app --login-user demo
 `--login-submit` sets the button label to tap ("Log in" by default). The crawl fills the
 first screen that has text fields, taps that button, and carries on.
 
-The kit does not store the credentials. A generated test that has to sign in reads
-`MOBISCOUT_LOGIN_USER` and `MOBISCOUT_LOGIN_PASSWORD` from the environment when it runs, and
-fails naming the variable when one is not set. The kit's README lists them under
-*Before you run*. A value the app shows back ("Signed in as demo") is left out of the kit's
-tests and reports, and with network capture on, `network.har` and the mocks built from it hold
-`<MOBISCOUT_LOGIN_PASSWORD>` (and so on) where the traffic held the value.
+The credentials are a test account's, and the kit keeps them in one file: `.env` at its root
+(`MOBISCOUT_LOGIN_USER='demo'`, ...), so its tests sign in as generated. A test that has to sign
+in reads `MOBISCOUT_LOGIN_USER` and `MOBISCOUT_LOGIN_PASSWORD` from the environment when they are
+set there, else from `.env`, and fails naming the variable when it is in neither. The kit's
+README names them under *Before you run* (without the values), with how Maestro and Espresso get
+them. Nothing else in the kit holds them: a value the app shows back ("Signed in as demo") is
+left out of the kit's tests and reports, and with network capture on, `network.har` and the
+mocks built from it hold `<MOBISCOUT_LOGIN_PASSWORD>` (and so on) where the traffic held the
+value.
 
 ### Two-factor
 
@@ -79,9 +82,9 @@ export MOBISCOUT_OTP_SECRET='JBSWY3DPEHPK3PXP'   # Base32, from the authenticato
 mobiscout crawl --package com.example.app --login-user demo --otp-submit Verify
 ```
 
-The code is computed on your machine from the secret — nothing is sent anywhere, and the
-secret is never written to the kit. A generated test computes the code the same way, from
-`MOBISCOUT_OTP_SECRET` in its environment (Maestro flows cannot, and stop at the code screen).
+The code is computed on your machine from the secret — nothing is sent anywhere. The secret
+goes to the kit's `.env` with the password, and a generated test computes the code the same way,
+from `MOBISCOUT_OTP_SECRET` (Maestro flows cannot, and stop at the code screen).
 Use a **test account**, not a real one.
 
 The same fields are in the IDE plugin's *Generate Test Kit* dialog (Login username /

@@ -133,7 +133,9 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
 
     // Optional login the crawler applies on the first form it sees, so it can get
     // past the sign-in gate and map the app behind it. Sent as a `waypoints` fill
-    // instruction the engine already understands; the password is never stored.
+    // instruction the engine already understands. The plugin keeps none of it (no settings,
+    // no PasswordSafe); the engine writes the values to the generated kit's `.env` — the one
+    // file in the kit that holds them — so the kit's tests can sign in too.
     private val loginUserField = JBTextField(20)
     private val loginPassField = JBPasswordField().apply { columns = 20 }
     private val loginSubmitField = JBTextField("Log in", 12)
@@ -451,13 +453,16 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
                 row("iOS launch args (space-separated):") { cell(launchArgsField) }
                 separator()
                 row("Login username (optional):") { cell(loginUserField) }
-                row("Login password:") { cell(loginPassField) }
+                row("Login password:") {
+                    cell(loginPassField)
+                        .comment("Use a test account: the sign-in values are written to the kit's .env for its tests.")
+                }
                 row("Login submit button:") { cell(loginSubmitField) }
                 row("2FA secret (optional):") {
                     cell(otpSecretField)
                         .comment(
                             "Base32 TOTP secret from the authenticator enrolment. The code is computed " +
-                                "on this machine and never stored.",
+                                "on this machine; the secret goes to the kit's .env, for its tests.",
                         )
                 }
                 row("2FA submit button:") { cell(otpSubmitField) }
@@ -758,7 +763,8 @@ class GenerateKitDialog(private val project: Project) : DialogWrapper(project) {
         // Login waypoint: when the crawl first hits a screen with inputs, fill the
         // username/password and tap the submit — so it can pass the sign-in gate and
         // map the app behind it. The engine reads `waypoints` (framework.crawler.
-        // waypoints); the password is only read here to build the param, never stored.
+        // waypoints); the plugin only reads the password here to build the param and keeps none
+        // of it — the engine writes the values to the kit's `.env` for its tests.
         val loginUser = loginUserField.text.trim()
         if (loginUser.isNotEmpty()) {
             val loginPass = String(loginPassField.password)

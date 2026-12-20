@@ -477,6 +477,11 @@ def write_kit(
     # screen limit up front so inventory, graph and model are built from one capped set.
     # Without this the CLI kit ignored a limit the IDE path enforces. No-op when unlimited.
     result = _cap_screens(result, cap_screens(len(result.screens)))
+    # The sign-in the crawl passed belongs in the kit's .env only (see below): a value the app
+    # showed back ("Signed in as <user>") is blanked before any report or test, as build_kit does.
+    from framework.crawler.credentials import without_credentials
+
+    result = without_credentials(result, getattr(result, "auth_sequence", None))
 
     # Build the interaction graph once and thread it through inventory, the graph
     # writers, and the test model (which would otherwise rebuild it several times).
@@ -590,20 +595,29 @@ def write_kit(
                 f"No project scaffold for {', '.join(requested)} yet (specs written; add to your framework)."
             )
 
+    # The sign-in the crawl passed, for the tests that reproduce it: the kit's .env (as build_kit).
+    from framework.crawler.pipeline import _write_kit_env  # noqa: WPS437 — shared with build_kit
+
+    _write_kit_env(out, rendered, getattr(result, "auth_sequence", None) or [])
+
     # 5) Optional: API contract tests from network traffic captured during the same
     # session (a proxy HAR). The crawl gives the UI tests; the capture adds tests
     # for the endpoints the app actually called — one kit, both facets.
     if har:
+        from framework.crawler.credentials import credential_free_har
         from framework.crawler.pipeline import emit_api_tests_from_har, emit_mock_from_har
 
-        covered = emit_api_tests_from_har(har, out)
+        # The sign-in request carries the password: the capture is read (and the kit's own copy
+        # kept) with every credential replaced by the variable's name, as build_kit does.
+        with credential_free_har(har, out, getattr(result, "auth_sequence", None)) as clean:
+            covered = emit_api_tests_from_har(clean, out)
+            # Mock layer: replay the captured responses deterministically (no live/flaky
+            # backend needed to run the tests or re-crawl).
+            mocked = emit_mock_from_har(clean, out)
         if covered:
             report.info.append(f"API tests from captured traffic ({covered} endpoint(s)): {out / 'test_api.py'}")
         else:
             report.warnings.append(f"No modelled API calls found in {har} — no API tests generated.")
-        # Mock layer: replay the captured responses deterministically (no live/flaky
-        # backend needed to run the tests or re-crawl).
-        mocked = emit_mock_from_har(har, out)
         if mocked:
             report.info.append(
                 f"Mock backend from captured traffic ({mocked} route(s)): {out / 'mock' / 'mock_server.py'}"

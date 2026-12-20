@@ -18,7 +18,7 @@ from typing import Dict
 
 from framework.codegen.emitters._bdd_common import render_feature
 from framework.codegen.emitters._naming import snake
-from framework.codegen.emitters._python_common import TOTP_CODE, collect_locators, py_str
+from framework.codegen.emitters._python_common import DOTENV_CODE, TOTP_CODE, collect_locators, py_str
 from framework.codegen.emitters.base import Emitter
 from framework.codegen.ir import TestModel
 from framework.codegen.keys import as_python_dict_literal
@@ -32,6 +32,7 @@ class PythonPytestBddEmitter(Emitter):
     def _register_filters(self) -> None:
         self.env.filters["py_str"] = py_str
         self.env.globals["totp_code"] = TOTP_CODE
+        self.env.globals["dotenv_code"] = DOTENV_CODE
 
     def emit(self, model: TestModel) -> Dict[str, str]:
         slug = snake(model.name)

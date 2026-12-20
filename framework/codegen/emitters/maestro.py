@@ -152,12 +152,14 @@ def _render_target_action(step: Step, a: ActionType) -> List[str]:
     verb = {ActionType.TAP: "tapOn", ActionType.LONG_PRESS: "longPressOn", ActionType.TYPE: "tapOn"}[a]
     lines = [f"- {verb}:", *block]
     if a is ActionType.TYPE and step.env:
-        # A sign-in value: Maestro reads it from `maestro test -e NAME=...` when the flow runs,
-        # so the flow names the variable, never the value — and fails, naming it, when unset.
+        # A sign-in value: Maestro reads it from `maestro test -e NAME=...` when the flow runs
+        # (the value is in the kit's .env, see the kit README), so the flow names the variable,
+        # never the value — and fails, naming it, when it is not passed.
+        label = f"Pass {step.env} (maestro test -e {step.env}=...): its value is in the kit's .env, see the kit README"
         lines = [
             "- assertTrue:",
             f"    condition: ${{typeof {step.env} == 'string' && {step.env} != ''}}",
-            f"    label: {_yaml_str(f'Set {step.env} (maestro test -e {step.env}=...); the kit does not store it')}",
+            f"    label: {_yaml_str(label)}",
             *lines,
             f"- inputText: ${{{step.env}}}",
         ]

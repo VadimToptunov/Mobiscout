@@ -88,3 +88,31 @@ private fun totp(base32Secret: String, epochSeconds: Long): String {
     return String.format(java.util.Locale.ROOT, "%06d", code % 1_000_000)
 }
 """
+
+
+# A sign-in value the kit's tests read (Step.env) when it is not set in the environment: the
+# kit's ``.env``, which holds the values the crawl signed in with. Found by walking up from the
+# working directory (Gradle runs the tests in the project's). A tiny KEY=VALUE reader (whole-line
+# ``#`` comments, blank lines, CRLF, '...' literal, "..." with backslash escapes) rendered into the
+# test class, so the kit needs no dotenv library.
+DOTENV_CODE = r"""/** [name]'s value in the kit's .env (the nearest one above the working directory), or null. */
+private fun dotenv(name: String): String? {
+    var dir: java.io.File? = java.io.File("").absoluteFile
+    while (dir != null && !java.io.File(dir, ".env").isFile) dir = dir.parentFile
+    if (dir == null) return null
+    for (raw in java.io.File(dir, ".env").readLines(Charsets.UTF_8)) {
+        val line = raw.trim()
+        val eq = line.indexOf('=')
+        if (line.startsWith("#") || eq < 0 || line.substring(0, eq).trim() != name) continue
+        val value = line.substring(eq + 1).trim()
+        if (value.length > 1 && value.startsWith("'") && value.endsWith("'")) return value.substring(1, value.length - 1)
+        if (value.length > 1 && value.startsWith("\"") && value.endsWith("\"")) {
+            return Regex("\\\\(.)").replace(value.substring(1, value.length - 1)) {
+                if (it.groupValues[1] == "n") "\n" else it.groupValues[1]
+            }
+        }
+        return value
+    }
+    return null
+}
+"""

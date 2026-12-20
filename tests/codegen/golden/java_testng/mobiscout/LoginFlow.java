@@ -184,22 +184,56 @@ public class LoginFlow {
     }
 
     /**
-     * A sign-in value, read from the environment when the test runs: the kit never stores it.
-     * Not set, the test fails here and names the variable to set.
+     * A sign-in value: the environment variable {@code name} when it is set, else the kit's
+     * {@code .env}. In neither, the test fails here and names the variable.
      */
     private static String credential(String name) {
         String value = System.getenv(name);
         if (value == null) {
+            value = dotenv(name);
+        }
+        if (value == null) {
             throw new IllegalStateException(
-                "Set " + name + " to the test account's value (see the kit README); the kit does not store it.");
+                "Set " + name + " in the kit's .env file or in the environment (see the kit README).");
         }
         return value;
     }
 
-    /**
-     * The current one-time code for the authenticator secret in the environment variable
-     * {@code name}: the kit stores neither the secret nor a code.
-     */
+    /** {@code name}'s value in the kit's .env (the nearest one above the working directory), or null. */
+    private static String dotenv(String name) {
+        java.nio.file.Path dir = java.nio.file.Paths.get("").toAbsolutePath();
+        while (dir != null && !java.nio.file.Files.isRegularFile(dir.resolve(".env"))) {
+            dir = dir.getParent();
+        }
+        if (dir == null) {
+            return null;
+        }
+        java.util.List<String> lines;
+        try {
+            lines = java.nio.file.Files.readAllLines(dir.resolve(".env"), java.nio.charset.StandardCharsets.UTF_8);
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+        for (String raw : lines) {
+            String line = raw.trim();
+            int eq = line.indexOf('=');
+            if (line.startsWith("#") || eq < 0 || !line.substring(0, eq).trim().equals(name)) {
+                continue;
+            }
+            String value = line.substring(eq + 1).trim();
+            if (value.length() > 1 && value.startsWith("'") && value.endsWith("'")) {
+                return value.substring(1, value.length() - 1);
+            }
+            if (value.length() > 1 && value.startsWith("\"") && value.endsWith("\"")) {
+                return java.util.regex.Pattern.compile("\\\\(.)").matcher(value.substring(1, value.length() - 1))
+                    .replaceAll(m -> m.group(1).equals("n") ? "\n" : java.util.regex.Matcher.quoteReplacement(m.group(1)));
+            }
+            return value;
+        }
+        return null;
+    }
+
+    /** The current one-time code for the authenticator secret {@code name} holds (see credential). */
     private static String oneTimeCode(String name) {
         return totp(credential(name), System.currentTimeMillis() / 1000L);
     }

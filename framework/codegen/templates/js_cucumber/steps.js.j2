@@ -116,27 +116,27 @@ When('I enter {string} into {string}', async (text, target) => {
 });
 {% if credentials(model) %}
 
-// A sign-in value, read from the environment when the scenario runs: the kit never stores it.
-// Not set, the scenario fails here and names the variable to set.
-When('I enter the value of {word} into {string}', async (name, target) => {
-    const value = process.env[name];
+{{ dotenv_code }}
+// A sign-in value: the environment variable `name` when it is set, else the kit's .env. In
+// neither, the scenario fails here and names the variable.
+function credential(name) {
+    const value = process.env[name] ?? dotenv(name);
     if (value === undefined) {
-        throw new Error(`Set ${name} to the test account's value (see the kit README); the kit does not store it.`);
+        throw new Error(`Set ${name} in the kit's .env file or in the environment (see the kit README).`);
     }
-    await (await find(target)).setValue(value);
+    return value;
+}
+
+When('I enter the value of {word} into {string}', async (name, target) => {
+    await (await find(target)).setValue(credential(name));
     await settle();
 });
 {% if otp(model) %}
 
 {{ totp_code }}
-// The current one-time code for the authenticator secret in the environment variable `name`:
-// the kit stores neither the secret nor a code. Not set, the scenario fails here and names it.
+// The current one-time code for the authenticator secret `name` holds (see credential).
 When('I enter the one-time code from {word} into {string}', async (name, target) => {
-    const secret = process.env[name];
-    if (secret === undefined) {
-        throw new Error(`Set ${name} to the test account's value (see the kit README); the kit does not store it.`);
-    }
-    await (await find(target)).setValue(totp(secret, Date.now() / 1000));
+    await (await find(target)).setValue(totp(credential(name), Date.now() / 1000));
     await settle();
 });
 {% endif %}

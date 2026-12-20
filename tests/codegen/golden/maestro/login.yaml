@@ -11,7 +11,7 @@ appId: "com.example.app"
 # Enter password
 - assertTrue:
     condition: ${typeof MOBISCOUT_LOGIN_PASSWORD == 'string' && MOBISCOUT_LOGIN_PASSWORD != ''}
-    label: "Set MOBISCOUT_LOGIN_PASSWORD (maestro test -e MOBISCOUT_LOGIN_PASSWORD=...); the kit does not store it"
+    label: "Pass MOBISCOUT_LOGIN_PASSWORD (maestro test -e MOBISCOUT_LOGIN_PASSWORD=...): its value is in the kit's .env, see the kit README"
 - tapOn:
     id: "password_field"
 - inputText: ${MOBISCOUT_LOGIN_PASSWORD}

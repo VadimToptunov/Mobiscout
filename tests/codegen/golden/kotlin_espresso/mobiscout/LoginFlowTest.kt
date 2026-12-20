@@ -52,17 +52,15 @@ class LoginFlowTest {
     val scenarioRule = ActivityScenarioRule(MainActivity::class.java)
 
     /**
-     * A sign-in value, passed when the tests run (an instrumentation argument): the kit never
-     * stores it. Not passed, the test fails here and names the argument to pass.
+     * A sign-in value, passed as an instrumentation argument: the tests run on the device, which
+     * cannot read the kit's `.env`, so its value is passed from there (see the kit README). Not
+     * passed, the test fails here and names the argument.
      */
     private fun credential(name: String): String =
         InstrumentationRegistry.getArguments().getString(name)
-            ?: error("Pass $name: -Pandroid.testInstrumentationRunnerArguments.$name=... (the kit does not store it)")
+            ?: error("Pass $name: -Pandroid.testInstrumentationRunnerArguments.$name=... (its value is in the kit's .env, see the kit README)")
 
-    /**
-     * The current one-time code for the authenticator secret passed as the argument [name]:
-     * the kit stores neither the secret nor a code.
-     */
+    /** The current one-time code for the authenticator secret passed as the argument [name]. */
     private fun oneTimeCode(name: String): String = totp(credential(name), System.currentTimeMillis() / 1000L)
 
     /** The current one-time code (RFC 6238: HMAC-SHA1, 30 s, 6 digits) for a base32 secret. */
