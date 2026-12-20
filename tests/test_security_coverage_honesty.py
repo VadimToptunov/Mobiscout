@@ -57,6 +57,11 @@ def _project(tmp_path: Path, files) -> Path:
     return tmp_path
 
 
+def _out(result) -> str:
+    """The CLI output with Rich's terminal-width line wrapping undone."""
+    return " ".join(result.output.split())
+
+
 def _no_crash(result):
     assert result.exception is None or isinstance(
         result.exception, SystemExit
@@ -136,7 +141,7 @@ def test_secrets_cli_reports_the_secret_in_one_dart_file(runner, tmp_path):
     path = _project(tmp_path, {"service.dart": _DART_KEYS}) / "service.dart"
     result = runner.invoke(security, ["secrets", str(path)])
     _no_crash(result)
-    assert "potential secret(s)" in result.output
+    assert "potential secret(s)" in _out(result)
     assert result.exit_code == 1
 
 
@@ -146,17 +151,17 @@ def test_secrets_cli_on_files_it_cannot_read_is_not_a_clean_result(runner, tmp_p
         result = runner.invoke(security, ["secrets", str(target)])
         _no_crash(result)
         assert result.exit_code == 1
-        assert "No hardcoded secrets found" not in result.output
-        assert "NOT a clean result" in result.output
-        assert ".go file" in result.output and "(Go)" in result.output
+        assert "No hardcoded secrets found" not in _out(result)
+        assert "NOT a clean result" in _out(result)
+        assert ".go file" in _out(result) and "(Go)" in _out(result)
 
 
 def test_secrets_cli_clean_run_that_read_everything_is_still_clean(runner, tmp_path):
     result = runner.invoke(security, ["secrets", str(_project(tmp_path, {"app.dart": "final greeting = 'hi';\n"}))])
     _no_crash(result)
     assert result.exit_code == 0
-    assert "✓ No hardcoded secrets found!" in result.output
-    assert "Not analysed" not in result.output
+    assert "✓ No hardcoded secrets found!" in _out(result)
+    assert "Not analysed" not in _out(result)
 
 
 # --------------------------------------------------------------------------- code / privacy
@@ -171,9 +176,9 @@ def test_code_and_privacy_on_dart_only_are_not_a_clean_result(runner, tmp_path, 
         result = runner.invoke(security, [command, str(target)])
         _no_crash(result)
         assert result.exit_code == 1, result.output
-        assert clean not in result.output
-        assert "NOT a clean result" in result.output
-        assert ".dart file" in result.output and "(Dart)" in result.output
+        assert clean not in _out(result)
+        assert "NOT a clean result" in _out(result)
+        assert ".dart file" in _out(result) and "(Dart)" in _out(result)
 
 
 @pytest.mark.parametrize("command", ["code", "privacy"])
@@ -182,16 +187,16 @@ def test_a_partial_read_says_what_it_did_not_analyse(runner, tmp_path, command):
     result = runner.invoke(security, [command, str(src)])
     _no_crash(result)
     assert result.exit_code == 0
-    assert "Not analysed" in result.output
-    assert "3 .dart files (Dart)" in result.output
-    assert "in the 1 file(s) read — not a clean result" in result.output
+    assert "Not analysed" in _out(result)
+    assert "3 .dart files (Dart)" in _out(result)
+    assert "in the 1 file(s) read — not a clean result" in _out(result)
 
 
 def test_code_reads_one_named_source_file(runner, tmp_path):
     path = _project(tmp_path, {"A.java": "double x = Math.random();\n"}) / "A.java"
     result = runner.invoke(security, ["code", str(path)])
     _no_crash(result)
-    assert "Insecure Random Number Generator" in result.output
+    assert "Insecure Random Number Generator" in _out(result)
 
 
 # --------------------------------------------------------------------------- SAST
@@ -254,7 +259,7 @@ def test_sast_cli_json_records_the_language_requested_and_what_was_not_analysed(
     result = runner.invoke(security, ["sast", str(src), "-l", "all", "-f", "json", "-o", str(out)])
     _no_crash(result)
     assert result.exit_code == 1  # one HIGH
-    assert "2 .cpp files (C++): no SAST rules for this language" in result.output
+    assert "2 .cpp files (C++): no SAST rules for this language" in _out(result)
     report = json.loads(out.read_text(encoding="utf-8"))
     assert report["language"] == "all"
     assert report["not_analysed"] == {".cpp": 2}
@@ -264,8 +269,8 @@ def test_sast_cli_on_unsupported_files_lists_them(runner, tmp_path):
     result = runner.invoke(security, ["sast", str(_project(tmp_path, {"main.go": "package main\n"}))])
     _no_crash(result)
     assert result.exit_code == 1
-    assert "NOT a clean result" in result.output
-    assert "1 .go file (Go)" in result.output
+    assert "NOT a clean result" in _out(result)
+    assert "1 .go file (Go)" in _out(result)
 
 
 # --------------------------------------------------------------------------- review findings (PR #677)
@@ -391,9 +396,9 @@ def test_sast_on_one_file_of_a_language_it_has_no_rules_for_is_not_a_clean_resul
     result = runner.invoke(security, [command, str(path)])
     _no_crash(result)
     assert result.exit_code == 1, result.output
-    assert clean not in result.output
-    assert "NOT a clean result" in result.output
-    assert f"1 {Path(name).suffix} file (" in result.output
+    assert clean not in _out(result)
+    assert "NOT a clean result" in _out(result)
+    assert f"1 {Path(name).suffix} file (" in _out(result)
     report = SASTAnalyzer().analyze(path)
     assert (report.files_scanned, report.not_analysed) == (0, {Path(name).suffix: 1})
 
@@ -454,7 +459,7 @@ def test_full_scan_lists_the_dart_files_each_check_did_not_read(runner, tmp_path
         for check in ("Certificate pinning", "Privacy compliance", "Root/jailbreak detection", "Secure coding")
     }
     assert "Hardcoded secrets" in report["checks_run"]  # it reads Dart: nothing listed for it
-    assert "LOW RISK" not in result.output
+    assert "LOW RISK" not in _out(result)
 
 
 @pytest.mark.parametrize(
@@ -465,9 +470,9 @@ def test_pinning_and_rootcheck_on_dart_only_give_no_verdict(runner, tmp_path, co
     result = runner.invoke(security, [command, str(src), "-p", "android"])
     _no_crash(result)
     assert result.exit_code == 1
-    assert verdict not in result.output
-    assert "NOT a clean result" in result.output
-    assert "1 .dart file (Dart)" in result.output
+    assert verdict not in _out(result)
+    assert "NOT a clean result" in _out(result)
+    assert "1 .dart file (Dart)" in _out(result)
 
 
 @pytest.mark.parametrize(
@@ -476,6 +481,6 @@ def test_pinning_and_rootcheck_on_dart_only_give_no_verdict(runner, tmp_path, co
 def test_pinning_and_rootcheck_say_a_missing_protection_covers_the_files_read_only(runner, tmp_path, command, verdict):
     result = runner.invoke(security, [command, str(_project(tmp_path, _FLUTTER)), "-p", "android"])
     _no_crash(result)
-    assert verdict in result.output
-    assert "2 .dart files (Dart)" in result.output
-    assert "looked for in the 1 file(s) read only" in result.output
+    assert verdict in _out(result)
+    assert "2 .dart files (Dart)" in _out(result)
+    assert "looked for in the 1 file(s) read only" in _out(result)
