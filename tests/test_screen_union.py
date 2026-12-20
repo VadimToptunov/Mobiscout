@@ -1,10 +1,10 @@
 """Crawl states grouped into logical screens (``screen_union.analyze``).
 
-A fingerprint ignores text and changes with a screen's ids, so one screen a user sees is often
-several fingerprints: Transactions full, empty and searched; a sign-in form before and after a
-failed submit. These tests pin each grouping rule with one case that joins and one that must not,
-replay two real ChaosBank crawls (Android and iOS), and check the partition does not depend on the
-order the crawl met screens in.
+States join only on direct crawler evidence that the screen did not change (a fingerprint's extra
+states), never on layout similarity. These tests pin that: each app shape that once merged on a
+look-alike layout (wizard steps, pushed pages, tabs, probes that advance) stays apart, a
+fingerprint's extra states are states of its screen, two real ChaosBank crawls (Android and iOS)
+replay as one screen per fingerprint, and the result does not depend on crawl order.
 """
 
 import copy
@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from framework.crawler.models import CrawlElement, CrawlResult, CrawlScreen, ExtraState, Finding, Transition
-from framework.crawler.screen_union import _data_value, _links, _normalize, _state, analyze
+from framework.crawler.screen_union import analyze
 
 PKG = "com.x"
 FIXTURES = Path(__file__).parent / "fixtures" / "screen_union"
@@ -90,56 +90,38 @@ def _numbered(result, analysis):
     return [[fps.index(fp) + 1 for fp in g.members] for g in analysis.groups]
 
 
-# --- signals -------------------------------------------------------------------------------------
+# --- what the crawl records as one screen --------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        "€17,379.28",
-        "+€69.52 · +0.40% today",
-        "$189.39",
-        "1 EUR = 1.0800 USD",
-        "4.5",
-        "12%",
-        "19:40",
-        "8 Jul",
-        "16 transactions",
-    ],
-)
-def test_values_are_data(text):
-    assert _data_value(text)
+def test_extra_states_the_crawl_recorded_on_a_screen_are_its_states():
+    # What a scroll revealed and the form after a rejected submit that kept its fingerprint: the
+    # crawler itself recorded both on the screen, so they are its states, in capture order.
+    form = _sign_in()
+    home = [_el("Home"), _btn("home.login", "Log in")]
+    result = _result(("home", home), ("login", form), edges=[("home", home[1], "login")])
+    result.screens["login"].extra_states.append(ExtraState("probe", _sign_in(error=True, typed="not-an-email")))
+    result.screens["login"].extra_states.append(ExtraState("scroll", _sign_in()[1:]))
+    analysis = analyze(result, PKG)
+    group = analysis.groups[1]
+    assert group.members == ["login"]
+    assert group.base == "login"
+    assert group.states == [("login", 0), ("login", 1), ("login", 2)]
+    assert analysis.groups[0].states == [("home", 0)]
 
 
-@pytest.mark.parametrize(
-    "text", ["5", "3", "€", "🔔", "⌫", "EUR Main", "Step 1 of 3", "Web3", "3 Ways to Pay", "Home", ""]
-)
-def test_digits_symbols_and_names_are_not_data(text):
-    # A keypad key, a quick-action icon or a bare badge count names a control, not a value.
-    assert not _data_value(text)
+def test_a_probe_to_another_fingerprint_is_no_proof_the_form_stayed():
+    # A probe whose outcome changed the fingerprint either shows the error or wrongly advances, and
+    # the record does not say which: the error state stays its own screen.
+    before, after = _sign_in(), _sign_in(error=True, typed="user@example.com")
+    result = _result(("login", before), ("login_error", after), edges=[("login", before[-1], "login_error", "probe")])
+    analysis = analyze(result, PKG)
+    assert [g.members for g in analysis.groups] == [["login"], ["login_error"]]
+    assert analysis.report == []  # no root tag: nothing looked like one screen
 
 
-@pytest.mark.parametrize(
-    "rid,normalized",
-    [
-        ("transactions.row.t01", "transactions.row.*"),
-        ("notifications.row.n1", "notifications.row.*"),
-        ("com.x:id/btn1", "com.x:id/btn1"),  # the stem would be the package alone
-        ("com.x:id/42", "com.x:id/42"),
-        ("feed.item.deadbeef01", "feed.item.*"),
-        ("order/123e4567-e89b-12d3-a456-426614174000", "order/*"),
-        ("home.account.EUR", "home.account.EUR"),  # a semantic suffix is a name
-        ("wizard.step1", "wizard.step1"),  # four letters before the digit: a name
-        ("t01", "t01"),  # no stem to keep
-    ],
-)
-def test_opaque_instance_suffixes_normalize_to_their_stem(rid, normalized):
-    assert _normalize(rid) == normalized
-
-
-def test_an_ios_name_equal_to_its_label_is_not_an_id():
-    # WDA falls back to the label for an element with no accessibility identifier, so such a
-    # "name" is text: it gives the screen no shape and links nothing.
+def test_an_ios_error_state_reached_by_a_tap_stays_apart():
+    # WDA falls back to the label for an element with no accessibility identifier; the error
+    # state is the form plus a line, reached by a tap that proves nothing.
     def ios(label, y):
         return CrawlElement(label, "", label, "Button", True, (0, y, 400, y + 40))
 
@@ -150,11 +132,10 @@ def test_an_ios_name_equal_to_its_label_is_not_an_id():
         ("b", second, {"platform": "ios"}),
         edges=[("a", first[0], "b")],
     )
-    assert _state(result.screens["b"], "", frozenset()).shape == frozenset()
     assert len(analyze(result, "").groups) == 2
 
 
-# --- M1: one anchor ------------------------------------------------------------------------------
+# --- one root, one layout ------------------------------------------------------------------------
 
 
 def _transactions(rows, typed=""):
@@ -170,13 +151,18 @@ def _transactions(rows, typed=""):
     return elements
 
 
-def test_one_root_groups_a_list_full_empty_and_searched():
+def test_a_list_full_empty_and_searched_under_one_root_stays_apart_and_the_report_says_so():
+    # They look like one screen in three states, but a tap on the search field is recorded like
+    # any tap: it proves nothing, so each is kept apart and the pair with an edge is reported.
     full, empty, searched = _transactions(["t01", "t02", "t03"]), _transactions([]), _transactions(["t02", "t09"], "to")
     result = _result(("full", full), ("empty", empty), ("searched", searched), edges=[("full", full[2], "searched")])
     analysis = analyze(result, PKG)
-    assert _partition(analysis) == {frozenset({"full", "empty", "searched"})}
-    assert analysis.groups[0].anchor == "transactions.root"
-    assert any("M1 same root transactions.root" in line for line in analysis.report)
+    assert [g.members for g in analysis.groups] == [["full"], ["empty"], ["searched"]]
+    assert [g.anchor for g in analysis.groups] == ["transactions.root"] * 3
+    assert analysis.report == [
+        "kept apart [full] and [searched]: one root transactions.root and a tap edge, "
+        "but no edge proves the screen did not change"
+    ]
 
 
 def _wizard_step(*fields, progress=None):
@@ -319,7 +305,6 @@ def test_detail_screens_with_one_layout_but_different_titles_stay_apart():
     )
     analysis = analyze(result, PKG)
     assert len(analysis.groups) == 3
-    assert any("different titles (About / Terms)" in line for line in analysis.report)
 
 
 @pytest.mark.parametrize("balances", [False, True])
@@ -405,7 +390,6 @@ def test_a_pick_step_and_the_review_it_leads_to_under_one_root_stay_apart(shared
     )
     analysis = analyze(result, PKG)
     assert [g.members for g in analysis.groups] == [["home"], ["billers"], ["review"]]
-    assert any("a tap on a row of one went to the other" in line for line in analysis.report)
 
 
 def test_tabs_under_one_host_root_stay_apart():
@@ -502,12 +486,9 @@ def test_a_page_with_no_root_of_its_own_pushed_over_a_rooted_list_is_not_a_state
         back=[("detail", "list")],
     )
     assert [g.members for g in analyze(result, PKG).groups] == [["home"], ["list"], ["detail"]]
-    # Under one root the rows a list shows are its state, even when they fill the screen.
-    full, empty = _transactions([f"t{i:02d}" for i in range(12)]), _transactions([])
-    assert _partition(analyze(_result(("full", full), ("empty", empty)), PKG)) == {frozenset({"full", "empty"})}
 
 
-# --- M2: an edge between variants ----------------------------------------------------------------
+# --- an edge between look-alike states -----------------------------------------------------------
 
 
 def _sign_in(error=False, typed=""):
@@ -522,18 +503,8 @@ def _sign_in(error=False, typed=""):
     return elements
 
 
-def test_a_login_before_and_after_a_failed_submit_is_one_screen():
-    before, after = _sign_in(), _sign_in(error=True, typed="user@example.com")
-    result = _result(("login", before), ("login_error", after), edges=[("login", before[-1], "login_error", "probe")])
-    analysis = analyze(result, PKG)
-    assert _partition(analysis) == {frozenset({"login", "login_error"})}
-    assert analysis.groups[0].base == "login"
-    assert analysis.groups[0].anchor is None
-
-
-def test_screens_with_numbered_android_ids_do_not_share_a_shape():
-    # et1/btn1 name a view, not an instance: read as instances, every screen of the app is
-    # {com.x:id/*} and any tap reads as a state change.
+def test_screens_with_numbered_android_ids_stay_apart():
+    # et1/btn1 name a view, not an instance: the login and the register form it opens share them.
     def form(*fields, button):
         inputs = [_field(f"com.x:id/et{i}", hint, (0, 400 + i * 150, 1080, 500 + i * 150)) for i, hint in fields]
         return [_el("MyBank", bounds=(0, 60, 1080, 160)), *inputs, *button]
@@ -543,17 +514,7 @@ def test_screens_with_numbered_android_ids_do_not_share_a_shape():
     result = _result(
         ("login", login), ("register", register), edges=[("login", login[-1], "register")], back=[("register", "login")]
     )
-    assert _state(result.screens["login"], PKG, frozenset()).shape == {
-        f"com.x:id/{n}" for n in ("et1", "et2", "btn1", "btn2")
-    }
     assert len(analyze(result, PKG).groups) == 2
-
-
-def test_a_lazily_loaded_control_joins_through_a_tap():
-    plain = [_el("Profile"), _btn("profile.edit", "Edit"), _btn("profile.more", "More", (0, 1200, 1080, 1300))]
-    expanded = plain + [_btn("profile.delete", "Delete account", (0, 1400, 1080, 1500))]
-    analysis = analyze(_result(("plain", plain), ("expanded", expanded), edges=[("plain", plain[2], "expanded")]), PKG)
-    assert len(analysis.groups) == 1
 
 
 @pytest.mark.parametrize("variant", ["password-login", "app-bar-title", "email-first-login"])
@@ -596,22 +557,18 @@ def test_a_sign_in_and_its_forgot_password_page_reusing_its_ids_stay_apart(varia
     assert not any(line.startswith("joined") for line in analysis.report)
 
 
-def test_a_tap_to_a_screen_titled_like_the_control_is_navigation_not_a_state_change():
-    # Home shows no heading: one Cards lacks would keep them apart by itself (M2 needs one state
-    # to be the other plus a few ids), and this pins what the tap alone says.
+def test_a_tab_tap_to_a_screen_that_adds_a_few_ids_stays_apart():
+    # Cards is Home plus a heading and a button, reached by a tab whose label is Cards' title or
+    # not: whatever the label says, a tap is no proof the screen did not change.
     home = [
         _btn("tab.home", "Home", (0, 2000, 540, 2220)),
         _btn("tab.cards", "Cards", (540, 2000, 1080, 2220)),
     ]
     cards = [_el("Cards"), *home, _btn("cards.add", "Add card")]
-    result = _result(("home", home), ("cards", cards), edges=[("home", home[1], "cards")])
-    states = {fp: _state(screen, PKG, frozenset()) for fp, screen in result.screens.items()}
-    assert _links(result, states, frozenset()) == []
-    # The same edge through a control that is app chrome (the crawl's tab bar) is navigation too.
     renamed = _btn("tab.cards", "Wallet", (540, 2000, 1080, 2220))
-    result.transitions[0] = Transition("home", renamed, "cards")
-    assert [link[0] for link in _links(result, states, frozenset())] == ["M2"]
-    assert _links(result, states, frozenset({("control", "Wallet")})) == []
+    for tab in (home[1], renamed):
+        result = _result(("home", home), ("cards", cards), edges=[("home", tab, "cards")])
+        assert [g.members for g in analyze(result, PKG).groups] == [["home"], ["cards"]]
 
 
 def test_a_detail_page_pushed_over_a_list_it_keeps_in_its_tree_is_not_a_state_of_the_list():
@@ -645,13 +602,6 @@ def test_a_detail_page_pushed_over_a_list_it_keeps_in_its_tree_is_not_a_state_of
         ("list", listing), ("detail", short), edges=[("list", listing[4], "detail")], back=[("detail", "list")]
     )
     assert len(analyze(result, PKG).groups) == 2
-    # The same list with a dialog over its middle is one screen in two states.
-    dialog = listing + [
-        _el("Delete order?", rid="com.x:id/dialog_title", bounds=(100, 800, 980, 900)),
-        _btn("com.x:id/dialog_ok", "Delete", (100, 1100, 980, 1200)),
-    ]
-    result = _result(("list", listing), ("dialog", dialog), edges=[("list", listing[4], "dialog")])
-    assert len(analyze(result, PKG).groups) == 1
 
 
 @pytest.mark.parametrize("own_heading", [False, True])
@@ -791,7 +741,9 @@ def test_flow_steps_whose_only_ids_are_a_title_or_the_wizard_buttons_stay_apart(
     assert not any(line.startswith("joined") for line in analysis.report)
 
 
-def test_cards_and_home_with_a_banner_stay_apart():
+def test_cards_home_and_home_with_a_banner_stay_apart():
+    # Home with a promo banner and Home after closing it look like one screen in two states, but
+    # the Close tap that links them is recorded like any tap, so they stay apart too.
     def tabs():
         return [
             _btn("tab.home", "Home", (0, 2000, 360, 2220)),
@@ -831,11 +783,14 @@ def test_cards_and_home_with_a_banner_stay_apart():
         ],
     )
     analysis = analyze(result, PKG)
-    assert _partition(analysis) == {frozenset({"banner", "home"}), frozenset({"cards"}), frozenset({"profile"})}
-    assert "banner" in analysis.groups[0].members
+    assert [g.members for g in analysis.groups] == [["banner"], ["home"], ["cards"], ["profile"]]
+    assert analysis.report == [
+        "kept apart [banner] and [home]: one root home.root and a tap edge, "
+        "but no edge proves the screen did not change"
+    ]
 
 
-# --- M3: an id-less form -------------------------------------------------------------------------
+# --- id-less forms -------------------------------------------------------------------------------
 
 
 def _idless_login(error=False, typed=""):
@@ -848,15 +803,6 @@ def _idless_login(error=False, typed=""):
     if error:
         elements.insert(3, _el("Invalid credentials", bounds=(0, 700, 1080, 750)))
     return elements
-
-
-def test_an_idless_login_before_and_after_a_failed_submit_is_one_screen():
-    # The probe types form_values._invalid_value: "not-an-email" into Email, a masked "1" into Password.
-    before, after = _idless_login(), _idless_login(error=True, typed="not-an-email")
-    result = _result(("login", before), ("login_error", after), edges=[("login", before[-1], "login_error", "probe")])
-    analysis = analyze(result, PKG)
-    assert len(analysis.groups) == 1
-    assert any("M3" in line for line in analysis.report)
 
 
 def test_an_idless_probe_that_advances_to_the_next_step_does_not_join_it():
@@ -949,7 +895,7 @@ def test_idless_screens_stay_singletons_as_today():
     assert analysis.report == []
 
 
-# --- cannot-links --------------------------------------------------------------------------------
+# --- never one screen ----------------------------------------------------------------------------
 
 
 def test_a_defect_state_stays_a_singleton():
@@ -963,7 +909,6 @@ def test_a_defect_state_stays_a_singleton():
     )
     analysis = analyze(result, PKG)
     assert len(analysis.groups) == 2
-    assert any("defect-only state" in line for line in analysis.report)
 
 
 def test_a_webview_state_never_joins_a_native_one():
@@ -972,12 +917,10 @@ def test_a_webview_state_never_joins_a_native_one():
     result = _result(("native", native), ("web", web, {"toolkit": "hybrid"}), edges=[("native", native[1], "web")])
     analysis = analyze(result, PKG)
     assert len(analysis.groups) == 2
-    assert any("webview and native" in line for line in analysis.report)
 
 
 def test_different_roots_never_join_even_through_a_rootless_state():
-    # Each rooted screen is a variant of the root-less one; the veto is between components, so
-    # whichever joins first, the other is refused.
+    # Each rooted screen is the root-less one plus a root, reached by a tap.
     def body(*extra):
         return [_el("Settings", bounds=(0, 150, 1080, 250)), _btn("s.x", "Wi-Fi"), *extra]
 
@@ -992,13 +935,12 @@ def test_different_roots_never_join_even_through_a_rootless_state():
     )
     analysis = analyze(result, PKG)
     assert not _together(analysis, "first", "second")
-    assert any("different roots (network.root / privacy.root)" in line for line in analysis.report)
 
 
-# --- post-checks ---------------------------------------------------------------------------------
+# --- chains --------------------------------------------------------------------------------------
 
 
-def test_an_unanchored_chain_without_a_shared_core_dissolves():
+def test_an_unanchored_chain_without_a_shared_core_stays_apart():
     def ids(*names):
         return [_btn(f"p.{n}", n.upper(), (0, 300 + i * 120, 1080, 400 + i * 120)) for i, n in enumerate(names)]
 
@@ -1008,10 +950,9 @@ def test_an_unanchored_chain_without_a_shared_core_dissolves():
     result = _result(("a", a), ("b", b), ("c", c), edges=[("a", a[1], "b"), ("b", b[6], "c")])
     analysis = analyze(result, PKG)
     assert len(analysis.groups) == 3
-    assert any(line.startswith("dissolved") for line in analysis.report)
 
 
-def test_a_group_with_no_common_identity_keeps_only_the_base_and_its_matches():
+def test_states_with_no_common_identity_stay_apart():
     # Feed shows a banner in one state and an empty note in the other; everything they share is
     # also in Detail's raw tree (Feed still under it, clipped), so it proves nothing.
     def feed(extra):
@@ -1042,10 +983,9 @@ def test_a_group_with_no_common_identity_keeps_only_the_base_and_its_matches():
     )
     analysis = analyze(result, PKG)
     assert len(analysis.groups) == 3
-    assert any(line.startswith("dissolved Feed [banner]") and "proves the screen" in line for line in analysis.report)
 
 
-def test_a_group_with_no_common_identity_splits_the_same_whatever_the_crawl_order():
+def test_states_with_no_common_identity_stay_apart_whatever_the_crawl_order():
     # x and y share alpha and beta, y and z share gamma and delta, nothing is common to all three
     # and the root and title are in Hub's tree too. Which of x and z went with y used to follow
     # whichever the crawl entered first; now no member is kept with another on a guess.
@@ -1076,18 +1016,7 @@ def test_a_group_with_no_common_identity_splits_the_same_whatever_the_crawl_orde
     assert partitions == {frozenset({frozenset({"hub"}), frozenset({"x"}), frozenset({"y"}), frozenset({"z"})})}
 
 
-# --- group shape ---------------------------------------------------------------------------------
-
-
-def test_group_states_list_the_base_then_other_members_then_extra_states():
-    full, empty = _transactions(["t01", "t02"]), _transactions([])
-    home = [_el("Home"), _btn("home.all", "See all")]
-    result = _result(("home", home), ("empty", empty), ("full", full), edges=[("home", home[1], "full")])
-    result.screens["full"].extra_states.append(ExtraState("scroll", _transactions(["t03", "t04"])))
-    group = analyze(result, PKG).groups[1]
-    assert group.members == ["empty", "full"]
-    assert group.base == "full"  # entered by a tap from Home
-    assert group.states == [("full", 0), ("empty", 0), ("full", 1)]
+# --- purity --------------------------------------------------------------------------------------
 
 
 def test_analysis_leaves_the_crawl_untouched():
@@ -1100,24 +1029,42 @@ def test_analysis_leaves_the_crawl_untouched():
 # --- real crawls ---------------------------------------------------------------------------------
 
 
-def test_chaosbank_android_crawl_groups_into_four_screens():
-    # Home, Notifications, Transactions (full 3, empty 4, searched 6) and the passcode gate.
+def _kept_apart(result, analysis):
+    """The report's kept-apart pairs as 1-based crawl positions."""
+    position = {fp[:8]: i + 1 for i, fp in enumerate(result.screens)}
+    pairs = [line.split(":")[0].removeprefix("kept apart ").split(" and ") for line in analysis.report]
+    return [sorted(position[p.strip("[]")] for p in pair) for pair in pairs]
+
+
+def test_chaosbank_android_crawl_is_one_screen_per_fingerprint():
+    # Transactions 3 (entered via the EUR segment), 4 (via every other Home control) and 6 (after
+    # a tap on the search field) share transactions.root, but the crawl recorded them as three
+    # fingerprints linked only by taps, and a tap may navigate: three screens, as today. The crawl
+    # predates extra states, so each screen holds its one snapshot.
     result, package = _load("android")
     analysis = analyze(result, package)
-    assert _numbered(result, analysis) == [[1], [2], [3, 4, 6], [5]]
-    assert [g.anchor for g in analysis.groups] == ["home.root", "notifications.root", "transactions.root", "auth.gate"]
-    assert analysis.groups[2].base == list(result.screens)[2]
+    assert _numbered(result, analysis) == [[1], [2], [3], [4], [5], [6]]
+    assert [g.anchor for g in analysis.groups] == [
+        "home.root",
+        "notifications.root",
+        "transactions.root",
+        "transactions.root",
+        "auth.gate",
+        "transactions.root",
+    ]
+    assert all(g.states == [(g.base, 0)] for g in analysis.groups)
+    assert _kept_apart(result, analysis) == [[3, 6]]
 
 
-def test_chaosbank_ios_crawl_groups_the_markets_tabs_but_not_the_asset_details():
-    # Markets is one screen in four states (watchlist, stocks twice, crypto). The AAPL, NVDA and
-    # BTC details share a root and a layout but each is titled by its own asset, and a different
-    # title vetoes a merge: one page per asset, as today.
+def test_chaosbank_ios_crawl_is_one_screen_per_fingerprint():
+    # Markets 2-5 (watchlist, stocks twice, crypto) share markets.root and are linked by segment
+    # taps, but a segment tap is recorded like a tab or a row tap: four screens, as today. The
+    # AAPL, NVDA and BTC details stay apart as before.
     result, package = _load("ios")
     analysis = analyze(result, package)
-    assert _numbered(result, analysis) == [[1], [2, 3, 4, 5], [6], [7], [8], [9], [10]]
-    assert analysis.groups[1].anchor == "markets.root"
-    assert any("different titles (AAPL / NVDA)" in line for line in analysis.report)
+    assert _numbered(result, analysis) == [[n] for n in range(1, 11)]
+    assert [g.anchor for g in analysis.groups][1:5] == ["markets.root"] * 4
+    assert sorted(_kept_apart(result, analysis)) == [[2, 3], [2, 5], [3, 4]]
 
 
 def _shuffled(result, rng):
@@ -1135,8 +1082,8 @@ def _shuffled(result, rng):
 def test_app_chrome_and_so_the_partition_do_not_depend_on_crawl_order():
     # Statements a < b < c, where a and c are no variants: the app's chrome counts the run of
     # variant states it meets first as one screen, so a, b, c in crawl order count as two screens
-    # and b, a, c as one. That flips whether the app bar's "MyBank" is chrome, so whether Cards
-    # and its details are titled apart, so whether the tap between them joins them.
+    # and b, a, c as one. That flips whether the app bar's "MyBank" is chrome; the partition must
+    # not follow it.
     def bar():
         return [_el("MyBank", bounds=(0, 0, 1080, 150))]
 
