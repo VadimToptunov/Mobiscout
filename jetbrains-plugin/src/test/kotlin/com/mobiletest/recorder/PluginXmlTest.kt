@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.w3c.dom.Element
+import java.io.File
 import java.util.ResourceBundle
 import javax.xml.parsers.DocumentBuilderFactory
 
@@ -56,6 +57,40 @@ class PluginXmlTest {
         // The engine download is disclosed, with its verification.
         assertTrue(description.contains("SHA-256"))
         assertTrue(description.contains("Requirements"))
+    }
+
+    @Test
+    fun `the listing, change-notes and README name no action the plugin does not have`() {
+        // The plugin registers no security scan, no APK/IPA scan and no selector-healing action,
+        // and it downloads its own engine — so none of these may be promised or asked for.
+        val texts = listOf(
+            "description" to text("description"),
+            "change-notes" to text("change-notes"),
+            "README" to File("README.md").readText(),  // Gradle runs tests from jetbrains-plugin/
+        )
+        for ((name, body) in texts) {
+            for (claim in listOf("Security Scan", "security scan", "APK/IPA", "Heal Selector", "pip install")) {
+                assertFalse(body.contains(claim), "$name promises \"$claim\"")
+            }
+        }
+    }
+
+    @Test
+    fun `the README asks for no input the Generate dialog does not have`() {
+        // GenerateKitDialog has no source-code field and params() sends no source path.
+        val readme = File("README.md").readText()
+        for (claim in listOf("its source", "source code")) {
+            assertFalse(readme.contains(claim, ignoreCase = true), "README asks for \"$claim\"")
+        }
+    }
+
+    @Test
+    fun `the README does not say the dialog remembers your picks`() {
+        // GenerateKitDialog only reads its platform/language defaults from MTRSettings; nothing writes
+        // the dialog's picks back, so only the Settings page changes them.
+        val readme = File("README.md").readText()
+        assertFalse(Regex("you pick[^.]*remembered").containsMatchIn(readme), "README says dialog picks are remembered")
+        assertTrue(readme.contains("Settings ▸ Mobiscout"), "README does not say where the dialog defaults come from")
     }
 
     @Test
