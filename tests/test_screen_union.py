@@ -178,24 +178,52 @@ def test_one_root_groups_a_list_full_empty_and_searched():
     assert any("M1 same root transactions.root" in line for line in analysis.report)
 
 
-def test_wizard_steps_sharing_a_root_and_heading_stay_apart():
-    # Same root, same heading: only the jaccard guard tells the steps apart.
-    def step(*fields):
-        inputs = [
-            _field(f"signup.{name}", bounds=(0, 400 + i * 120, 1080, 500 + i * 120)) for i, name in enumerate(fields)
-        ]
-        return [
-            _root("signup.root"),
-            _el("Create account", bounds=(0, 150, 1080, 250)),
-            *inputs,
-            _btn("signup.next", "Next", (0, 1800, 1080, 1900)),
-            _btn("signup.back", "Back", (0, 1950, 1080, 2050)),
-        ]
+def _wizard_step(*fields, progress=None):
+    inputs = [_field(f"signup.{name}", bounds=(0, 400 + i * 120, 1080, 500 + i * 120)) for i, name in enumerate(fields)]
+    extra = [_el(progress, rid="signup.progress", bounds=(0, 300, 1080, 350))] if progress else []
+    return [
+        _root("signup.root"),
+        _el("Create account", bounds=(0, 150, 1080, 250)),
+        *extra,
+        *inputs,
+        _btn("signup.next", "Next", (0, 1800, 1080, 1900)),
+        _btn("signup.back", "Back", (0, 1950, 1080, 2050)),
+    ]
 
-    one, two = step("name", "email", "phone"), step("password", "confirm", "terms")
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        [("name", "email", "phone"), ("password", "confirm", "terms")],
+        # Two fields a step: Next and Back alone are a third of the ids, which the jaccard guard
+        # lets through; the swapped fields still tell the steps apart.
+        [("name", "email"), ("password", "confirm")],
+    ],
+)
+def test_wizard_steps_sharing_a_root_and_heading_stay_apart(fields):
+    one, two = _wizard_step(*fields[0]), _wizard_step(*fields[1])
     analysis = analyze(_result(("one", one), ("two", two), edges=[("one", one[-2], "two")]), PKG)
     assert len(analysis.groups) == 2
     assert not any(line.startswith("joined") for line in analysis.report)
+
+
+def test_wizard_steps_sharing_a_progress_indicator_stay_apart():
+    home = [_el("Welcome"), _btn("home.signup", "Sign up")]
+    steps = [
+        _wizard_step(*names, progress=f"Step {n} of 3")
+        for n, names in enumerate(
+            [("name", "email", "phone"), ("password", "confirm", "terms"), ("street", "city", "zip")], 1
+        )
+    ]
+    result = _result(
+        ("home", home),
+        ("one", steps[0]),
+        ("two", steps[1]),
+        ("three", steps[2]),
+        edges=[("home", home[1], "one"), ("one", steps[0][-2], "two"), ("two", steps[1][-2], "three")],
+    )
+    analysis = analyze(result, PKG)
+    assert [g.members for g in analysis.groups] == [["home"], ["one"], ["two"], ["three"]]
 
 
 def test_detail_screens_with_one_layout_but_different_titles_stay_apart():
@@ -273,6 +301,36 @@ def test_a_tap_to_a_screen_titled_like_the_control_is_navigation_not_a_state_cha
     assert _links(result, states, frozenset({("control", "Wallet")})) == []
 
 
+def test_a_detail_page_pushed_over_a_list_it_keeps_in_its_tree_is_not_a_state_of_the_list():
+    # No root tags, so nothing marks the list beneath the detail: the detail reads as the list
+    # plus a few ids, and its first heading is still the list's. Its own ids cover the whole
+    # screen, though, where an error, a dialog or a sheet covers part of it.
+    listing = [
+        _el("Orders", rid="com.x:id/toolbar_title", bounds=(0, 50, 1080, 150)),
+        _btn("com.x:id/filter", "Filter", (0, 200, 540, 300)),
+        _btn("com.x:id/sort", "Sort", (540, 200, 1080, 300)),
+        _el(rid="com.x:id/recycler", bounds=(0, 300, 1080, 2000), cls="androidx.recyclerview.widget.RecyclerView"),
+        _btn("com.x:id/order_row", "Order #1042", (0, 300, 1080, 450)),
+        _btn("com.x:id/new_order", "New order", (800, 2050, 1080, 2200)),
+    ]
+    detail = listing + [
+        _el("Order details", rid="com.x:id/detail_title", bounds=(0, 50, 1080, 150)),
+        _btn("com.x:id/cancel_order", "Cancel order", (0, 1800, 1080, 1900)),
+        _btn("com.x:id/track", "Track", (0, 1950, 1080, 2050)),
+    ]
+    result = _result(
+        ("list", listing), ("detail", detail), edges=[("list", listing[4], "detail")], back=[("detail", "list")]
+    )
+    assert len(analyze(result, PKG).groups) == 2
+    # The same list with a dialog over its middle is one screen in two states.
+    dialog = listing + [
+        _el("Delete order?", rid="com.x:id/dialog_title", bounds=(100, 800, 980, 900)),
+        _btn("com.x:id/dialog_ok", "Delete", (100, 1100, 980, 1200)),
+    ]
+    result = _result(("list", listing), ("dialog", dialog), edges=[("list", listing[4], "dialog")])
+    assert len(analyze(result, PKG).groups) == 1
+
+
 def test_cards_and_home_with_a_banner_stay_apart():
     def tabs():
         return [
@@ -338,6 +396,30 @@ def test_an_idless_login_before_and_after_a_failed_submit_is_one_screen():
     analysis = analyze(result, PKG)
     assert len(analysis.groups) == 1
     assert any("M3" in line for line in analysis.report)
+
+
+def test_an_idless_probe_that_advances_to_the_next_step_does_not_join_it():
+    # The invalid submit wrongly went on to step 2 (the validation bug the probe exists to find).
+    # Step 2 keeps the heading and the button and adds a field: a failed submit shows an error,
+    # never a new field.
+    def field(hint, y):
+        return _field(text=hint, bounds=(0, y, 1080, y + 100))
+
+    step1 = [
+        _el("Create account", bounds=(0, 150, 1080, 250)),
+        field("Email", 400),
+        field("Password", 550),
+        _btn("", "Next", (0, 1800, 1080, 1900)),
+    ]
+    step2 = [
+        _el("Create account", bounds=(0, 150, 1080, 250)),
+        field("Full name", 400),
+        field("Phone", 550),
+        field("Date of birth", 700),
+        _btn("", "Next", (0, 1800, 1080, 1900)),
+    ]
+    result = _result(("step1", step1), ("step2", step2), edges=[("step1", step1[-1], "step2", "probe")])
+    assert len(analyze(result, PKG).groups) == 2
 
 
 def test_idless_screens_stay_singletons_as_today():
@@ -445,7 +527,38 @@ def test_a_group_with_no_common_identity_keeps_only_the_base_and_its_matches():
     )
     analysis = analyze(result, PKG)
     assert len(analysis.groups) == 3
-    assert any(line.startswith("peeled Feed [empty]") for line in analysis.report)
+    assert any(line.startswith("dissolved Feed [banner]") and "proves the screen" in line for line in analysis.report)
+
+
+def test_a_group_with_no_common_identity_splits_the_same_whatever_the_crawl_order():
+    # x and y share alpha and beta, y and z share gamma and delta, nothing is common to all three
+    # and the root and title are in Hub's tree too. Which of x and z went with y used to follow
+    # whichever the crawl entered first; now no member is kept with another on a guess.
+    def feed(*names):
+        ids = [_btn(f"feed.{n}", n.capitalize(), (0, 300 + i * 150, 1080, 400 + i * 150)) for i, n in enumerate(names)]
+        return [_root("feed.root"), _el("Feed", bounds=(0, 150, 1080, 250)), *ids]
+
+    hub = [
+        _root("feed.root", (0, 0, 1080, 132)),
+        _el("Feed", bounds=(0, 20, 300, 120)),
+        _root("hub.root", (0, 132, 1080, 2220)),
+        _el("Hub", bounds=(0, 200, 1080, 300)),
+        _btn("hub.x", "Open x", (0, 400, 1080, 500)),
+        _btn("hub.z", "Open z", (0, 600, 1080, 700)),
+    ]
+    screens = {
+        "hub": hub,
+        "x": feed("alpha", "beta"),
+        "y": feed("alpha", "beta", "gamma", "delta"),
+        "z": feed("gamma", "delta"),
+    }
+    edges = [("hub", hub[4], "x"), ("hub", hub[5], "z")]
+    partitions = set()
+    for order in (["hub", "x", "y", "z"], ["hub", "z", "y", "x"]):
+        for taps in (edges, edges[::-1]):
+            analysis = analyze(_result(*((fp, screens[fp]) for fp in order), edges=taps), PKG)
+            partitions.add(frozenset(_partition(analysis)))
+    assert partitions == {frozenset({frozenset({"hub"}), frozenset({"x"}), frozenset({"y"}), frozenset({"z"})})}
 
 
 # --- group shape ---------------------------------------------------------------------------------

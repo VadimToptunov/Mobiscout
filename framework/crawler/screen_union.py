@@ -8,7 +8,7 @@ conservative:
 * a pair joins only on positive evidence, the must-link rules M1-M3 (see :func:`_links`);
 * no join crosses a veto, the cannot-link rules checked between whole components (see
   :func:`_veto`), so a chain of joins cannot smuggle two different screens together;
-* doubt left after grouping splits the group again (the core check and the identity peel-off),
+* doubt left after grouping splits the group again (the core check and the identity check),
   because a false split is exactly what every screen got before grouping existed.
 
 Pure: it reads a :class:`CrawlResult` and returns a :class:`ScreenAnalysis`. Nothing consumes it
@@ -35,7 +35,9 @@ from framework.crawler.to_codegen import (
     _looks_verbose,
     _own,
     _owned,
+    _root_like,
     _root_title,
+    _screen_area,
     _screen_root,
     _screen_title,
     _shape,
@@ -64,7 +66,7 @@ class ScreenAnalysis:
 
     group_of: Dict[str, int]  # fingerprint -> index into groups
     groups: List[Group]  # ordered by first-seen member, so groups[0] holds the entry
-    report: List[str]  # joins, refused joins, dissolved and peeled groups, in plain words
+    report: List[str]  # joins, refused joins and dissolved groups, in plain words
 
 
 # An id's last segment that names an instance, not a kind of element: ``t01``, ``n1``, ``42``, a
@@ -73,7 +75,8 @@ _OPAQUE_SEGMENT = re.compile(r"^(?:[A-Za-z]{0,3}\d[\w-]*|[0-9a-f]{8,})$")
 _UUID_TAIL = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
 _SEPARATORS = "._:/-"
 # M1: two states under one root still share at least this share of their other ids. Wizard steps
-# that reuse one root container share almost nothing else.
+# that reuse one root container share little else, and what they share (Next, Back, a progress
+# line) can reach it: their fields tell them apart (see :func:`_links`).
 _ANCHOR_JACCARD = 0.3
 # Core check: an unanchored group's members share at least this share of the smallest member's ids.
 _CORE_SHARE = 0.5
@@ -119,6 +122,7 @@ class _State:
     anchor: Optional[str]  # the screen's own tag root id (A)
     title: str  # the screen's own title (T), '' when none or a value
     labels: FrozenSet[Tuple[str, object]]  # label shape, for id-less screens only (M3)
+    inputs: FrozenSet[object]  # its fields: their normalized ids, or on an id-less screen their ordinals
 
 
 def _label_shape(own: List[CrawlElement]) -> FrozenSet[Tuple[str, object]]:
@@ -144,7 +148,9 @@ def _state(screen: CrawlScreen, app_package: str, chrome: Chrome) -> _State:
     """Read one fingerprint's signals (2.1): the shape over stable ids — #648's ``_shape``, which
     already treats an iOS ``name`` equal to the label as no id, minus data-valued ids, chrome and
     the clipped root of the screen beneath, with opaque suffixes normalized — the anchor, the
-    title, and for an id-less screen its label shape."""
+    title, its fields, and for an id-less screen its label shape."""
+    from framework.crawler.classify import classify
+
     owned = _owned(screen, app_package)
     is_own = _own(owned, chrome)
     own = [e for e in owned if is_own(e)]
@@ -153,19 +159,34 @@ def _state(screen: CrawlScreen, app_package: str, chrome: Chrome) -> _State:
     ids = _shape([e for e in own if not _data_value(e.resource_id)])
     shape = frozenset(_normalize(rid) for rid in ids if rid == root_id or (_SCREEN_ROOT, rid) not in chrome)
     title = _screen_title(owned, chrome)
+    labels = frozenset() if shape else _label_shape(own)
+    fields = {_normalize(e.resource_id) for e in own if e.resource_id and classify(e)[0] == "input"}
     return _State(
         owned=tuple(owned),
         own=tuple(own),
         shape=shape,
         anchor=root_id if root is not None and _root_title(owned, chrome) else None,
         title="" if _data_value(title) else title,
-        labels=frozenset() if shape else _label_shape(own),
+        labels=labels,
+        inputs=frozenset(fields & shape) if shape else frozenset(key for key in labels if key[0] == "input"),
     )
 
 
 def _jaccard(a: FrozenSet[str], b: FrozenSet[str]) -> float:
     union = a | b
     return len(a & b) / len(union) if union else 0.0
+
+
+def _over_part(a: _State, b: _State) -> bool:
+    """Whether the ids one state adds to the other cover part of the screen — an error, a dialog,
+    a sheet, a control loaded late — and not most of it: a page pushed over another that keeps
+    the one beneath in its tree adds a whole page of ids, and with no root tag nothing else tells
+    the two apart (its first heading is still the one beneath). A root container spans the window
+    whatever it holds, so what it covers is not counted."""
+    small, large = sorted((a, b), key=lambda s: len(s.shape))
+    extra = large.shape - small.shape
+    added = [e for e in large.own if e.resource_id and _normalize(e.resource_id) in extra and not _root_like(e)]
+    return _screen_area(added) * 2 < _screen_area(list(large.owned))
 
 
 def _is_navigation(element: CrawlElement, src: _State, dst: _State, chrome: Chrome) -> bool:
@@ -185,13 +206,16 @@ def _links(result: CrawlResult, states: Dict[str, _State], chrome: Chrome) -> Li
     two fingerprints. The order does not depend on crawl order, so a permuted crawl groups the
     same way.
 
-    * M1 anchor: one tag root (``transactions.root``) and their other ids overlap (jaccard
-      >= 0.3) — a list full, empty and searched.
+    * M1 anchor: one tag root (``transactions.root``), their other ids overlap (jaccard
+      >= 0.3) and they show the same fields — a list full, empty and searched, never two steps
+      of a wizard that reuse one root and swap their fields.
     * M2 edge + variant: a direct probe, tap or back edge, and one shape is the other plus a few
-      ids (``_variants``) — a root-less form and its error state, a lazily loaded control. A tap
-      counts only if it is not navigation (:func:`_is_navigation`).
-    * M3 id-less form: neither has ids, a probe edge links them, and their label shapes are
-      variants — a form with no ids before and after a failed submit."""
+      ids (``_variants``) over part of the screen (:func:`_over_part`) — a root-less form and its
+      error state, a lazily loaded control, a dialog. A tap counts only if it is not navigation
+      (:func:`_is_navigation`).
+    * M3 id-less form: neither has ids, a probe edge links them, they show as many fields and
+      their label shapes are variants — a form with no ids before and after a failed submit; a
+      failed submit shows an error, never a new field."""
     fps = sorted(states)
     pairs: Dict[Tuple[str, str], Tuple[str, str]] = {}
 
@@ -203,7 +227,7 @@ def _links(result: CrawlResult, states: Dict[str, _State], chrome: Chrome) -> Li
     for i, a in enumerate(fps):
         for b in fps[i + 1 :]:
             sa, sb = states[a], states[b]
-            if sa.anchor is not None and sa.anchor == sb.anchor:
+            if sa.anchor is not None and sa.anchor == sb.anchor and sa.inputs == sb.inputs:
                 rest = frozenset({_normalize(sa.anchor)})
                 overlap = _jaccard(sa.shape - rest, sb.shape - rest)
                 if overlap >= _ANCHOR_JACCARD:
@@ -219,9 +243,10 @@ def _links(result: CrawlResult, states: Dict[str, _State], chrome: Chrome) -> Li
         if kind == "tap" and element is not None and _is_navigation(element, sa, sb, chrome):
             continue
         if sa.shape and sb.shape and _variants(set(sa.shape), set(sb.shape)):
-            offer(_M2, src, dst, f"{kind} edge, one state is the other plus a few ids")
+            if _over_part(sa, sb):
+                offer(_M2, src, dst, f"{kind} edge, one state is the other plus a few ids")
         elif kind == "probe" and not sa.shape and not sb.shape and sa.labels and sb.labels:
-            if _variants(set(sa.labels), set(sb.labels)):
+            if sa.inputs == sb.inputs and _variants(set(sa.labels), set(sb.labels)):
                 offer(_M3, src, dst, "id-less form before and after a probe")
     return sorted(
         ((rule, a, b, why) for (a, b), (rule, why) in pairs.items()), key=lambda p: (_RULE_ORDER[p[0]], p[1], p[2])
@@ -348,10 +373,11 @@ def analyze(result: CrawlResult, app_package: str, chrome: Optional[Chrome] = No
 
     Must-link pairs (:func:`_links`) are joined in a fixed order unless a cannot-link holds
     between the two components (:meth:`_Components.veto`). Then every group is checked: an
-    unanchored one must share a core of ids (else it dissolves), and every one must have an
-    identity element common to all its states (else only the base and the states sharing its
-    best identity stay). Identity is read off each member's first snapshot. ``chrome`` defaults
-    to the crawl's own (``to_codegen._chrome``)."""
+    unanchored one must share a core of ids, and every one must have an identity element common
+    to all its states; a group failing either dissolves into one screen per state. Keeping the
+    part of it that shares some identity would mean picking a part, and every pick (the first
+    state entered, the first crawled) follows crawl order. Identity is read off each member's
+    first snapshot. ``chrome`` defaults to the crawl's own (``to_codegen._chrome``)."""
     from framework.codegen.framework_model import _defect_screens
 
     if chrome is None:
@@ -402,16 +428,11 @@ def analyze(result: CrawlResult, app_package: str, chrome: Optional[Chrome] = No
         if set.intersection(*(set(ranked[fp]) for fp in members)):
             final.append(members)
             continue
-        base = _base(members, result)
-        best = min(ranked[base], key=lambda key: ranked[base][key], default=None)
-        kept = [fp for fp in members if fp == base or (best is not None and best in ranked[fp])]
-        peeled = [fp for fp in members if fp not in kept]
         report.append(
-            f"peeled {', '.join(name(fp) for fp in peeled)} off {name(base)}: "
-            f"no element common to all {len(members)} states proves the screen"
+            f"dissolved {name(members[0])} ({len(members)} states): "
+            f"no element common to all of them proves the screen"
         )
-        final.append(kept)
-        final.extend([fp] for fp in peeled)
+        final.extend([fp] for fp in members)
 
     final.sort(key=lambda members: index[members[0]])
     groups: List[Group] = []
