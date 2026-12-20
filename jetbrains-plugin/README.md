@@ -34,46 +34,45 @@ GoLand, …) via the platform SDK — one plugin, all IDEs.
 ## Inside the IDE — the tool window
 
 ```
- Mobiscout ▾                                              ⟳  ⚙
-┌──────────┬──────────┬───────────┬────────┐
-│ Devices  │  Screen  │ Inspector │  Logs  │
-├──────────┴──────────┴───────────┴────────┴───────────────────────────┐
-│  ● Pixel_7_API_34  (emulator-5554)   android   ▶ start session        │
-│  ● iPhone 15       (booted)          ios       ▶ start session        │
+ Mobiscout   ▶ Generate Test Kit…  |  Start Engine · Stop Engine      ● Running
+┌──────────┬──────────┬───────────┬────────┬───────┐
+│ Devices  │  Screen  │ Inspector │  Logs  │  PRO  │
+├──────────┴──────────┴───────────┴────────┴───────┴───────────────────┐
+│  ● Pixel_7_API_34  (emulator-5554)   android                          │
+│  ● iPhone 15       (booted)          ios                              │
 │                                                                        │
-│   ┌───────────────┐   Tap / swipe / type on the live screen right     │
-│   │  [ live app   │   here; the tree updates on the Inspector tab.    │
-│   │   screenshot  │                                                    │
-│   │   click-to-   │   Actions ▸  Generate Test · Heal Selector ·      │
-│   │     tap ]     │              Fuzz · Security Scan                 │
-│   └───────────────┘                                                    │
+│   Boot Device… · Shut Down · Install Build…                            │
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
 *(Screenshots for the Marketplace listing go here.)*
 
-- **Devices** — Android emulators (adb) and iOS simulators (simctl), live.
-- **Screen** — a real-time screenshot you can **click to tap**.
-- **Inspector** — the UI hierarchy for the current screen.
-- **Logs** — streamed logcat / simctl output with filtering.
+- **Devices** — Android emulators (adb) and iOS simulators (simctl): boot, shut down, install a build.
+- **Screen** — start a session and get a live screenshot you can **click to tap**
+  (Tools ▸ Mobiscout ▸ **Save Device Screenshot…** saves it to a PNG).
+- **Inspector** — the UI hierarchy for the current screen; copy an element's locator or generate a
+  ranked selector for it.
+- **Logs** — the app's device logs (logcat / simctl), streamed.
+- **PRO** — your licence tier.
 
 ---
 
 ## The Generate dialog collects exactly what you have
 
-No config files, no setup step. "Detect from project…" reads your repo and fills
-in the app(s) for you; you confirm the rest once and it's remembered:
+No config files, no setup step. The dialog opens filled in from the open project (package or
+bundle id, platform, a running device); "Detect in another folder…" covers apps outside it:
 
 | You provide | Used for |
 |---|---|
-| **App** — package / bundle id (and build artifact) | what to crawl |
-| **Source code path** *(optional)* | richer analysis |
-| **Platform** — Android / iOS | driver selection |
+| **App** — package / bundle id (optionally a build to install first) | what to crawl |
+| **Platform** — Android / iOS, and the device | where to crawl |
 | **Language + framework** — pytest, TestNG, WebdriverIO, … | which tests to emit |
-| **Known logins / passwords / test data** | so generated flows can fill forms |
-| **Output directory** | where the tests/report land in your project |
+| **Login** *(optional)* — username, password, 2FA (TOTP) secret | so the crawl gets past the sign-in |
+| **Output directory** | where the kit lands in your project |
 
-*(All stored in the plugin's settings — see `MTRSettings`.)*
+*(The platform and language you pick are remembered in the plugin's settings — see `MTRSettings`.
+The password and the 2FA secret are never stored: the generated kit reads them from environment
+variables.)*
 
 ---
 
@@ -102,35 +101,40 @@ flowchart TD
 ```
 
 **Runnable tests** — including multi-step paths that *fill forms*, not just navigate,
-generated in your chosen language (Python/Java/JavaScript today, imperative or BDD).
-Plus API contract tests, an accessibility audit, and an APK/IPA security scan.
+generated in your chosen language (Python, Java, Kotlin, JavaScript, C# or Maestro flows;
+Page-Object or BDD). Plus defect tests for crashes and error screens the crawl ran into, and,
+if you tick the box in the dialog, fuzz tests with adversarial inputs per form.
 
 ---
 
 ## Features
 
-**Live today**
-- ✅ Device management (Android emulators via adb, iOS simulators via simctl)
-- ✅ Live screenshot with **click-to-tap**, session management
-- ✅ UI inspector & streamed logs
-- ✅ Project autodetect + persistent settings (source, platform, language, framework, credentials, output)
-- ✅ In-IDE actions: Generate Test · Heal Selector · Fuzz · Security Scan · Restart Engine
-- ✅ JSON-RPC bridge to the CLI engine (`mobiscout daemon`)
-
-**Powered by the engine** (via the CLI, wiring into the daemon in progress)
-- 🔗 Autonomous crawl → element inventory + interaction graph
-- 🔗 Multi-language codegen (Python · Java · Kotlin · JavaScript; imperative + BDD)
-- 🔗 Appium (Android UiAutomator2 + iOS XCUITest), on-device Espresso
-- 🔗 Ranked, self-healing selectors · API tests · accessibility · security (OWASP)
+- ✅ **Generate Test Kit…** (Tools ▸ Mobiscout, and the tool window): autonomous crawl → element
+  inventory + interaction graph + runnable tests, cancellable with a partial kit kept
+- ✅ Codegen for Python · Java · Kotlin · JavaScript · C# · Maestro (Page-Object + BDD), one suite
+  for Android + iOS when the project holds both apps
+- ✅ Crawl over adb (Android) or Appium (Android UiAutomator2 + iOS XCUITest)
+- ✅ Device management (Android emulators via adb, iOS simulators via simctl), **Install Build…**
+- ✅ Live screenshot with **click-to-tap**, **Save Device Screenshot…**
+- ✅ UI inspector with **Copy Locator** and **Generate Selector** (ranked), streamed device logs
+- ✅ Project autodetect + remembered settings (platform, language, devices, engine auto-start)
+- ✅ **Start / Stop Mobiscout Engine**, **Refresh Devices**; JSON-RPC bridge to the engine (`mobiscout daemon`)
 
 ---
 
 ## Requirements
 
 - A JetBrains IDE **2024.3+** (IntelliJ, Android Studio, PyCharm, …)
-- **Java 17+**, **Python 3.13+**
-- The engine CLI: `pip install mobile-mobiscout-test`
-- Android: Android SDK (`adb`); iOS: Xcode (`simctl`) + Appium for device automation
+- The engine: nothing to install. On first use the plugin downloads the self-contained engine for
+  your OS from the [GitHub releases](https://github.com/VadimToptunov/Mobiscout/releases) and checks
+  its SHA-256. If that isn't possible, a `mobiscout` CLI on your PATH is used instead.
+- Android: the Android SDK (`adb`) and an emulator or a connected device. Crawling over adb needs
+  nothing else.
+- iOS: macOS with Xcode (`simctl`) and a simulator, plus Node and Appium with the `xcuitest` driver,
+  which you install yourself (`npm i -g appium`, `appium driver install xcuitest`). Once installed,
+  Mobiscout starts the Appium server for the crawl.
+- Running a generated Appium-based suite needs Appium with its driver and the suite's own
+  toolchain (Python, JDK, Node or .NET).
 
 ## Install
 
@@ -151,8 +155,8 @@ JetBrains IDE plugin (Kotlin)                 CLI engine (Python + rust_core)
   ToolWindow: Devices · Screen                  mobiscout daemon  (JSON-RPC 2.0)
              · Inspector · Logs      ⇄  stdio  ├─ device mgmt · screenshots
   Settings · Actions                            ├─ autonomous crawl → kit
-  JsonRpcClient                                 ├─ codegen (8 targets)
-                                                └─ security · a11y · ML typing
+  JsonRpcClient                                 ├─ codegen (Python · Java · Kotlin · JS · C# · Maestro)
+                                                └─ project detect · ranked selectors · logs
 ```
 
 ## License
