@@ -8,12 +8,13 @@ DO NOT EDIT BY HAND — regenerate from the recorded flow instead.
 """
 
 import os
+import time
 
 import pytest
 from appium import webdriver
 from appium.options.android import UiAutomator2Options
 from appium.webdriver.common.appiumby import AppiumBy
-from selenium.common.exceptions import NoSuchElementException, TimeoutException
+from selenium.common.exceptions import NoSuchElementException, StaleElementReferenceException, TimeoutException
 from selenium.webdriver.support.ui import WebDriverWait
 from pytest_bdd import given, when, then, parsers, scenarios
 
@@ -99,6 +100,36 @@ def _find(driver, target):
     )
 
 
+# Which device to drive: each of these, when set, becomes the capability it names.
+_DEVICE_ENV = {
+    "appium:udid": "MOBISCOUT_UDID",
+    "appium:deviceName": "MOBISCOUT_DEVICE_NAME",
+    "appium:platformVersion": "MOBISCOUT_PLATFORM_VERSION",
+}
+
+
+def _device():
+    """The capabilities that pick this run's device: the MOBISCOUT_* variables that are set.
+    None set: Appium picks the device itself."""
+    return {cap: os.environ[env] for cap, env in _DEVICE_ENV.items() if os.environ.get(env)}
+
+
+def _on_element(driver, target, action):
+    """``action`` applied to the element. A screen that re-renders between finding the
+    element and acting on it leaves a stale reference: find it afresh and retry for up
+    to TIMEOUT from the first stale error — then the stale error stands."""
+    deadline = None  # opens at the first stale error: finding it may already have taken TIMEOUT
+    while True:
+        try:
+            return action(_find(driver, target))
+        except StaleElementReferenceException:
+            now = time.monotonic()
+            if deadline is None:
+                deadline = now + TIMEOUT
+            elif now > deadline:
+                raise
+
+
 @pytest.fixture()
 def driver():
     options = UiAutomator2Options()
@@ -106,6 +137,8 @@ def driver():
     options.automation_name = "UiAutomator2"
     options.app_package = APP_PACKAGE
     options.app_activity = APP_ACTIVITY
+    for _cap, _value in _device().items():
+        options.set_capability(_cap, _value)
     # Run anywhere without regenerating: point at a different Appium/cloud-grid
     # hub with MOBISCOUT_APPIUM_SERVER.
     drv = webdriver.Remote(os.environ.get("MOBISCOUT_APPIUM_SERVER", "http://localhost:4723"), options=options)
@@ -118,15 +151,25 @@ def _launch(driver):
     driver.activate_app(APP_PACKAGE)
 
 
-@when(parsers.parse('I enter "{text}" into "{target}"'))
+def _text(value):
+    """A typed value as the feature quotes it, read the way Cucumber's {string} reads it: it
+    may be empty (parse's default needs a character, so the empty-input row had no step),
+    and an escaped double quote in it is a plain one."""
+    return value.replace('\\"', '"')
+
+
+_text.pattern = r'(?:[^"\\]|\\.)*'
+
+
+@when(parsers.parse('I enter "{text:Text}" into "{target}"', extra_types={"Text": _text}))
 def _enter(driver, text, target):
-    _find(driver, target).send_keys(text)
+    _on_element(driver, target, lambda e: e.send_keys(text))
     _settle(driver)
 
 
 @when(parsers.parse('I tap "{target}"'))
 def _tap(driver, target):
-    _find(driver, target).click()
+    _on_element(driver, target, lambda e: e.click())
     _settle(driver)
 
 
@@ -196,14 +239,14 @@ def _switch_context(driver, ctx):
 
 @then(parsers.parse('"{target}" is visible'))
 def _visible(driver, target):
-    assert _find(driver, target).is_displayed()
+    assert _on_element(driver, target, lambda e: e.is_displayed())
 
 
 @then(parsers.parse('"{target}" text is "{expected}"'))
 def _text_equals(driver, target, expected):
-    assert _find(driver, target).text == expected
+    assert _on_element(driver, target, lambda e: e.text) == expected
 
 
 @then(parsers.parse('"{target}" is enabled'))
 def _enabled(driver, target):
-    assert _find(driver, target).is_enabled()
+    assert _on_element(driver, target, lambda e: e.is_enabled())

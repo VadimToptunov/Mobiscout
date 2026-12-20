@@ -1,3 +1,4 @@
+{% import "_device.j2" as device %}
 {% if multi %}
 package mobiscout.support;
 
@@ -7,14 +8,7 @@ import io.appium.java_client.android.AndroidDriver;
 import io.appium.java_client.android.options.UiAutomator2Options;
 import io.appium.java_client.ios.IOSDriver;
 import io.appium.java_client.ios.options.XCUITestOptions;
-import java.net.MalformedURLException;
-import java.net.URI;
-import java.net.URL;
-{% if apps["ios"].launch_args %}
-import java.util.List;
-import java.util.Map;
-{% endif %}
-import org.testng.SkipException;
+{{ device.imports("multi") }}import org.testng.SkipException;
 import org.testng.annotations.AfterSuite;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.BeforeSuite;
@@ -47,6 +41,7 @@ public abstract class BaseTest {
 {% if apps["ios"].launch_args %}
             options.setCapability("appium:processArguments", Map.of("args", List.of({{ apps["ios"].launch_args | java_str_list }})));
 {% endif %}
+            device().forEach(options::setCapability); // which device: see device()
             IOSDriver ios = new IOSDriver(server, options);
             // Don't wait for the UI to go idle after every command: a live app rarely does.
             ios.setSetting("waitForIdleTimeout", 0);
@@ -60,6 +55,7 @@ public abstract class BaseTest {
 {% endif %}
                     .setNoReset(true); // keep app data; each test restarts the app itself
             options.setCapability("appium:disableWindowAnimation", true); // animations only cost time
+            device().forEach(options::setCapability); // which device: see device()
             AndroidDriver android = new AndroidDriver(server, options);
             // Don't wait for the UI to go idle after every command: a live app rarely does, and
             // UiAutomator2 would otherwise stall up to 10 s per command.
@@ -116,7 +112,8 @@ public abstract class BaseTest {
             return false;
         }
     }
-}
+
+{{ device.methods("multi") }}}
 {% else %}
 package mobiscout.support;
 
@@ -127,13 +124,7 @@ import io.appium.java_client.ios.options.XCUITestOptions;
 import io.appium.java_client.android.AndroidDriver;
 import io.appium.java_client.android.options.UiAutomator2Options;
 {% endif %}
-import java.net.MalformedURLException;
-import java.net.URI;
-{% if ios and launch_args %}
-import java.util.List;
-import java.util.Map;
-{% endif %}
-import org.testng.annotations.AfterSuite;
+{{ device.imports("yes" if ios else "no") }}import org.testng.annotations.AfterSuite;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.BeforeSuite;
 
@@ -164,6 +155,7 @@ public abstract class BaseTest {
 {% if launch_args %}
         options.setCapability("appium:processArguments", Map.of("args", List.of({{ launch_args | java_str_list }})));
 {% endif %}
+        device().forEach(options::setCapability); // which device: see device()
         driver = new IOSDriver(URI.create(SERVER).toURL(), options);
         // Don't wait for the UI to go idle after every command: a live app rarely does.
         driver.setSetting("waitForIdleTimeout", 0);
@@ -176,6 +168,7 @@ public abstract class BaseTest {
 {% endif %}
                 .setNoReset(true); // keep app data; each test restarts the app itself
         options.setCapability("appium:disableWindowAnimation", true); // animations only cost time
+        device().forEach(options::setCapability); // which device: see device()
         driver = new AndroidDriver(URI.create(SERVER).toURL(), options);
         // Don't wait for the UI to go idle after every command: a live app rarely does, and
         // UiAutomator2 would otherwise stall up to 10 s per command.
@@ -220,5 +213,6 @@ public abstract class BaseTest {
             return false;
         }
     }
-}
+
+{{ device.methods("yes" if ios else "no") }}}
 {% endif %}

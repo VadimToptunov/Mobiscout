@@ -15,6 +15,7 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.openqa.selenium.By
 import org.openqa.selenium.NoSuchElementException
+import org.openqa.selenium.StaleElementReferenceException
 import org.openqa.selenium.TimeoutException
 import org.openqa.selenium.WebElement
 import org.openqa.selenium.support.ui.WebDriverWait
@@ -39,12 +40,28 @@ class LoginFlow {
         options.setPlatformName("Android")
         options.setAppPackage("com.example.app")
         options.setAppActivity(".MainActivity")
+        device().forEach { (capability, value) -> options.setCapability(capability, value) } // which device: see device()
         driver = AndroidDriver(URL(SERVER), options)
     }
 
     @AfterEach
     fun tearDown() {
         driver.quit()
+    }
+
+    /**
+     * The capabilities that pick this run's device: `MOBISCOUT_UDID`, `MOBISCOUT_DEVICE_NAME` and
+     * `MOBISCOUT_PLATFORM_VERSION`, each when set. None set: Appium picks the device itself.
+     */
+    private fun device(): Map<String, String> {
+        val caps = mapOf(
+            "appium:udid" to "MOBISCOUT_UDID",
+            "appium:deviceName" to "MOBISCOUT_DEVICE_NAME",
+            "appium:platformVersion" to "MOBISCOUT_PLATFORM_VERSION",
+        ).mapNotNull { (capability, env) ->
+            System.getenv(env)?.takeIf { it.isNotEmpty() }?.let { capability to it }
+        }.toMap()
+        return caps
     }
 
     // How many times find() scrolls looking for an off-screen element before giving up.
@@ -89,6 +106,24 @@ class LoginFlow {
         throw NoSuchElementException("No locator matched within ${TIMEOUT.seconds}s + $SCROLL_TRIES scrolls (primary + ${fallbacks.size} fallbacks)")
     }
 
+    /**
+     * [action] applied to the element. A screen that re-renders between finding the element and
+     * acting on it leaves a stale reference: find it afresh and retry for up to TIMEOUT
+     * from the first stale error — then the stale error stands.
+     */
+    private fun <T> onElement(primary: By, fallbacks: Array<By>, action: (WebElement) -> T): T {
+        var deadline: Long? = null // opens at the first stale error: finding it may already have taken TIMEOUT
+        while (true) {
+            try {
+                return action(find(primary, fallbacks))
+            } catch (e: StaleElementReferenceException) {
+                val now = System.nanoTime()
+                val until = deadline ?: (now + TIMEOUT.toNanos()).also { deadline = it }
+                if (now > until) throw e
+            }
+        }
+    }
+
     // A generic loading indicator (no app-specific knowledge) — used by settle().
     private val BUSY_XPATH: String = "//android.widget.ProgressBar"
     /**
@@ -119,10 +154,10 @@ class LoginFlow {
         // Open app
         driver.activateApp("com.example.app")
         // Enter email
-        find(AppiumBy.id("user_field"), arrayOf(AppiumBy.xpath("//input[1]"))).sendKeys("alice@example.com")
+        onElement(AppiumBy.id("user_field"), arrayOf(AppiumBy.xpath("//input[1]"))) { it.sendKeys("alice@example.com") }
         settle()
         // Tap login
-        find(AppiumBy.accessibilityId("login_btn"), arrayOf()).click()
+        onElement(AppiumBy.accessibilityId("login_btn"), arrayOf()) { it.click() }
         settle()
         // Wait for home
         // Condition-based: wait for the screen to render rather than a global implicit wait.
@@ -137,7 +172,7 @@ class LoginFlow {
         driver.navigate().back()
         settle()
         // Welcome message shown
-        Assertions.assertTrue(find(AppiumBy.androidUIAutomator("new UiSelector().text(\"Welcome\")"), arrayOf()).isDisplayed)
+        Assertions.assertTrue(onElement(AppiumBy.androidUIAutomator("new UiSelector().text(\"Welcome\")"), arrayOf()) { it.isDisplayed })
     }
 
 }

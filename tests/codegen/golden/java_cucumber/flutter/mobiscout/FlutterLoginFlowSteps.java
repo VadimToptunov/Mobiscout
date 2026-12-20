@@ -16,6 +16,7 @@ import io.cucumber.java.en.Then;
 import io.cucumber.java.en.When;
 import org.openqa.selenium.By;
 import org.openqa.selenium.NoSuchElementException;
+import org.openqa.selenium.StaleElementReferenceException;
 import org.openqa.selenium.TimeoutException;
 import org.openqa.selenium.WebElement;
 import org.openqa.selenium.support.ui.WebDriverWait;
@@ -24,6 +25,7 @@ import java.net.URL;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.function.Function;
 
 public class FlutterLoginFlowSteps {
 
@@ -52,6 +54,7 @@ public class FlutterLoginFlowSteps {
         options.setAutomationName("UiAutomator2");
         options.setAppPackage(APP_PACKAGE);
         options.setAppActivity(".MainActivity");
+        device().forEach(options::setCapability); // which device: see device()
         driver = new AndroidDriver(new URL(SERVER), options);
     }
 
@@ -60,6 +63,25 @@ public class FlutterLoginFlowSteps {
         if (driver != null) {
             driver.quit();
         }
+    }
+
+    /**
+     * The capabilities that pick this run's device: {@code MOBISCOUT_UDID}, {@code MOBISCOUT_DEVICE_NAME}
+     * and {@code MOBISCOUT_PLATFORM_VERSION}, each when set. None set: Appium picks the device itself.
+     */
+    private static Map<String, String> device() {
+        Map<String, String> caps = new HashMap<>();
+        Map.of(
+                "appium:udid", "MOBISCOUT_UDID",
+                "appium:deviceName", "MOBISCOUT_DEVICE_NAME",
+                "appium:platformVersion", "MOBISCOUT_PLATFORM_VERSION"
+        ).forEach((capability, env) -> {
+            String value = System.getenv(env);
+            if (value != null && !value.isEmpty()) {
+                caps.put(capability, value);
+            }
+        });
+        return caps;
     }
 
     /** Resolve a friendly target to an element via its ranked locators. */
@@ -129,6 +151,27 @@ public class FlutterLoginFlowSteps {
             "No locator matched for target: " + target + " within " + TIMEOUT.getSeconds() + "s + " + SCROLL_TRIES + " scrolls");
     }
 
+    /**
+     * {@code action} applied to the element. A screen that re-renders between finding the element
+     * and acting on it leaves a stale reference: find it afresh and retry for up to TIMEOUT
+     * from the first stale error — then the stale error stands.
+     */
+    private <T> T onElement(String target, Function<WebElement, T> action) {
+        Long deadline = null; // opens at the first stale error: finding it may already have taken TIMEOUT
+        while (true) {
+            try {
+                return action.apply(find(target));
+            } catch (StaleElementReferenceException e) {
+                long now = System.nanoTime();
+                if (deadline == null) {
+                    deadline = now + TIMEOUT.toNanos();
+                } else if (now > deadline) {
+                    throw e;
+                }
+            }
+        }
+    }
+
     @Given("the app is launched")
     public void theAppIsLaunched() {
         driver.activateApp(APP_PACKAGE);
@@ -136,13 +179,19 @@ public class FlutterLoginFlowSteps {
 
     @When("I enter {string} into {string}")
     public void iEnterInto(String text, String target) {
-        find(target).sendKeys(text);
+        onElement(target, e -> {
+            e.sendKeys(text);
+            return null;
+        });
         settle();
     }
 
     @When("I tap {string}")
     public void iTap(String target) {
-        find(target).click();
+        onElement(target, e -> {
+            e.click();
+            return null;
+        });
         settle();
     }
 
@@ -214,14 +263,14 @@ public class FlutterLoginFlowSteps {
 
     @Then("{string} is visible")
     public void isVisible(String target) {
-        if (!find(target).isDisplayed()) {
+        if (!onElement(target, WebElement::isDisplayed)) {
             throw new AssertionError("Element not visible: " + target);
         }
     }
 
     @Then("{string} text is {string}")
     public void textIs(String target, String expected) {
-        String actual = find(target).getText();
+        String actual = onElement(target, WebElement::getText);
         if (!expected.equals(actual)) {
             throw new AssertionError("Expected text " + expected + " but got " + actual);
         }
@@ -229,7 +278,7 @@ public class FlutterLoginFlowSteps {
 
     @Then("{string} is enabled")
     public void isEnabled(String target) {
-        if (!find(target).isEnabled()) {
+        if (!onElement(target, WebElement::isEnabled)) {
             throw new AssertionError("Element not enabled: " + target);
         }
     }

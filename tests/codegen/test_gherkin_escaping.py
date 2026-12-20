@@ -8,6 +8,7 @@ could read. These tests build a model with a hostile label and prove the
 rendered feature still parses and that the quoted arguments round-trip.
 """
 
+import ast
 import re
 
 import pytest
@@ -194,3 +195,38 @@ def test_quoted_embedding_never_leaves_an_unbalanced_line(bad):
     feature = render_feature(model)
     # Must parse regardless of the hostile character.
     assert Parser().parse(TokenScanner(feature))["feature"] is not None
+
+
+@pytest.mark.parametrize("value", ["", 'say "hi"', "a\\b", "x|y", "it's"])
+def test_flat_pytest_bdd_enter_step_captures_the_typed_value(value):
+    """The flat pytest-bdd kit's "I enter" step must match every Examples row — the empty one
+    too (parse's default field needs a character, so that row had no step) — and hand the step
+    the value the crawl typed, the way the flat Cucumber kits' {string} reads it."""
+    import parse
+    from gherkin.pickles.compiler import Compiler
+
+    from framework.codegen import get_emitter
+
+    model = _pipe_outline_model()
+    model.cases[0].steps[2].text = value
+    files = get_emitter("python_pytest_bdd").emit(model)
+    tree = ast.parse(next(content for path, content in files.items() if path.endswith(".py")))
+    # The step's value type, run as the kit runs it.
+    helper = [
+        node
+        for node in tree.body
+        if (isinstance(node, ast.FunctionDef) and node.name == "_text")
+        or (isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "_text.pattern")
+    ]
+    namespace: dict = {}
+    exec(compile(ast.Module(body=helper, type_ignores=[]), "steps", "exec"), namespace)  # noqa: S102
+    enter = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_enter")
+    phrase = enter.decorator_list[0].args[0].args[0].value
+    pattern = parse.compile(phrase, extra_types={"Text": namespace["_text"]} if "_text" in namespace else {})
+    doc = Parser().parse(TokenScanner(next(content for path, content in files.items() if path.endswith(".feature"))))
+    doc["uri"] = "f.feature"
+    texts = [s["text"] for pickle in Compiler().compile(doc) for s in pickle["steps"] if s["text"].endswith('"Email"')]
+    assert len(texts) == 1, texts
+    match = pattern.parse(texts[0])
+    assert match is not None, f"no step definition matches {texts[0]!r}"
+    assert match["text"] == value

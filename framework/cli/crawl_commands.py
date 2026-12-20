@@ -432,6 +432,7 @@ def crawl(
         diff=diff,
         baseline=baseline,
         only_changed=only_changed,
+        udid=udid,
     )
     for line in report.info:
         print_info(line)

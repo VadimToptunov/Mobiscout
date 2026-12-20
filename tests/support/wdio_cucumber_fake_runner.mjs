@@ -90,6 +90,8 @@ async function runStep(text) {
 }
 
 const { config } = await import(pathToFileURL(join(kit, 'wdio.conf.js')).href);
+// $MOBISCOUT_FAKE_CAPS: write the capabilities the session would be requested with there.
+if (process.env.MOBISCOUT_FAKE_CAPS) writeFileSync(process.env.MOBISCOUT_FAKE_CAPS, JSON.stringify(config.capabilities));
 const stepsDir = join(kit, 'features', 'step-definitions');
 for (const file of readdirSync(stepsDir).filter((f) => f.endsWith('.steps.js')).sort()) {
     await import(pathToFileURL(join(stepsDir, file)).href);

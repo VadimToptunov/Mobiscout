@@ -11,6 +11,7 @@ import io.appium.java_client.android.AndroidDriver;
 import io.appium.java_client.android.options.UiAutomator2Options;
 import org.openqa.selenium.By;
 import org.openqa.selenium.NoSuchElementException;
+import org.openqa.selenium.StaleElementReferenceException;
 import org.openqa.selenium.TimeoutException;
 import org.openqa.selenium.WebElement;
 import org.openqa.selenium.support.ui.WebDriverWait;
@@ -23,7 +24,10 @@ import java.net.URL;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.function.Function;
 
 public class FlutterLoginFlow {
 
@@ -41,6 +45,7 @@ public class FlutterLoginFlow {
         options.setAutomationName("UiAutomator2");
         options.setAppPackage("com.example.flutterapp");
         options.setAppActivity(".MainActivity");
+        device().forEach(options::setCapability); // which device: see device()
         driver = new AndroidDriver(new URL(SERVER), options);
     }
 
@@ -49,6 +54,25 @@ public class FlutterLoginFlow {
         if (driver != null) {
             driver.quit();
         }
+    }
+
+    /**
+     * The capabilities that pick this run's device: {@code MOBISCOUT_UDID}, {@code MOBISCOUT_DEVICE_NAME}
+     * and {@code MOBISCOUT_PLATFORM_VERSION}, each when set. None set: Appium picks the device itself.
+     */
+    private static Map<String, String> device() {
+        Map<String, String> caps = new HashMap<>();
+        Map.of(
+                "appium:udid", "MOBISCOUT_UDID",
+                "appium:deviceName", "MOBISCOUT_DEVICE_NAME",
+                "appium:platformVersion", "MOBISCOUT_PLATFORM_VERSION"
+        ).forEach((capability, env) -> {
+            String value = System.getenv(env);
+            if (value != null && !value.isEmpty()) {
+                caps.put(capability, value);
+            }
+        });
+        return caps;
     }
 
     /** Condition-based wait budget for locating elements. */
@@ -109,6 +133,27 @@ public class FlutterLoginFlow {
                 + " scrolls (primary + " + fallbacks.length + " fallbacks)");
     }
 
+    /**
+     * {@code action} applied to the element. A screen that re-renders between finding the element
+     * and acting on it leaves a stale reference: find it afresh and retry for up to TIMEOUT
+     * from the first stale error — then the stale error stands.
+     */
+    private <T> T onElement(By primary, By[] fallbacks, Function<WebElement, T> action) {
+        Long deadline = null; // opens at the first stale error: finding it may already have taken TIMEOUT
+        while (true) {
+            try {
+                return action.apply(find(primary, fallbacks));
+            } catch (StaleElementReferenceException e) {
+                long now = System.nanoTime();
+                if (deadline == null) {
+                    deadline = now + TIMEOUT.toNanos();
+                } else if (now > deadline) {
+                    throw e;
+                }
+            }
+        }
+    }
+
     /** A generic loading indicator (no app-specific knowledge) — used by settle(). */
     private static final String BUSY_XPATH = "//android.widget.ProgressBar";
 
@@ -143,19 +188,28 @@ public class FlutterLoginFlow {
         // Open app
         driver.activateApp("com.example.flutterapp");
         // Enter email
-        find(AppiumBy.flutterKey("email_field"), new By[]{AppiumBy.flutterSemanticsLabel("Email")}).sendKeys("alice@example.com");
+        onElement(AppiumBy.flutterKey("email_field"), new By[]{AppiumBy.flutterSemanticsLabel("Email")}, e -> {
+            e.sendKeys("alice@example.com");
+            return null;
+        });
         settle();
         // Tap login
-        find(AppiumBy.flutterSemanticsLabel("Log in"), new By[]{AppiumBy.flutterText("Log in")}).click();
+        onElement(AppiumBy.flutterSemanticsLabel("Log in"), new By[]{AppiumBy.flutterText("Log in")}, e -> {
+            e.click();
+            return null;
+        });
         settle();
         // Wait for home
         // Condition-based: wait for the screen to render rather than a global implicit wait.
         new WebDriverWait(driver, Duration.ofSeconds(3)).until(d -> !d.findElements(By.xpath("//*")).isEmpty());
         // Open the menu
-        find(AppiumBy.flutterType("IconButton"), new By[]{}).click();
+        onElement(AppiumBy.flutterType("IconButton"), new By[]{}, e -> {
+            e.click();
+            return null;
+        });
         settle();
         // Welcome message shown
-        Assert.assertTrue(find(AppiumBy.flutterText("Welcome"), new By[]{}).isDisplayed());
+        Assert.assertTrue(onElement(AppiumBy.flutterText("Welcome"), new By[]{}, WebElement::isDisplayed));
     }
 
 }

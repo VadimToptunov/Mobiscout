@@ -1,4 +1,71 @@
+{# Which device the session drives. ``ios``: "yes" | "no" | "multi" (TargetPlatform.IsIos decides at run time). #}
+{% macro device(ios) %}
+    /// <summary>
+    /// Pin the device this run drives: <c>MOBISCOUT_UDID</c>, <c>MOBISCOUT_DEVICE_NAME</c> and
+{% if ios == "no" %}
+    /// <c>MOBISCOUT_PLATFORM_VERSION</c>, each when set. None set: Appium picks the device itself.
+{% else %}
+    /// <c>MOBISCOUT_PLATFORM_VERSION</c>, each when set, and on iOS without a udid the booted
+    /// simulator. None of them: Appium picks the device itself.
+{% endif %}
+    /// </summary>
+    private static void PickDevice(AppiumOptions options)
+    {
+{% if ios == "no" %}
+        if (Env("MOBISCOUT_UDID") is { } udid)
+{% else %}
+        if ((Env("MOBISCOUT_UDID") ?? {% if ios == "multi" %}(TargetPlatform.IsIos ? BootedSimulator() : null){% else %}BootedSimulator(){% endif %}) is { } udid)
+{% endif %}
+        {
+            options.AddAdditionalAppiumOption("udid", udid);
+        }
+        if (Env("MOBISCOUT_DEVICE_NAME") is { } name)
+        {
+            options.DeviceName = name;
+        }
+        if (Env("MOBISCOUT_PLATFORM_VERSION") is { } version)
+        {
+            options.PlatformVersion = version;
+        }
+    }
+
+    private static string? Env(string name) =>
+        Environment.GetEnvironmentVariable(name) is { Length: > 0 } value ? value : null;
+{% if ios != "no" %}
+
+    /// <summary>The udid of the first booted iOS simulator, or null (none booted, or no Xcode here).</summary>
+    private static string? BootedSimulator()
+    {
+        try
+        {
+            using var simctl = Process.Start(new ProcessStartInfo("xcrun", "simctl list devices booted -j")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            });
+            using var listing = JsonDocument.Parse(simctl!.StandardOutput.ReadToEnd());
+            foreach (var runtime in listing.RootElement.GetProperty("devices").EnumerateObject())
+            {
+                foreach (var device in runtime.Value.EnumerateArray())
+                {
+                    if (runtime.Name.Contains(".iOS-") && device.GetProperty("state").GetString() == "Booted")
+                    {
+                        return device.GetProperty("udid").GetString();
+                    }
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // no Xcode, or nothing to parse: Appium picks the device
+        }
+        return null;
+    }
+{% endif %}
+{% endmacro %}
 {% if multi %}
+using System.Diagnostics;
+using System.Text.Json;
 using OpenQA.Selenium;
 using OpenQA.Selenium.Appium;
 using OpenQA.Selenium.Appium.Android;
@@ -104,6 +171,7 @@ public static class Session
                 "processArguments", new Dictionary<string, object> { ["args"] = new[] { {{ apps["ios"].launch_args | cs_str_list }} } });
 {% endif %}
             ios.AddAdditionalAppiumOption("noReset", true); // keep app data; each test restarts the app itself
+            PickDevice(ios);
             var iosSession = new IOSDriver(Server, ios);
             // Don't wait for the UI to go idle after every command: a live app rarely does.
             iosSession.SetSetting("waitForIdleTimeout", 0);
@@ -117,14 +185,20 @@ public static class Session
 {% endif %}
         android.AddAdditionalAppiumOption("disableWindowAnimation", true); // animations only cost time
         android.AddAdditionalAppiumOption("noReset", true); // keep app data; each test restarts the app itself
+        PickDevice(android);
         var androidSession = new AndroidDriver(Server, android);
         // Don't wait for the UI to go idle after every command: a live app rarely does, and
         // UiAutomator2 would otherwise stall up to 10 s per command.
         androidSession.SetSetting("waitForIdleTimeout", 100);
         return androidSession;
     }
-}
+
+{{ device("multi") }}}
 {% else %}
+{% if ios %}
+using System.Diagnostics;
+using System.Text.Json;
+{% endif %}
 using OpenQA.Selenium;
 using OpenQA.Selenium.Appium;
 {% if ios %}
@@ -244,6 +318,7 @@ public static class Session
         options.AddAdditionalAppiumOption("disableWindowAnimation", true); // animations only cost time
 {% endif %}
         options.AddAdditionalAppiumOption("noReset", true); // keep app data; each test restarts the app itself
+        PickDevice(options);
         var session = new {{ driver }}(Server, options);
 {% if ios %}
         // Don't wait for the UI to go idle after every command: a live app rarely does.
@@ -256,5 +331,6 @@ public static class Session
 {% endif %}
         return session;
     }
-}
+
+{{ device("yes" if ios else "no") }}}
 {% endif %}

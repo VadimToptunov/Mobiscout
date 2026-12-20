@@ -5,6 +5,10 @@
  * 5-10 s) and every test starts from a cold restart of the app (~1-2 s), so each test still
  * begins clean. The appium service starts the Appium server for you.
  */
+{% if multi or ios %}
+
+import { execFileSync } from 'node:child_process';
+{% endif %}
 
 {% if multi %}
 /** Which platform this run drives — one suite serves both (MOBISCOUT_PLATFORM: android | ios). */
@@ -43,6 +47,53 @@ const APP = {{ app_package | js_str }};
 {% endif %}
 
 /**
+ * The capabilities that pick this run's device: MOBISCOUT_UDID, MOBISCOUT_DEVICE_NAME and
+{% if multi or ios %}
+ * MOBISCOUT_PLATFORM_VERSION, each when set, and on iOS without a udid the booted simulator.
+ * Empty: Appium picks the device itself.
+{% else %}
+ * MOBISCOUT_PLATFORM_VERSION, each when set. None set: Appium picks the device itself.
+{% endif %}
+ */
+function device() {
+    const caps = {};
+    for (const [capability, env] of [
+        ['appium:udid', 'MOBISCOUT_UDID'],
+        ['appium:deviceName', 'MOBISCOUT_DEVICE_NAME'],
+        ['appium:platformVersion', 'MOBISCOUT_PLATFORM_VERSION'],
+    ]) {
+        if (process.env[env]) caps[capability] = process.env[env];
+    }
+{% if multi or ios %}
+    if ({% if multi %}PLATFORM === 'ios' && {% endif %}!caps['appium:udid']) {
+        const booted = bootedSimulator();
+        if (booted) caps['appium:udid'] = booted;
+    }
+{% endif %}
+    return caps;
+}
+{% if multi or ios %}
+
+/** The udid of the first booted iOS simulator, or undefined (none booted, or no Xcode here). */
+function bootedSimulator() {
+    try {
+        const listing = execFileSync('xcrun', ['simctl', 'list', 'devices', 'booted', '-j'], {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+            timeout: 10000,
+        });
+        for (const [runtime, devices] of Object.entries(JSON.parse(listing).devices)) {
+            const booted = runtime.includes('.iOS-') && devices.find((d) => d.state === 'Booted');
+            if (booted) return booted.udid;
+        }
+    } catch {
+        // no Xcode, or nothing to parse: Appium picks the device
+    }
+    return undefined;
+}
+{% endif %}
+
+/**
  * Reopen the session if it no longer answers (Appium or the driver crashed): one crash costs
  * one test, not every test after it.
  */
@@ -64,7 +115,7 @@ export const config = {
 {% endif %}
     maxInstances: 1,
 {% if multi %}
-    capabilities: [CAPABILITIES[PLATFORM]],
+    capabilities: [{ ...CAPABILITIES[PLATFORM], ...device() }],
 {% else %}
     capabilities: [
         {
@@ -91,6 +142,7 @@ export const config = {
             'appium:settings[waitForIdleTimeout]': 100,
 {% endif %}
             'appium:noReset': true, // keep app data; each test restarts the app itself (below)
+            ...device(),
         },
     ],
 {% endif %}

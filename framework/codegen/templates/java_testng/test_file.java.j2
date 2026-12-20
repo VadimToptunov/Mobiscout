@@ -18,19 +18,32 @@ import io.appium.java_client.android.options.UiAutomator2Options;
 {% endif %}
 import org.openqa.selenium.By;
 import org.openqa.selenium.NoSuchElementException;
+import org.openqa.selenium.StaleElementReferenceException;
 import org.openqa.selenium.TimeoutException;
 import org.openqa.selenium.WebElement;
+{% if model.platform.value == "ios" %}
+import org.openqa.selenium.json.Json;
+{% endif %}
 import org.openqa.selenium.support.ui.WebDriverWait;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+{% if model.platform.value == "ios" %}
+import java.io.IOException;
+{% endif %}
 import java.net.URL;
+{% if model.platform.value == "ios" %}
+import java.nio.charset.StandardCharsets;
+{% endif %}
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.function.Function;
 
 public class {{ class_name }} {
 
@@ -57,6 +70,7 @@ public class {{ class_name }} {
         // so the test starts in the same state the flow was recorded in.
         options.setCapability("processArguments", java.util.Map.of("args", java.util.List.of({% for a in model.launch_args %}{{ a | java_str }}{% if not loop.last %}, {% endif %}{% endfor %})));
 {% endif %}
+        device().forEach(options::setCapability); // which device: see device()
         driver = new IOSDriver(new URL(SERVER), options);
 {% else %}
         UiAutomator2Options options = new UiAutomator2Options();
@@ -66,6 +80,7 @@ public class {{ class_name }} {
 {% if model.app_activity %}
         options.setAppActivity({{ model.app_activity | java_str }});
 {% endif %}
+        device().forEach(options::setCapability); // which device: see device()
         driver = new AndroidDriver(new URL(SERVER), options);
 {% endif %}
     }
@@ -76,6 +91,63 @@ public class {{ class_name }} {
             driver.quit();
         }
     }
+
+    /**
+     * The capabilities that pick this run's device: {@code MOBISCOUT_UDID}, {@code MOBISCOUT_DEVICE_NAME}
+{% if model.platform.value == "ios" %}
+     * and {@code MOBISCOUT_PLATFORM_VERSION}, each when set, and without a udid the booted
+     * simulator. Empty: Appium picks the device itself.
+{% else %}
+     * and {@code MOBISCOUT_PLATFORM_VERSION}, each when set. None set: Appium picks the device itself.
+{% endif %}
+     */
+    private static Map<String, String> device() {
+        Map<String, String> caps = new HashMap<>();
+        Map.of(
+                "appium:udid", "MOBISCOUT_UDID",
+                "appium:deviceName", "MOBISCOUT_DEVICE_NAME",
+                "appium:platformVersion", "MOBISCOUT_PLATFORM_VERSION"
+        ).forEach((capability, env) -> {
+            String value = System.getenv(env);
+            if (value != null && !value.isEmpty()) {
+                caps.put(capability, value);
+            }
+        });
+{% if model.platform.value == "ios" %}
+        if (!caps.containsKey("appium:udid")) {
+            String booted = bootedSimulator();
+            if (booted != null) {
+                caps.put("appium:udid", booted);
+            }
+        }
+{% endif %}
+        return caps;
+    }
+{% if model.platform.value == "ios" %}
+
+    /** The udid of the first booted iOS simulator, or null (none booted, or no Xcode here). */
+    @SuppressWarnings("unchecked")
+    private static String bootedSimulator() {
+        try {
+            Process simctl = new ProcessBuilder("xcrun", "simctl", "list", "devices", "booted", "-j")
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                    .start();
+            String listing = new String(simctl.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            Map<String, Object> parsed = new Json().toType(listing, Json.MAP_TYPE);
+            Map<String, Object> runtimes = (Map<String, Object>) parsed.get("devices");
+            for (Map.Entry<String, Object> runtime : runtimes.entrySet()) {
+                for (Map<String, Object> device : (List<Map<String, Object>>) runtime.getValue()) {
+                    if (runtime.getKey().contains(".iOS-") && "Booted".equals(device.get("state"))) {
+                        return (String) device.get("udid");
+                    }
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            // no Xcode, or nothing to parse: Appium picks the device
+        }
+        return null;
+    }
+{% endif %}
 
     /** Condition-based wait budget for locating elements. */
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
@@ -139,6 +211,27 @@ public class {{ class_name }} {
                 + " scrolls (primary + " + fallbacks.length + " fallbacks)");
     }
 
+    /**
+     * {@code action} applied to the element. A screen that re-renders between finding the element
+     * and acting on it leaves a stale reference: find it afresh and retry for up to TIMEOUT
+     * from the first stale error — then the stale error stands.
+     */
+    private <T> T onElement(By primary, By[] fallbacks, Function<WebElement, T> action) {
+        Long deadline = null; // opens at the first stale error: finding it may already have taken TIMEOUT
+        while (true) {
+            try {
+                return action.apply(find(primary, fallbacks));
+            } catch (StaleElementReferenceException e) {
+                long now = System.nanoTime();
+                if (deadline == null) {
+                    deadline = now + TIMEOUT.toNanos();
+                } else if (now > deadline) {
+                    throw e;
+                }
+            }
+        }
+    }
+
     /** A generic loading indicator (no app-specific knowledge) — used by settle(). */
     private static final String BUSY_XPATH = {% if model.platform.value == "ios" %}"//XCUIElementTypeActivityIndicator"{% else %}"//android.widget.ProgressBar"{% endif %};
 
@@ -180,9 +273,15 @@ public class {{ class_name }} {
 {% if step.action.value == "launch" %}
         driver.activateApp({{ model.app_package | java_str }});
 {% elif step.action.value == "tap" %}
-        find({{ step.selector | by_expr }}, {{ step.selector | by_array }}).click();
+        onElement({{ step.selector | by_expr }}, {{ step.selector | by_array }}, e -> {
+            e.click();
+            return null;
+        });
 {% elif step.action.value == "type" %}
-        find({{ step.selector | by_expr }}, {{ step.selector | by_array }}).sendKeys({{ step.text | java_str }});
+        onElement({{ step.selector | by_expr }}, {{ step.selector | by_array }}, e -> {
+            e.sendKeys({{ step.text | java_str }});
+            return null;
+        });
 {% elif step.action.value == "swipe" %}
 {% if model.platform.value == "ios" %}
         driver.executeScript("mobile: swipe", java.util.Map.of("direction", {{ (step.direction or "up") | java_str }}));
@@ -232,11 +331,11 @@ public class {{ class_name }} {
         new WebDriverWait(driver, Duration.ofSeconds({{ step.timeout | int or 5 }})).until(d -> !d.findElements(By.xpath("//*")).isEmpty());
 {% elif step.action.value == "assert" %}
 {% if step.assertion.value == "visible" %}
-        Assert.assertTrue(find({{ step.selector | by_expr }}, {{ step.selector | by_array }}).isDisplayed());
+        Assert.assertTrue(onElement({{ step.selector | by_expr }}, {{ step.selector | by_array }}, WebElement::isDisplayed));
 {% elif step.assertion.value == "text_equals" %}
-        Assert.assertEquals(find({{ step.selector | by_expr }}, {{ step.selector | by_array }}).getText(), {{ step.expected | java_str }});
+        Assert.assertEquals(onElement({{ step.selector | by_expr }}, {{ step.selector | by_array }}, WebElement::getText), {{ step.expected | java_str }});
 {% elif step.assertion.value == "enabled" %}
-        Assert.assertTrue(find({{ step.selector | by_expr }}, {{ step.selector | by_array }}).isEnabled());
+        Assert.assertTrue(onElement({{ step.selector | by_expr }}, {{ step.selector | by_array }}, WebElement::isEnabled));
 {% endif %}
 {% endif %}
 {% if step.action.value in ("tap", "type", "swipe", "back", "long_press", "deep_link", "press_key") %}

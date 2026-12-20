@@ -17,7 +17,7 @@ import pytest
 
 from framework.crawler.page_kit import build_target_framework
 from framework.crawler.to_codegen import build_test_model
-from tests.codegen.test_kit_execution import _fake_app, _ios_login_catalog, _shared_chrome
+from tests.codegen.test_kit_execution import _fake_app, _ios_login_catalog, _re_rendering, _shared_chrome
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "support"))
 from fake_appium_server import FakeAppiumServer  # noqa: E402
@@ -48,15 +48,28 @@ def _tool(name):
     return (os.environ.get("DOTNET") if name == "dotnet" else None) or shutil.which(name)
 
 
-def _run(kit: Path, tool: str, args, server: FakeAppiumServer) -> subprocess.CompletedProcess:
+def _run(kit: Path, tool: str, args, server: FakeAppiumServer, **env: str) -> subprocess.CompletedProcess:
     return subprocess.run(
         [tool, *args],
         cwd=kit,
         capture_output=True,
         text=True,
         timeout=900,
-        env={**os.environ, "MOBISCOUT_APPIUM_SERVER": server.url},
+        env={**os.environ, "MOBISCOUT_APPIUM_SERVER": server.url, **env},
     )
+
+
+def _requested(caps: dict) -> dict:
+    """The capabilities a W3C new-session request asked for (alwaysMatch merged with firstMatch)."""
+    return {**caps.get("alwaysMatch", {}), **(caps.get("firstMatch") or [{}])[0]}
+
+
+def _emit(target: str, result, tmp_path: Path, ios: bool) -> None:
+    model = build_test_model(result, app_package="com.x", app_activity=None if ios else ".Main")
+    for rel, content in (build_target_framework(target, result, model, "com.x") or {}).items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
 
 
 @pytest.mark.parametrize("platform", ["android", "ios"])
@@ -69,18 +82,18 @@ def test_kit_runs_green_on_a_healthy_app_and_red_when_a_tap_goes_nowhere(target,
     ios = platform == "ios"
     result = _ios_login_catalog() if ios else _shared_chrome()
     package = "" if ios else "com.x"
-    model = build_test_model(result, app_package="com.x", app_activity=None if ios else ".Main")
-    for rel, content in (build_target_framework(target, result, model, "com.x") or {}).items():
-        path = tmp_path / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
+    _emit(target, result, tmp_path, ios)
 
     with FakeAppiumServer(_fake_app(result, package)) as server:
-        healthy = _run(tmp_path, tool, args, server)
+        # The device the user names is the device the session asks for.
+        healthy = _run(tmp_path, tool, args, server, MOBISCOUT_UDID="DEVICE-FROM-ENV")
         assert not server.unknown, f"the kit called endpoints the fake does not serve: {server.unknown}"
     assert (
         healthy.returncode == 0
     ), f"{target} failed on a healthy app:\n{healthy.stdout[-5000:]}\n{healthy.stderr[-2000:]}"
+    assert server.session_requests, "the kit opened no session"
+    for caps in server.session_requests:
+        assert _requested(caps).get("appium:udid") == "DEVICE-FROM-ENV", caps
 
     broken = _fake_app(result, package)
     broken["transitions"] = []
@@ -89,3 +102,19 @@ def test_kit_runs_green_on_a_healthy_app_and_red_when_a_tap_goes_nowhere(target,
     out = proc.stdout + proc.stderr
     assert proc.returncode != 0, f"{target} passed with navigation broken:\n{out[-5000:]}"
     assert "atalog" in out, f"the failure should be arriving on the Catalog screen:\n{out[-5000:]}"
+
+
+@pytest.mark.parametrize("target", ["java_testng", "kotlin_appium", "csharp_nunit"])
+def test_kit_survives_a_screen_that_re_renders_under_it(target, tmp_path):
+    # One target per BasePage language (the Cucumber/Reqnroll kits share it): every element's
+    # first action in a session answers "stale element reference" — the page must re-find it.
+    name, args = _RUNNERS[target]
+    tool = _tool(name)
+    if tool is None:
+        pytest.skip(f"{name} not installed")
+    result = _shared_chrome()
+    _emit(target, result, tmp_path, ios=False)
+    with FakeAppiumServer(_re_rendering(_fake_app(result, "com.x"))) as server:
+        proc = _run(tmp_path, tool, args, server)
+        assert not server.unknown, f"the kit called endpoints the fake does not serve: {server.unknown}"
+    assert proc.returncode == 0, f"{target} failed on a re-rendering app:\n{proc.stdout[-5000:]}\n{proc.stderr[-2000:]}"

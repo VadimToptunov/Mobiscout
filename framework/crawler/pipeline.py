@@ -274,6 +274,7 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
         errors=errors,
         scaffold_readme=scaffold_readme,
         tests_elsewhere=config.get("tests") is False,
+        udid=config.get("udid"),
     )
 
     return {

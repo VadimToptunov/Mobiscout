@@ -9,6 +9,9 @@ The app model is the one tests/support/kit_fake_conftest.py reads::
      "transitions": [[from, by, value, to], ...],   # where a tap goes
      "crashes": [[screen, by, value], ...],         # tapping it kills the APP
      "session_killers": [[screen, by, value], ...], # tapping it kills the SESSION
+     "stale_once": [[by, value], ...],              # a re-rendering element: the first action
+                                                    # on it in a session answers "stale element
+                                                    # reference"; a re-find gets a fresh one
      "back_works": bool}
 
 ``by`` is the W3C/Appium ``using`` string ("id", "accessibility id", "xpath", "class name",
@@ -58,6 +61,7 @@ class _App:
         self.running = True
         self.history: List[int] = []
         self.typed: Dict[Tuple[str, str], str] = {}
+        self.stale_once = {tuple(loc) for loc in model.get("stale_once", [])}
 
     def present(self, by: str, value: str) -> bool:
         return self.running and (by, value) in self.screens[self.current]
@@ -111,6 +115,7 @@ class FakeAppiumServer:
         self.sessions: Dict[str, _App] = {}
         self.dead: Set[str] = set()
         self.unknown: List[str] = []
+        self.session_requests: List[Dict[str, Any]] = []  # each new-session request's capabilities
         self.elements: Dict[str, Tuple[str, str]] = {}
         self._ids = itertools.count(1)
         self._lock = threading.Lock()
@@ -137,6 +142,7 @@ class FakeAppiumServer:
             return {"ready": True, "message": "fake appium"}
         path = re.sub(r"^/wd/hub", "", path)
         if method == "POST" and path == "/session":
+            self.session_requests.append(body.get("capabilities") or {})
             return self._new_session()
         m = re.match(r"^/session/([^/]+)(/.*)?$", path)
         if not m:
@@ -206,6 +212,9 @@ class FakeAppiumServer:
         by, value = self.elements[eid]
         if not app.present(by, value):
             raise _WebDriverError(404, "stale element reference", f"{by}={value} is no longer on screen")
+        if (by, value) in app.stale_once:
+            app.stale_once.discard((by, value))
+            raise _WebDriverError(404, "stale element reference", f"{by}={value} was re-rendered")
         if action == "click":
             if not app.tap(by, value):
                 self.dead.add(sid)
