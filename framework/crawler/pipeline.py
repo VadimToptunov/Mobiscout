@@ -246,6 +246,8 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
             for target in targets:
                 if target in framework_targets:
                     continue  # a framework kit is already a runnable project (its own build file)
+                if target in errors:
+                    continue  # no tests to run: a shell would point at files that were never written
                 files = scaffold_files(model, target, server=server)
                 if files:
                     for rel, content in files.items():

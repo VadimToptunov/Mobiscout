@@ -1,0 +1,276 @@
+"""The Espresso kit refuses a Jetpack Compose app instead of writing tests that cannot compile (KQ-3).
+
+A Compose ``testTag`` exposed with ``testTagsAsResourceId`` reaches the crawl as a bare
+resource-id (``home.currencySegment.EUR``): no ``<package>:id/`` prefix, no valid ``R.id`` name.
+The Espresso kit rendered it as ``withId(R.id.home.currencySegment.EUR)``, which does not compile,
+and no View matcher would find a Compose node if it did. Now the target is refused with a
+``GENERATION_ERROR.md`` that says why and what to generate instead; View apps are unchanged, and
+their Espresso kit compiles against real Espresso in an Android project where
+``MOBISCOUT_REAL_COMPILE=1`` and an Android SDK are available."""
+
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from framework.codegen import get_emitter
+from framework.codegen.emitters._espresso_common import matcher_expr
+from framework.codegen.ir import Selector, SelectorStrategy
+from framework.codegen.scaffold import scaffold_files
+from framework.crawler.app_crawler import CrawlElement, CrawlResult, CrawlScreen
+from framework.crawler.to_codegen import build_test_model
+
+_TAG = "home.currencySegment.EUR"  # the ChaosBank testTag the Espresso kit shipped as R.id.home.currencySegment.EUR
+
+
+@pytest.fixture(autouse=True)
+def _heuristic_only(monkeypatch):
+    monkeypatch.setenv("MOBISCOUT_ML_AUTOTRAIN", "0")
+    monkeypatch.setenv("MOBISCOUT_ML_MODEL", "/nonexistent.pkl")
+
+
+def _el(cls, text="", rid="", clk=True):
+    return CrawlElement(
+        resource_id=rid,
+        text=text,
+        content_desc="",
+        class_name=cls,
+        clickable=clk,
+        bounds=(0, 0, 300, 60),
+        package="com.x",
+    )
+
+
+def _view_screens():
+    home = CrawlScreen(
+        "home",
+        [
+            _el("android.widget.TextView", "Home", "com.x:id/title", clk=False),
+            _el("android.widget.Button", "Accounts", "com.x:id/accounts"),
+        ],
+    )
+    accounts = CrawlScreen(
+        "accounts", [_el("android.widget.TextView", "Accounts", "com.x:id/accounts_title", clk=False)]
+    )
+    return home, accounts
+
+
+def _compose_screen():
+    return CrawlScreen(
+        "rates",
+        [
+            _el("android.view.View", "Rates", "rates.title", clk=False),
+            _el("android.view.View", "EUR", _TAG),
+        ],
+        toolkit="compose",
+    )
+
+
+def _result(*screens, edges=()):
+    res = CrawlResult(screens={s.fingerprint: s for s in screens})
+    res.transitions = list(edges)
+    return res
+
+
+def _view_result():
+    home, accounts = _view_screens()
+    return _result(home, accounts, edges=[("home", home.elements[1], "accounts")])
+
+
+def _compose_result():
+    rates = _compose_screen()
+    return _result(rates, edges=[("rates", rates.elements[1], "rates")])
+
+
+def _mixed_result():
+    """A View app with one Compose screen (a ComposeView inside a View hierarchy)."""
+    home, accounts = _view_screens()
+    to_rates = _el("android.widget.Button", "Rates", "com.x:id/rates")
+    home.elements.append(to_rates)
+    rates = _compose_screen()
+    return _result(home, accounts, rates, edges=[("home", home.elements[1], "accounts"), ("home", to_rates, "rates")])
+
+
+def test_a_compose_test_tag_is_refused_with_why_and_what_instead():
+    with pytest.raises(ValueError) as err:
+        matcher_expr(Selector(SelectorStrategy.ID, _TAG))
+    message = str(err.value)
+    assert "Espresso kit refuses" in message and _TAG in message and "Jetpack Compose testTag" in message
+    assert "Appium kit" in message and "python_pytest" in message  # what to generate instead
+
+
+@pytest.mark.parametrize(
+    "rid, matcher",
+    [
+        ("com.x:id/accounts", "withId(R.id.accounts)"),  # a crawled View id
+        ("android:id/button1", "withId(R.id.button1)"),
+        ("user_field", "withId(R.id.user_field)"),  # a bare R.id name (source analysis, hand IR)
+        ("id/ok", "withId(R.id.ok)"),
+    ],
+)
+def test_a_view_id_still_renders_as_with_id(rid, matcher):
+    assert matcher_expr(Selector(SelectorStrategy.ID, rid)) == matcher
+
+
+def test_the_espresso_emitter_refuses_a_compose_crawl():
+    with pytest.raises(ValueError, match="Jetpack Compose testTag"):
+        get_emitter("kotlin_espresso").emit(build_test_model(_compose_result(), app_package="com.x"))
+
+
+def test_a_mixed_app_is_refused_as_a_whole():
+    # KQ-3's rule is per locator: any Compose testTag the tests would use refuses the kit, since
+    # a kit that compiles only once its Compose tests are deleted is not a kit QA can run.
+    with pytest.raises(ValueError, match="Jetpack Compose testTag"):
+        get_emitter("kotlin_espresso").emit(build_test_model(_mixed_result(), app_package="com.x"))
+
+
+def test_a_view_app_still_gets_its_espresso_tests():
+    source = "\n".join(get_emitter("kotlin_espresso").emit(build_test_model(_view_result(), "com.x")).values())
+    assert "onView(withId(R.id.accounts)).perform(click())" in source, source
+
+
+def test_the_kit_writes_the_refusal_and_reports_it(tmp_path):
+    from framework.crawler.pipeline import build_kit
+
+    summary = build_kit(
+        _compose_result(),
+        {
+            "package": "com.x",
+            "output": str(tmp_path),
+            "targets": ["kotlin_espresso", "python_pytest"],
+            "scaffold": True,
+        },
+    )
+    espresso = tmp_path / "kotlin_espresso"
+    assert [p.name for p in espresso.rglob("*") if p.is_file()] == ["GENERATION_ERROR.md"]
+    note = (espresso / "GENERATION_ERROR.md").read_text(encoding="utf-8")
+    assert "Jetpack Compose testTag" in note and "Appium kit" in note, note
+    # Reported, not silently empty: in the summary, the generation report and the README.
+    assert (
+        "kotlin_espresso" not in summary["targets"]
+        and "Jetpack Compose testTag" in summary["errors"]["kotlin_espresso"]
+    )
+    report = (tmp_path / "generation-report.md").read_text(encoding="utf-8")
+    assert "kotlin_espresso/GENERATION_ERROR.md" in report and "Jetpack Compose testTag" in report, report
+    readme = (tmp_path / "README.md").read_text(encoding="utf-8")
+    assert "Espresso kit refuses" in readme and "kotlin_espresso/GENERATION_ERROR.md" in readme, readme
+    # No project shell for a target with no tests, and nowhere the uncompilable locator.
+    assert not (tmp_path / "espresso.gradle.kts").exists()
+    assert not any(f"R.id.{_TAG}" in p.read_text(encoding="utf-8") for p in tmp_path.rglob("*") if p.is_file())
+    # The other targets are unaffected.
+    assert "python_pytest" in summary["targets"] and (tmp_path / "python_pytest").is_dir()
+
+
+def test_the_cli_kit_skips_the_project_shell_of_a_refused_target(tmp_path):
+    from framework.cli.crawl_service import write_kit
+
+    report = write_kit(
+        result=_compose_result(),
+        output=str(tmp_path),
+        package="com.x",
+        targets="kotlin_espresso",
+        style="flat",
+        scaffold=True,
+        server="http://localhost:4723",
+        app_activity=None,
+        launch_args=(),
+    )
+    assert (tmp_path / "kotlin_espresso" / "GENERATION_ERROR.md").exists()
+    assert not (tmp_path / "espresso.gradle.kts").exists()
+    assert any("kotlin_espresso failed to generate" in w and "Jetpack Compose" in w for w in report.warnings)
+
+
+# --- the View fixture compiles against real Espresso --------------------------------------------
+
+
+def _android_sdk():
+    for candidate in (
+        os.environ.get("ANDROID_HOME"),
+        os.environ.get("ANDROID_SDK_ROOT"),
+        str(Path.home() / "Library" / "Android" / "sdk"),
+        str(Path.home() / "Android" / "Sdk"),
+    ):
+        if candidate and (Path(candidate) / "platforms").is_dir():
+            return candidate
+    return None
+
+
+# The Android Gradle Plugin the compile gate builds with (built-in Kotlin; runs on Gradle 9.3).
+_AGP_VERSION = "9.1.1"
+_COMPILE_SDK = 36
+
+
+def _write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
+def _android_project(root: Path, model, sdk: str) -> None:
+    """An Android app module holding the generated test in src/androidTest, as the kit's README
+    tells QA to do: the scaffold's dependency block, the activity it launches, the ids it names."""
+    tests = get_emitter("kotlin_espresso").emit(model)
+    for rel, content in tests.items():
+        _write(root / "src" / "androidTest" / "java" / rel, content)
+    ids = sorted(set(re.findall(r"R\.id\.(\w+)", "\n".join(tests.values()))))
+    _write(
+        root / "src" / "main" / "res" / "values" / "ids.xml",
+        "<resources>\n" + "".join(f'    <item name="{i}" type="id"/>\n' for i in ids) + "</resources>\n",
+    )
+    _write(
+        root / "src" / "main" / "java" / "com" / "x" / "Main.kt",
+        "package com.x\n\nclass Main : android.app.Activity()\n",
+    )
+    _write(
+        root / "src" / "main" / "AndroidManifest.xml",
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n'
+        '    <application><activity android:name=".Main" android:exported="true"/></application>\n'
+        "</manifest>\n",
+    )
+    _write(
+        root / "settings.gradle.kts",
+        "pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }\n"
+        "dependencyResolutionManagement { repositories { google(); mavenCentral() } }\n"
+        'rootProject.name = "espresso-compile"\n',
+    )
+    _write(root / "gradle.properties", "android.useAndroidX=true\n")
+    _write(root / "local.properties", f"sdk.dir={Path(sdk).as_posix()}\n")
+    _write(
+        root / "build.gradle.kts",
+        f'plugins {{ id("com.android.application") version "{_AGP_VERSION}" }}\n\n'
+        "android {\n"
+        '    namespace = "com.x"\n'
+        f"    compileSdk = {_COMPILE_SDK}\n"
+        '    defaultConfig { applicationId = "com.x"; minSdk = 24 }\n'
+        "}\n\n" + scaffold_files(model, "kotlin_espresso")["espresso.gradle.kts"],
+    )
+
+
+@pytest.mark.skipif(
+    not (os.environ.get("MOBISCOUT_REAL_COMPILE") and shutil.which("gradle") and _android_sdk()),
+    reason="real compile needs Gradle, an Android SDK and network (set MOBISCOUT_REAL_COMPILE=1)",
+)
+def test_a_view_app_espresso_kit_compiles_against_real_espresso(tmp_path):
+    # Sign-in steps too, so the credential and one-time-code helpers compile as well.
+    sign_in = [
+        {"action": "fill", "data": {"fields": {"user": "u", "password": "p"}, "submit": "Sign in"}},
+        {"action": "totp", "data": {"secret": "JBSWY3DPEHPK3PXP", "submit": "Verify"}},
+    ]
+    result = _view_result()
+    result.gated = {"accounts"}
+    model = build_test_model(result, app_package="com.x", app_activity=".Main", waypoints=sign_in)
+    sdk = _android_sdk()
+    assert sdk is not None
+    _android_project(tmp_path, model, sdk)
+    gradle = shutil.which("gradle")
+    assert gradle is not None
+    proc = subprocess.run(
+        [gradle, "-q", "--no-daemon", "compileDebugAndroidTestKotlin"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=900,
+    )
+    assert proc.returncode == 0, f"the Espresso kit does not compile:\n{proc.stdout}\n{proc.stderr}"
