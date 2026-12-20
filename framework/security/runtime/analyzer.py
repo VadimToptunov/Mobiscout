@@ -1,11 +1,14 @@
 """Analyzer extracted from runtime_protection (mechanical split; see runtime/base.py)."""
 
+from collections import Counter
 from html import escape
 from pathlib import Path
 from typing import List
 
 from framework.security.runtime.base import (
+    ProtectionAnalysis,
     ProtectionCategory,
+    ProtectionIndicator,
     ProtectionStatus,
     BypassMethod,
     RuntimeProtectionResult,
@@ -60,6 +63,38 @@ def _not_analysed(note: str) -> RuntimeProtectionResult:
     )
 
 
+def _where(indicator: ProtectionIndicator, root: Path) -> str:
+    """``<what> — <file>:<line>`` with the file relative to the analysed source root."""
+    location = Path(indicator.location)
+    try:
+        location = location.relative_to(root)
+    except ValueError:
+        pass
+    return f"{indicator.description} — {location.as_posix()}:{indicator.line_number}"
+
+
+def _status(analysis: ProtectionAnalysis, root: Path) -> ProtectionStatus:
+    """The CLI status of one category: a score only next to the evidence it came from.
+
+    A category with hints only (a method name, a bare word, a generic API) is not detected;
+    its hints are listed so a reviewer can look, but they are not scored.
+    """
+    if analysis.implemented:
+        evidence = [_where(i, root) for i in analysis.indicators]
+        return ProtectionStatus(
+            detected=True,
+            strength=analysis.quality.value,
+            details=f"Score: {analysis.score:.0f}% from {len(evidence)} evidence item(s)",
+            evidence=evidence,
+        )
+    hints = [_where(i, root) for i in analysis.weak_hints]
+    if not hints:
+        return ProtectionStatus(details="Not detected (no evidence)")
+    counts = Counter(i.description for i in analysis.weak_hints)
+    summary = ", ".join(f"{what} ×{n}" if n > 1 else what for what, n in counts.items())
+    return ProtectionStatus(details=f"Not detected (weak hints: {summary})", weak_hints=hints)
+
+
 class RuntimeProtectionAnalyzer:
     """
     Comprehensive Runtime Protection Analyzer
@@ -92,11 +127,7 @@ class RuntimeProtectionAnalyzer:
 
         # Map analyses to result attributes
         for analysis in analyses:
-            status = ProtectionStatus(
-                detected=analysis.implemented,
-                strength=analysis.quality.value if analysis.implemented else "none",
-                details=f"Score: {analysis.score:.0f}%, {len(analysis.indicators)} indicators found",
-            )
+            status = _status(analysis, app_path)
 
             if analysis.category == ProtectionCategory.ROOT_DETECTION:
                 result.root_detection = status
@@ -243,11 +274,16 @@ class RuntimeProtectionAnalyzer:
             else:
                 status_class = "detected" if prot.detected else "missing"
                 status_text = "✓ Detected" if prot.detected else "✗ Missing"
+            # The score's evidence (or the unscored hints) under its details.
+            evidence_html = "".join(
+                f'\n                <div class="strength">• {escape(e)}</div>' for e in prot.evidence or prot.weak_hints
+            )
             html += f"""
         <div class="protection {status_class}">
             <div>
                 <strong>{name}</strong>
                 <div class="strength">Strength: {escape(prot.strength.upper())}</div>
+                <div class="strength">{escape(prot.details)}</div>{evidence_html}
             </div>
             <div class="status {status_class}">{status_text}</div>
         </div>

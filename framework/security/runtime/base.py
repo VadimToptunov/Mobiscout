@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import ClassVar, Dict, Any, List, Optional, Tuple
+from typing import ClassVar, Dict, Any, List, Mapping, NamedTuple, Optional, Tuple, Union
 
 
 class ProtectionCategory(Enum):
@@ -56,6 +56,81 @@ class ProtectionIndicator:
     line_number: int
     description: str
     bypass_difficulty: str  # easy, moderate, hard
+    # A hint (a name, a word, a generic API) does not show the protection exists on its own;
+    # it is reported, never scored.
+    weak: bool = False
+
+
+class Signal(NamedTuple):
+    """What a pattern means when it matches.
+
+    ``weak`` marks a hint — a method name whose body is unseen, a bare word, a generic API —
+    that does not show the protection exists. ``config`` patterns are matched in the config
+    files (``.xml`` / ``.plist``), every other pattern in code only (never in comments).
+    """
+
+    description: str
+    difficulty: str  # easy, moderate, hard
+    weak: bool = False
+    config: bool = False
+
+
+# A pattern table maps a case-sensitive regex to its Signal (a bare (description, difficulty)
+# pair is an evidence code pattern).
+PatternTable = Mapping[str, Union[Signal, Tuple[str, str]]]
+
+_CONFIG_EXTENSIONS = (".xml", ".plist")
+# Test sources and build output are not the app's runtime code.
+_TEST_DIR = re.compile(
+    r"^(?:[Tt]ests?|testing|androidTest\w*|sharedTest|testFixtures|test[A-Z]\w*)$|\w(?:Tests|UITests)$"
+)
+_TEST_FILE = re.compile(r"\w(?:Test|Tests)$")
+_GENERATED_DIRS = {"build", ".gradle", "DerivedData"}
+
+
+def _is_app_source(rel: Path) -> bool:
+    """Whether a file (relative to the scanned root) is app code, not tests or build output."""
+    if any(part in _GENERATED_DIRS or _TEST_DIR.search(part) for part in rel.parts[:-1]):
+        return False
+    return not _TEST_FILE.search(rel.stem)
+
+
+def _code_lines(text: str, ext: str) -> List[str]:
+    """The lines of a source file with comments blanked; string literals and line numbers kept.
+
+    A word in a comment ("which supports", "Black Friday") is not code that checks anything.
+    """
+    if ext == ".smali":
+        return ["" if line.lstrip().startswith("#") else line for line in text.splitlines()]
+    out: List[str] = []
+    in_block = False
+    for line in text.splitlines():
+        kept: List[str] = []
+        quote: Optional[str] = None
+        i = 0
+        while i < len(line):
+            two = line[i : i + 2]
+            if in_block:
+                in_block = two != "*/"
+                i += 1 if in_block else 2
+                continue
+            ch = line[i]
+            if quote:
+                kept.append(two if ch == "\\" else ch)
+                quote = None if ch == quote else quote
+                i += 2 if ch == "\\" else 1
+                continue
+            if two == "//":
+                break
+            if two == "/*":
+                in_block = True
+                i += 2
+                continue
+            quote = ch if ch in "\"'" else None
+            kept.append(ch)
+            i += 1
+        out.append("".join(kept))
+    return out
 
 
 @dataclass
@@ -67,14 +142,13 @@ class ProtectionAnalysis:
     quality: ImplementationQuality
     indicators: List[ProtectionIndicator]
     recommendations: List[str]
-    score: float  # 0-100
+    score: float  # 0-100, from the evidence ``indicators`` only
+    # Hints found in a category with no evidence: shown, never scored.
+    weak_hints: List[ProtectionIndicator] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
-            "category": self.category.value,
-            "implemented": self.implemented,
-            "quality": self.quality.value,
-            "indicators": [
+        def rows(indicators: List[ProtectionIndicator]) -> List[Dict[str, Any]]:
+            return [
                 {
                     "indicator": i.indicator,
                     "location": i.location,
@@ -82,8 +156,15 @@ class ProtectionAnalysis:
                     "description": i.description,
                     "bypass_difficulty": i.bypass_difficulty,
                 }
-                for i in self.indicators
-            ],
+                for i in indicators
+            ]
+
+        return {
+            "category": self.category.value,
+            "implemented": self.implemented,
+            "quality": self.quality.value,
+            "indicators": rows(self.indicators),
+            "weak_hints": rows(self.weak_hints),
             "recommendations": self.recommendations,
             "score": self.score,
         }
@@ -96,12 +177,18 @@ class ProtectionStatus:
     detected: bool = False
     strength: str = "none"  # strong, medium, weak, none
     details: str = ""
+    # "<what> — <file>:<line>" for each piece of evidence the strength was scored from.
+    evidence: List[str] = field(default_factory=list)
+    # Hints that were found but not scored (the protection is not detected from them).
+    weak_hints: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "detected": self.detected,
             "strength": self.strength,
             "details": self.details,
+            "evidence": self.evidence,
+            "weak_hints": self.weak_hints,
         }
 
 
@@ -194,40 +281,52 @@ class BaseProtectionAnalyzer:
     EXTENSIONS: ClassVar[List[str]] = []
 
     def _find_patterns(
-        self, source_dir: Path, patterns: Dict[str, Tuple[str, str]], category: ProtectionCategory
+        self, source_dir: Path, patterns: PatternTable, category: ProtectionCategory
     ) -> List[ProtectionIndicator]:
-        """Find protection patterns in source code."""
+        """Find protection patterns in the app's source (tests and build output skipped).
+
+        Patterns are case-sensitive (identifiers are); code patterns are matched in code with
+        comments removed, config patterns in ``.xml`` / ``.plist`` files.
+        """
+        signals = [(pattern, re.compile(pattern), Signal(*value)) for pattern, value in patterns.items()]
         indicators = []
 
         for ext in self.EXTENSIONS:
+            is_config = ext in _CONFIG_EXTENSIONS
+            wanted = [(p, rx, sig) for p, rx, sig in signals if sig.config == is_config]
+            if not wanted:
+                continue
             for file_path in source_dir.rglob(f"*{ext}"):
+                if not _is_app_source(file_path.relative_to(source_dir)):
+                    continue
                 try:
                     content = file_path.read_text(encoding="utf-8", errors="ignore")
-                    lines = content.splitlines()
-
-                    for pattern, (desc, difficulty) in patterns.items():
-                        for i, line in enumerate(lines, 1):
-                            if re.search(pattern, line, re.IGNORECASE):
-                                indicators.append(
-                                    ProtectionIndicator(
-                                        category=category,
-                                        indicator=pattern,
-                                        location=str(file_path),
-                                        line_number=i,
-                                        description=desc,
-                                        bypass_difficulty=difficulty,
-                                    )
-                                )
                 except (OSError, UnicodeDecodeError):
-                    pass
+                    continue
+                lines = content.splitlines() if is_config else _code_lines(content, ext)
+                for pattern, regex, sig in wanted:
+                    for i, line in enumerate(lines, 1):
+                        if regex.search(line):
+                            indicators.append(
+                                ProtectionIndicator(
+                                    category=category,
+                                    indicator=pattern,
+                                    location=str(file_path),
+                                    line_number=i,
+                                    description=sig.description,
+                                    bypass_difficulty=sig.difficulty,
+                                    weak=sig.weak,
+                                )
+                            )
 
         return indicators
 
     def _analyze_category(
         self, category: ProtectionCategory, indicators: List[ProtectionIndicator], recommendations: List[str]
     ) -> ProtectionAnalysis:
-        """Analyze a protection category."""
-        if not indicators:
+        """Analyze a protection category from its evidence; hints alone do not detect it."""
+        evidence = [i for i in indicators if not i.weak]
+        if not evidence:
             return ProtectionAnalysis(
                 category=category,
                 implemented=False,
@@ -235,15 +334,14 @@ class BaseProtectionAnalyzer:
                 indicators=[],
                 recommendations=recommendations,
                 score=0.0,
+                weak_hints=[i for i in indicators if i.weak],
             )
 
-        # Calculate quality based on bypass difficulty
-        hard_count = len([i for i in indicators if i.bypass_difficulty == "hard"])
-        moderate_count = len([i for i in indicators if i.bypass_difficulty == "moderate"])
-        easy_count = len([i for i in indicators if i.bypass_difficulty == "easy"])
-
-        total = len(indicators)
-        weighted_score = (hard_count * 3 + moderate_count * 2 + easy_count) / (total * 3) * 100
+        # Quality from the distinct checks found, by bypass difficulty: twenty lines of one
+        # check are one check.
+        difficulty = {i.indicator: i.bypass_difficulty for i in evidence}
+        weights = {"hard": 3, "moderate": 2, "easy": 1}
+        weighted_score = sum(weights.get(d, 1) for d in difficulty.values()) / (len(difficulty) * 3) * 100
 
         if weighted_score >= 70:
             quality = ImplementationQuality.STRONG
@@ -259,7 +357,7 @@ class BaseProtectionAnalyzer:
             category=category,
             implemented=True,
             quality=quality,
-            indicators=indicators,
+            indicators=evidence,
             recommendations=remaining_recommendations,
             score=weighted_score,
         )
