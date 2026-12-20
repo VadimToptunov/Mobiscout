@@ -120,6 +120,22 @@ def test_kit_runs_green_on_a_healthy_app_and_red_when_a_tap_goes_nowhere(target,
     assert "atalog" in out, f"the failure should be arriving on the Catalog screen:\n{out[-5000:]}"
 
 
+@pytest.mark.parametrize("target", sorted(_RUNNERS))
+def test_kit_builds_and_runs_when_the_launch_args_carry_no_intent_extras(target, tmp_path):
+    # Only a data URI and an activity flag: the relaunch has no extras to re-send, and an empty
+    # untyped `new[] { }` (C#) / `listOf()` (Kotlin) did not compile.
+    name, args = _RUNNERS[target]
+    tool = _tool(name)
+    if tool is None:
+        pytest.skip(f"{name} not installed")
+    result = _shared_chrome()
+    _emit(target, result, tmp_path, ios=False, launch_args=["-d", "bank://home", "--activity-clear-task"])
+    with FakeAppiumServer(_fake_app(result, "com.x")) as server:
+        proc = _run(tmp_path, tool, args, server)
+        assert not server.unknown, f"the kit called endpoints the fake does not serve: {server.unknown}"
+    assert proc.returncode == 0, f"{target} failed without intent extras:\n{proc.stdout[-5000:]}\n{proc.stderr[-2000:]}"
+
+
 @pytest.mark.parametrize("target", ["java_testng", "kotlin_appium", "csharp_nunit"])
 def test_kit_survives_a_screen_that_re_renders_under_it(target, tmp_path):
     # One target per BasePage language (the Cucumber/Reqnroll kits share it): every element's

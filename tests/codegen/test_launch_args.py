@@ -15,6 +15,7 @@ import pytest
 from framework.codegen import get_emitter
 from framework.codegen.launch_args import intent_extras, non_extra_args
 from framework.codegen.scaffold import scaffold_files
+from framework.crawler.page_kit import build_target_framework
 from framework.crawler.to_codegen import build_test_model
 from tests.codegen.test_kit_execution import LAUNCH_ARGS, _ios_login_catalog, _shared_chrome
 
@@ -95,6 +96,19 @@ def test_the_flat_js_project_asks_for_the_intent_extras_in_its_session():
     _, model, _ = _flat("js_webdriverio", "android")
     conf = scaffold_files(model, "js_webdriverio")["wdio.conf.js"]
     assert "'appium:optionalIntentArguments': \"--es START_UNLOCKED true --ez DEMO true\"," in conf, conf
+
+
+# Launch args with no intent extras: the relaunch sends no `extras` at all, rather than an empty
+# collection C# and Kotlin cannot type (`new[] {  }`, `listOf()`).
+@pytest.mark.parametrize("target", ["csharp_nunit", "csharp_reqnroll", "kotlin_appium", "kotlin_cucumber"])
+@pytest.mark.parametrize("args", [["-d", "bank://home"], ["--activity-clear-task"]])
+def test_a_pom_relaunch_without_intent_extras_sends_no_empty_extras(target, args):
+    result = _shared_chrome()
+    model = build_test_model(result, app_package="com.x", app_activity=".Main", launch_args=args)
+    source = "\n".join(build_target_framework(target, result, model, "com.x").values())
+    assert '"mobile: startActivity"' in source
+    assert "new[] {  }" not in source and "listOf()" not in source, source
+    assert "extras" not in source.split('"mobile: startActivity"', 1)[1].split(")", 1)[0]
 
 
 def _node_check(files: dict, tmp_path) -> None:

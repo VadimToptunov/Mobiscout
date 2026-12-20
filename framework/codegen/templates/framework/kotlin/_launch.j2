@@ -18,7 +18,9 @@
         "action" to "android.intent.action.MAIN",
         "categories" to "android.intent.category.LAUNCHER",
 {% endif %}
+{% if launch_args | intent_extras %}
         "extras" to listOf({% for extra in launch_args | intent_extras %}listOf({{ extra | kotlin_str_list }}){% if not loop.last %}, {% endif %}{% endfor %}),
+{% endif %}
     ),
 )
 {%- endif %}
