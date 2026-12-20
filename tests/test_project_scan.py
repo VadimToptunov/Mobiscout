@@ -382,6 +382,54 @@ def test_suffix_applies_to_the_manifest_package_too(tmp_path):
     assert _packages(detect_apps(str(tmp_path))) == [("debug", "com.legacy.app.debug")]
 
 
+def test_convention_plugin_flavors_come_from_the_build_outputs(tmp_path):
+    # Now-in-Android style: the flavors come from a build-logic convention plugin, so the
+    # module's own file declares no productFlavors and its debug suffix is not a literal.
+    module = _gradle_module(
+        tmp_path,
+        """
+        android {
+            defaultConfig { applicationId = "com.google.samples.apps.nowinandroid" }
+            buildTypes { debug { applicationIdSuffix = NiaBuildType.DEBUG.applicationIdSuffix } }
+        }
+        """,
+    )
+    demo = _built(module, "demo", "com.google.samples.apps.nowinandroid.demo.debug")
+    prod = _built(module, "prod", "com.google.samples.apps.nowinandroid.debug")
+    assert [(a["variant"], a["package"], a["build_path"]) for a in detect_apps(str(tmp_path))] == [
+        ("demoDebug", "com.google.samples.apps.nowinandroid.demo.debug", demo),
+        ("prodDebug", "com.google.samples.apps.nowinandroid.debug", prod),
+    ]
+
+
+def test_multiline_flavor_dimensions_make_the_variant_matrix(tmp_path):
+    _gradle_module(
+        tmp_path,
+        """
+        android {
+            defaultConfig { applicationId = "com.acme.app" }
+            flavorDimensions += listOf(
+                "env",
+                "tier",
+            )
+            productFlavors {
+                create("dev") { dimension = "env"; applicationIdSuffix = ".dev" }
+                create("prod") { dimension = "env" }
+                create("free") { dimension = "tier"; applicationIdSuffix = ".free" }
+                create("paid") { dimension = "tier" }
+            }
+            buildTypes { debug { applicationIdSuffix = ".debug" } }
+        }
+        """,
+    )
+    assert _packages(detect_apps(str(tmp_path))) == [
+        ("devFreeDebug", "com.acme.app.dev.free.debug"),
+        ("devPaidDebug", "com.acme.app.dev.debug"),
+        ("prodFreeDebug", "com.acme.app.free.debug"),
+        ("prodPaidDebug", "com.acme.app.debug"),
+    ]
+
+
 def test_daemon_rpc_returns_one_app_per_flavor(tmp_path):
     from framework.cli.daemon_commands import JSONRPCServer
 

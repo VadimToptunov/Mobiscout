@@ -112,11 +112,11 @@ def _prop(body: str, name: str) -> Optional[str]:
 
 def _flavor_dimensions(text: str) -> List[str]:
     """The declared flavor dimensions, in priority order (``flavorDimensions "a", "b"``,
-    ``flavorDimensions += listOf("a", "b")``, ``flavorDimensions.add("a")`` …)."""
+    ``flavorDimensions += listOf("a", "b")``, ``flavorDimensions.add("a")`` …), including
+    an argument list that spans lines (``listOf(\\n "a",\\n "b",\\n)``)."""
     dims: List[str] = []
-    for line in text.splitlines():
-        if re.search(r"\bflavorDimensions\b", line):
-            dims += [d for d in re.findall(r"""["'](\w+)["']""", line) if d not in dims]
+    for stmt in re.findall(r"\bflavorDimensions\b[^\n(\[]*(?:\([^)]*\)|\[[^\]]*\])?[^\n]*", text):
+        dims += [d for d in re.findall(r"""["'](\w+)["']""", stmt) if d not in dims]
     return dims
 
 
@@ -165,8 +165,9 @@ def _android_variants(module_dir: Path, manifest_package: Optional[str]) -> List
     package with every flavor/build-type ``applicationIdSuffix`` applied, as it is installed.
 
     A variant Gradle has already built is taken from its build output (authoritative). When
-    flavors are made in code (``list.forEach { create(it) }``) their names are not in the
-    file, so the built outputs are the only source; with none built, the base package."""
+    flavors are made in code (``list.forEach { create(it) }``) or by a convention plugin their
+    names are not in the file, so the built outputs are the only source; with none built, the
+    base package."""
     text = _gradle_text(module_dir)
     default_config = _named_block(text, "defaultConfig")
     base = _prop(default_config if default_config is not None else text, "applicationId") or manifest_package
@@ -192,15 +193,17 @@ def _android_variants(module_dir: Path, manifest_package: Optional[str]) -> List
         if (name := _block_name(header))
     ]
     plain = _with_suffixes(base, default_suffix, debug_suffix) if base else None
-    if flavors_body is not None and not flavors:
-        # Flavors exist but only Gradle knows their names: use what it built (a plain
-        # ``debug`` output there predates the flavors and is stale), the unsuffixed app first.
+    if not flavors and (flavors_body is not None or "debug" not in built):
+        # Flavors made in code, or declared outside this file (a convention plugin): only
+        # Gradle knows their names, so use what it built (a plain ``debug`` output there
+        # predates the flavors and is stale), the unsuffixed app first.
         found: List[Dict[str, Optional[str]]] = [
             {"variant": v, "package": p, "build_path": apk} for v, (p, apk) in built.items() if v != "debug"
         ]
         if found:
             return sorted(found, key=lambda a: (a["package"] != plain, a["variant"] or ""))
-        return [{"variant": None, "package": plain, "build_path": None}] if plain else []
+        if flavors_body is not None:
+            return [{"variant": None, "package": plain, "build_path": None}] if plain else []
     variants: List[Dict[str, Optional[str]]] = []
     for combo in _flavor_combos(flavors, _flavor_dimensions(text)) if flavors else [[]]:
         names = [str(f["name"]) for f in combo]
