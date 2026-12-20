@@ -98,3 +98,34 @@ def _totp(secret, epoch_seconds):
     offset = digest[-1] & 0x0F
     return "%06d" % ((struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF) % 1000000)
 '''
+
+
+# A sign-in value the kit's tests read (Step.env) when it is not set in the environment: the
+# kit's ``.env``, which holds the values the crawl signed in with. Found by walking up from the
+# test file, so it is read whatever directory the tests are run from. A tiny KEY=VALUE reader
+# (whole-line ``#`` comments, blank lines, CRLF, '...' literal, "..." with backslash escapes),
+# standard library only, so the kit needs no dotenv package.
+DOTENV_CODE = r'''def _dotenv(name):
+    """``name``'s value in the kit's ``.env`` (the nearest one above this file), or None."""
+    import pathlib
+    import re
+
+    here = pathlib.Path(__file__).resolve().parent
+    for folder in (here, *here.parents):
+        if (folder / ".env").is_file():
+            lines = (folder / ".env").read_text(encoding="utf-8").splitlines()
+            break
+    else:
+        return None
+    for line in lines:
+        key, eq, value = line.strip().partition("=")
+        if key.startswith("#") or not eq or key.strip() != name:
+            continue
+        value = value.strip()
+        if len(value) > 1 and value[0] == value[-1] == "'":
+            return value[1:-1]
+        if len(value) > 1 and value[0] == value[-1] == '"':
+            return re.sub(r"\\(.)", lambda m: "\n" if m.group(1) == "n" else m.group(1), value[1:-1])
+        return value
+    return None
+'''

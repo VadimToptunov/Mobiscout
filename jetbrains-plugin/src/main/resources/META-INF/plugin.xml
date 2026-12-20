@@ -26,7 +26,8 @@
         (accessibility id, then resource id, then text) and the interaction graph as Mermaid, DOT and
         JSON, with unreachable and dead-end screens flagged.</li>
         <li><b>Past the sign-in</b> &mdash; give a username and password, and a TOTP secret for 2FA,
-        and the crawl maps the app behind them. The password is never stored.</li>
+        and the crawl maps the app behind them. The values go to the kit's <code>.env</code>, so its
+        tests sign in too: use a test account.</li>
         <li><b>Stop any time</b> &mdash; cancel from the progress bar and keep the kit built from what
         was explored so far.</li>
         <li><b>Device tools</b> &mdash; boot emulators and simulators, mirror and tap the screen,

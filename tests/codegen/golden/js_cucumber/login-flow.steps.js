@@ -111,14 +111,47 @@ When('I enter {string} into {string}', async (text, target) => {
     await settle();
 });
 
-// A sign-in value, read from the environment when the scenario runs: the kit never stores it.
-// Not set, the scenario fails here and names the variable to set.
-When('I enter the value of {word} into {string}', async (name, target) => {
-    const value = process.env[name];
-    if (value === undefined) {
-        throw new Error(`Set ${name} to the test account's value (see the kit README); the kit does not store it.`);
+// `name`'s value in the kit's .env (the nearest one above this file), or undefined.
+function dotenv(name) {
+    const fs = require('fs');
+    const path = require('path');
+    let dir = __dirname;
+    while (!(fs.existsSync(path.join(dir, '.env')) && fs.statSync(path.join(dir, '.env')).isFile())) {
+        if (path.dirname(dir) === dir) {
+            return undefined;
+        }
+        dir = path.dirname(dir);
     }
-    await (await find(target)).setValue(value);
+    for (const raw of fs.readFileSync(path.join(dir, '.env'), 'utf8').split('\n')) {
+        const line = raw.trim();
+        const eq = line.indexOf('=');
+        if (line.startsWith('#') || eq < 0 || line.slice(0, eq).trim() !== name) {
+            continue;
+        }
+        const value = line.slice(eq + 1).trim();
+        if (value.length > 1 && value.startsWith("'") && value.endsWith("'")) {
+            return value.slice(1, -1);
+        }
+        if (value.length > 1 && value.startsWith('"') && value.endsWith('"')) {
+            return value.slice(1, -1).replace(/\\(.)/g, (_, c) => (c === 'n' ? '\n' : c));
+        }
+        return value;
+    }
+    return undefined;
+}
+
+// A sign-in value: the environment variable `name` when it is set, else the kit's .env. In
+// neither, the scenario fails here and names the variable.
+function credential(name) {
+    const value = process.env[name] ?? dotenv(name);
+    if (value === undefined) {
+        throw new Error(`Set ${name} in the kit's .env file or in the environment (see the kit README).`);
+    }
+    return value;
+}
+
+When('I enter the value of {word} into {string}', async (name, target) => {
+    await (await find(target)).setValue(credential(name));
     await settle();
 });
 
@@ -147,14 +180,9 @@ function totp(base32Secret, epochSeconds) {
     return String(code).padStart(6, '0');
 }
 
-// The current one-time code for the authenticator secret in the environment variable `name`:
-// the kit stores neither the secret nor a code. Not set, the scenario fails here and names it.
+// The current one-time code for the authenticator secret `name` holds (see credential).
 When('I enter the one-time code from {word} into {string}', async (name, target) => {
-    const secret = process.env[name];
-    if (secret === undefined) {
-        throw new Error(`Set ${name} to the test account's value (see the kit README); the kit does not store it.`);
-    }
-    await (await find(target)).setValue(totp(secret, Date.now() / 1000));
+    await (await find(target)).setValue(totp(credential(name), Date.now() / 1000));
     await settle();
 });
 

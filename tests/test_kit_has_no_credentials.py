@@ -1,11 +1,11 @@
-"""A kit never contains the sign-in the crawl used (device-free).
+"""A kit holds the sign-in the crawl used in its `.env`, and nowhere else (device-free).
 
-Kits are meant to be committed, so a password the crawl typed must not be written into one —
-not into the tests, the feature files, the README, the reports or the summary the IDE gets.
-Every target, in every style (flat, Page-Object, BDD) and as a cross-platform suite, is
-generated from a crawl that signed in with sentinel values, and no file under the kit may
-contain them. The tests read the values from the environment at run time instead, and the
-README names the variables to set."""
+The values are a test account's, given so the kit's tests can sign in: they go to one file at
+the kit's root, `.env`, which the tests read when the variable is not set in the environment —
+and to nothing else: not the tests, the feature files, the README, the reports, the captured
+traffic or the summary the IDE gets. Every target, in every style (flat, Page-Object, BDD) and
+as a cross-platform suite, is generated from a crawl that signed in with sentinel values: they
+are in the kit's `.env` (when its tests sign in) and in no other file."""
 
 import json
 from dataclasses import asdict
@@ -118,14 +118,19 @@ class _SignInApp:
                 return
 
 
-def _assert_no_secret(out: Path, *summaries) -> None:
-    files = [p for p in out.rglob("*") if p.is_file()]
+def _assert_only_in_env(out: Path, *summaries) -> None:
+    """The sentinels are in no file under ``out`` but its own ``.env``, and in no summary."""
+    files = [p for p in out.rglob("*") if p.is_file() and p != out / ".env"]
     assert files
     leaks = [
         f"{p.relative_to(out)}: {s}" for p in files for s in _SECRETS if s.encode() in p.read_bytes()
     ]  # bytes: every file, whatever its encoding
     leaks += [f"summary: {s}" for summary in summaries for s in _SECRETS if s in json.dumps(summary, default=str)]
-    assert not leaks, "the crawl's sign-in leaked into the kit:\n" + "\n".join(leaks)
+    assert not leaks, "the crawl's sign-in leaked out of the kit's .env:\n" + "\n".join(leaks)
+
+
+def _env(out: Path) -> str:
+    return (out / ".env").read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("style", ["flat", "pom"])
@@ -145,15 +150,25 @@ def test_no_kit_file_holds_the_sign_in_the_crawl_used(tmp_path, style):
     summary = run_kit(config, driver=app)
     # The crawl really signed in with them — through both gates, to the screen behind.
     assert app.typed.get("user") == USER and app.typed.get("password") == PASSWORD and app.state == "home"
-    _assert_no_secret(tmp_path, summary)
+    _assert_only_in_env(tmp_path, summary)
 
-    # The tests read them at run time instead, and the README says which to set.
+    # The tests read them from the environment, else from the kit's .env; the README names them.
     kit = "\n".join(p.read_text(encoding="utf-8") for p in tmp_path.rglob("*") if p.is_file() and p.suffix != ".png")
     readme = (tmp_path / "README.md").read_text(encoding="utf-8")
-    if style == "flat":  # the Page-Object kits do not reproduce the sign-in yet (the scenario is skipped)
+    if style == "flat":
         assert "MOBISCOUT_LOGIN_PASSWORD" in kit
-        assert "set `MOBISCOUT_LOGIN_USER`, `MOBISCOUT_LOGIN_PASSWORD` and `MOBISCOUT_OTP_SECRET`" in readme, readme
+        assert _env(tmp_path).splitlines()[-3:] == [
+            f"MOBISCOUT_LOGIN_USER='{USER}'",
+            f"MOBISCOUT_LOGIN_PASSWORD='{PASSWORD}'",
+            f"MOBISCOUT_OTP_SECRET='{OTP_SECRET}'",
+        ]
+        assert (
+            "is in the kit's `.env`: `MOBISCOUT_LOGIN_USER`, `MOBISCOUT_LOGIN_PASSWORD` and `MOBISCOUT_OTP_SECRET`"
+        ) in readme, readme
         _assert_every_runner_signs_in(tmp_path, readme)
+    else:  # the Page-Object kits do not reproduce the sign-in yet (the scenario is skipped): no .env
+        assert not (tmp_path / ".env").exists()
+        assert "MOBISCOUT_LOGIN" not in readme
     for target in summary["targets"]:
         assert (tmp_path / target).is_dir()
 
@@ -174,10 +189,12 @@ def _assert_every_runner_signs_in(kit: Path, readme: str) -> None:
     assert 'withResourceName(containsString("user"))' in espresso
     assert 'typeText(credential("MOBISCOUT_LOGIN_USER"))' in espresso
     assert 'typeText(oneTimeCode("MOBISCOUT_OTP_SECRET"))' in espresso
-    # ...and the README's run commands pass them to the runners that do not read the environment.
+    # ...and the README's run commands load the kit's .env and pass the values on to the runners
+    # that read neither the environment nor .env.
+    assert "set -a; . ./.env; set +a" in readme, readme
     assert 'maestro test -e MOBISCOUT_LOGIN_USER="$MOBISCOUT_LOGIN_USER"' in readme, readme
     assert "Maestro cannot compute the one-time code" in readme, readme
-    assert "-Pandroid.testInstrumentationRunnerArguments.MOBISCOUT_OTP_SECRET=..." in readme, readme
+    assert '-Pandroid.testInstrumentationRunnerArguments.MOBISCOUT_OTP_SECRET="$MOBISCOUT_OTP_SECRET"' in readme
 
 
 class _Capture:
@@ -245,7 +262,7 @@ def test_the_network_traffic_in_the_kit_holds_no_sign_in(tmp_path, monkeypatch, 
         config["har"] = str(passed)
     summary = run_kit(config, driver=_SignInApp())
     assert (out / "mock" / "recordings.json").is_file()  # the traffic was used
-    _assert_no_secret(out, summary)
+    _assert_only_in_env(out, summary)
     mocks = (out / "mock" / "recordings.json").read_text(encoding="utf-8")
     assert "<MOBISCOUT_LOGIN_USER>" in mocks and "Ann" in mocks  # only the credential is replaced
     if source == "captured":
@@ -327,7 +344,8 @@ def test_a_cross_platform_kit_holds_no_sign_in_either(tmp_path):
         results[platform] = (result, {"package": package, "platform": platform, "waypoints": _gates()})
     summary = build_cross_platform_kit(results, str(tmp_path), _POM)
     assert summary["targets"], summary
-    _assert_no_secret(tmp_path, summary)
+    _assert_only_in_env(tmp_path, summary)
+    assert not list(tmp_path.rglob(".env"))  # its Page-Object tests do not sign in (yet)
 
 
 def test_a_timed_out_typing_does_not_put_the_text_in_the_error(monkeypatch):
@@ -362,17 +380,26 @@ def test_the_readme_names_the_variables_and_how_each_runner_takes_them():
 
     creds = {"maestro": _BOTH, "kotlin_espresso": ["MOBISCOUT_LOGIN_PASSWORD"]}
     lines = "\n".join(_run_section(["android"], ["maestro", "kotlin_espresso"], [], {}, {}, None, credentials=creds))
-    assert "set `MOBISCOUT_LOGIN_USER` and `MOBISCOUT_LOGIN_PASSWORD` to the test account's values" in lines
-    # Maestro does not read the environment: the command passes each one.
+    assert "is in the kit's `.env`: `MOBISCOUT_LOGIN_USER` and `MOBISCOUT_LOGIN_PASSWORD`" in lines, lines
+    assert "from the environment when it is set there, else from `.env`" in lines, lines
+    # Maestro reads neither the environment nor .env: the commands load .env and pass each one.
     assert (
+        "set -a; . ./.env; set +a   # the sign-in from the kit's .env (skip it to pass your own variables)\n"
         'maestro test -e MOBISCOUT_LOGIN_USER="$MOBISCOUT_LOGIN_USER" '
         '-e MOBISCOUT_LOGIN_PASSWORD="$MOBISCOUT_LOGIN_PASSWORD" maestro'
-    ) in lines
-    # Espresso runs on the device: an instrumentation argument.
-    assert "-Pandroid.testInstrumentationRunnerArguments.MOBISCOUT_LOGIN_PASSWORD=..." in lines
+    ) in lines, lines
+    # Espresso runs on the device, which cannot read .env: an instrumentation argument.
+    assert (
+        "Load them in the kit folder (`set -a; . ./.env; set +a`), then run `./gradlew connectedAndroidTest "
+        '-Pandroid.testInstrumentationRunnerArguments.MOBISCOUT_LOGIN_PASSWORD="$MOBISCOUT_LOGIN_PASSWORD"`'
+    ) in lines, lines
+
+    # Flat tests copied into another project take the kit's .env along: they look for it there.
+    copied = "\n".join(_run_section(["android"], ["java_testng"], [], {}, {}, None, credentials={"java_testng": _BOTH}))
+    assert "copy it to that project's root too" in copied, copied
 
     plain = "\n".join(_run_section(["android"], ["maestro"], [], {}, {}, None))
-    assert "MOBISCOUT_LOGIN" not in plain and "maestro test maestro" in plain
+    assert "MOBISCOUT_LOGIN" not in plain and ".env" not in plain and "maestro test maestro" in plain
 
 
 def test_the_readme_says_what_the_authenticator_secret_is_and_that_maestro_cannot_use_it():
@@ -388,3 +415,145 @@ def test_the_readme_says_what_the_authenticator_secret_is_and_that_maestro_canno
     # Maestro is not handed a secret it cannot use; the README says its flows stop there.
     assert 'maestro test -e MOBISCOUT_LOGIN_USER="$MOBISCOUT_LOGIN_USER" maestro' in lines, lines
     assert "Maestro cannot compute the one-time code" in lines
+
+
+def test_the_cli_kit_holds_the_sign_in_in_its_env_too(tmp_path):
+    # `mobiscout crawl` writes its kit with write_kit, from the waypoints the crawl fired: the
+    # same .env, and the same clean kit around it (the app greets the user by name).
+    from framework.cli.crawl_service import write_kit
+    from framework.crawler.pipeline import _crawl
+
+    result = _crawl({"package": "com.x", "waypoints": _gates()}, driver=_SignInApp())
+    assert result.auth_sequence  # the crawl passed the gates
+    write_kit(
+        result=result,
+        output=str(tmp_path),
+        package="com.x",
+        targets="python_pytest,maestro",
+        style="flat",
+        scaffold=False,
+        server="http://localhost:4723",
+        app_activity=".Main",
+        launch_args=(),
+    )
+    _assert_only_in_env(tmp_path)
+    assert f"MOBISCOUT_LOGIN_PASSWORD='{PASSWORD}'" in _env(tmp_path).splitlines()
+
+
+# Values a credential can hold, each read back exactly by every kit language and by a POSIX shell.
+_TRICKY = {
+    "MOBISCOUT_LOGIN_PLAIN": "plain-value",
+    "MOBISCOUT_LOGIN_SPACES": "  lead and trail  ",
+    "MOBISCOUT_LOGIN_SIGNS": "a=b #c $HOME `x` \\d",
+    "MOBISCOUT_LOGIN_QUOTES": 'it\'s "q" $HOME `x` \\n',
+}
+
+
+def _tricky_env() -> str:
+    """A kit .env holding every _TRICKY value, as kit_env writes it."""
+    from framework.crawler.credentials import kit_env
+
+    fields = {name.removeprefix("MOBISCOUT_LOGIN_").lower(): value for name, value in _TRICKY.items()}
+    content = kit_env(list(_TRICKY), [{"action": "fill", "data": {"fields": fields}}])
+    assert content is not None
+    return content
+
+
+def test_the_env_file_is_read_back_exactly_by_a_posix_shell(tmp_path):
+    # The README's Maestro/Espresso commands load .env with `. ./.env`: the shell must read each
+    # value as it was given, quotes, $ and backticks included.
+    import shutil
+    import subprocess
+
+    if shutil.which("sh") is None:
+        pytest.skip("no POSIX shell")
+    (tmp_path / ".env").write_text(_tricky_env(), encoding="utf-8", newline="\n")
+    for name, value in _TRICKY.items():
+        script = f'set -a; . ./.env; set +a; printf %s "${name}"'
+        proc = subprocess.run(["sh", "-c", script], cwd=tmp_path, capture_output=True, timeout=30)
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.decode("utf-8") == value, name
+
+
+# An .env as a person edits it: comments, blank lines, CRLF, spaces around `=`, an unquoted value
+# and a double-quoted one with escapes — plus the lines kit_env writes.
+_HAND = {"MOBISCOUT_LOGIN_BARE": "bare value", "MOBISCOUT_LOGIN_ESCAPED": 'two\nlines "q"'}
+
+
+def _hand_env() -> str:
+    lines = [
+        "# a comment = with an equals sign",
+        "",
+        "   # an indented comment",
+        "MOBISCOUT_LOGIN_BARE = bare value",
+        'MOBISCOUT_LOGIN_ESCAPED="two\\nlines \\"q\\""',
+        *_tricky_env().splitlines(),
+    ]
+    return "\r\n".join(lines) + "\r\n"
+
+
+_EXPECTED = {**_HAND, **_TRICKY, "MOBISCOUT_LOGIN_MISSING": None}
+
+
+def test_the_python_kits_env_reader_reads_every_value_back(tmp_path):
+    from framework.codegen.emitters._python_common import DOTENV_CODE
+
+    (tmp_path / ".env").write_bytes(_hand_env().encode("utf-8"))
+    scope: dict = {"__file__": str(tmp_path / "python_pytest" / "test_x.py")}  # the kit root's .env, above
+    exec(DOTENV_CODE, scope)  # noqa: S102 - our own generated helper
+    assert {name: scope["_dotenv"](name) for name in _EXPECTED} == _EXPECTED
+
+
+@pytest.mark.parametrize("language", ["js", "java", "kotlin"])
+def test_each_kit_languages_env_reader_reads_every_value_back(tmp_path, language):
+    # The same reader in every language a kit is written in, run by that language from a target
+    # folder below the kit root that holds the .env.
+    import base64
+    import shutil
+    import subprocess
+
+    from framework.codegen.emitters import _java_common, _js_common, _kotlin_common
+
+    (tmp_path / ".env").write_bytes(_hand_env().encode("utf-8"))
+    target = tmp_path / "target"
+    target.mkdir()
+    names = ", ".join(f'"{n}"' for n in _EXPECTED)
+    if language == "js":
+        tool = shutil.which("node")
+        source = target / "env.js"
+        source.write_text(
+            _js_common.DOTENV_CODE + f"console.log([{names}].map(n => {{ const v = dotenv(n); "
+            "return v === undefined ? '-' : Buffer.from(v, 'utf8').toString('base64'); }).join(','));\n",
+            encoding="utf-8",
+        )
+        command = [tool, str(source)]
+    elif language == "java":
+        tool = shutil.which("java")
+        source = tmp_path / "Env.java"
+        source.write_text(
+            "class Env {\n" + _java_common.DOTENV_CODE + "public static void main(String[] a) {\n"
+            "    StringBuilder out = new StringBuilder();\n"
+            f"    for (String n : new String[]{{{names}}}) {{\n"
+            "        String v = dotenv(n);\n"
+            '        out.append(out.length() > 0 ? "," : "").append(v == null ? "-" : '
+            "java.util.Base64.getEncoder().encodeToString(v.getBytes(java.nio.charset.StandardCharsets.UTF_8)));\n"
+            "    }\n    System.out.println(out);\n}\n}\n",
+            encoding="utf-8",
+        )
+        command = [tool, str(source)]  # the single-file source launcher
+    else:
+        tool = shutil.which("kotlinc")
+        source = tmp_path / "env.kts"
+        source.write_text(
+            _kotlin_common.DOTENV_CODE + f'println(listOf({names}).joinToString(",") {{ n -> dotenv(n)?.let {{ '
+            'java.util.Base64.getEncoder().encodeToString(it.toByteArray(Charsets.UTF_8)) } ?: "-" })\n',
+            encoding="utf-8",
+        )
+        command = [tool, "-script", str(source)]
+    if tool is None:
+        pytest.skip(f"no {language} toolchain")
+    proc = subprocess.run(command, cwd=target, capture_output=True, text=True, timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    got = proc.stdout.strip().splitlines()[-1].split(",")
+    read = {n: None if v == "-" else base64.b64decode(v).decode("utf-8") for n, v in zip(_EXPECTED, got)}
+    assert read == _EXPECTED

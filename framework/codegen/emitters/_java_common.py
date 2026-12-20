@@ -98,3 +98,44 @@ private static String totp(String base32Secret, long epochSeconds) {
     }
 }
 """
+
+
+# A sign-in value the kit's tests read (Step.env) when it is not set in the environment: the
+# kit's ``.env``, which holds the values the crawl signed in with. Found by walking up from the
+# working directory (Maven runs the tests in the project's). A tiny KEY=VALUE reader (whole-line
+# ``#`` comments, blank lines, CRLF, '...' literal, "..." with backslash escapes) rendered into the
+# test class, so the kit needs no dotenv library.
+DOTENV_CODE = r"""/** {@code name}'s value in the kit's .env (the nearest one above the working directory), or null. */
+private static String dotenv(String name) {
+    java.nio.file.Path dir = java.nio.file.Paths.get("").toAbsolutePath();
+    while (dir != null && !java.nio.file.Files.isRegularFile(dir.resolve(".env"))) {
+        dir = dir.getParent();
+    }
+    if (dir == null) {
+        return null;
+    }
+    java.util.List<String> lines;
+    try {
+        lines = java.nio.file.Files.readAllLines(dir.resolve(".env"), java.nio.charset.StandardCharsets.UTF_8);
+    } catch (java.io.IOException e) {
+        throw new java.io.UncheckedIOException(e);
+    }
+    for (String raw : lines) {
+        String line = raw.trim();
+        int eq = line.indexOf('=');
+        if (line.startsWith("#") || eq < 0 || !line.substring(0, eq).trim().equals(name)) {
+            continue;
+        }
+        String value = line.substring(eq + 1).trim();
+        if (value.length() > 1 && value.startsWith("'") && value.endsWith("'")) {
+            return value.substring(1, value.length() - 1);
+        }
+        if (value.length() > 1 && value.startsWith("\"") && value.endsWith("\"")) {
+            return java.util.regex.Pattern.compile("\\\\(.)").matcher(value.substring(1, value.length() - 1))
+                .replaceAll(m -> m.group(1).equals("n") ? "\n" : java.util.regex.Matcher.quoteReplacement(m.group(1)));
+        }
+        return value;
+    }
+    return null;
+}
+"""

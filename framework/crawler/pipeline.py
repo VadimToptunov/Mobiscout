@@ -65,6 +65,19 @@ def _write(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8", newline="\n")
 
 
+def _write_kit_env(out: Path, rendered: Dict[str, Dict[str, str]], waypoints: List[Any]) -> None:
+    """Write the kit's ``.env``: the sign-in values the crawl used (``waypoints``), for the
+    variables its tests read — the one place in the kit that holds them, so the kit runs as
+    generated. Nothing when its tests read none. Shared by both kit writers."""
+    from framework.crawler.credentials import ENV_FILE, kit_env
+    from framework.crawler.kit_readme import kit_credentials
+
+    names = list(dict.fromkeys(n for found in kit_credentials(rendered).values() for n in found))
+    content = kit_env(names, waypoints)
+    if content is not None:
+        _write(out / ENV_FILE, content)
+
+
 def _framework_model(result: CrawlResult, model: Any, package: str) -> Any:
     """The Page-Object framework model, for the generation report — None if it cannot be
     built (the targets already reported that failure)."""
@@ -241,6 +254,7 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
                     break
         except ImportError:
             pass
+    _write_kit_env(out, rendered, [*(config.get("waypoints") or []), *(getattr(result, "auth_sequence", None) or [])])
 
     # API tests from network traffic captured during the same session (a proxy
     # HAR — mitmproxy/Charles). The crawl produces the UI tests; the capture adds
@@ -926,6 +940,16 @@ def build_cross_platform_kit(
         written.append(target)
         rendered[target] = files
     _write(out / "generation-report.md", generation_report(fm, errors))
+    # The README below names the sign-in variables the merged tests read: their values, in .env.
+    _write_kit_env(
+        out,
+        rendered,
+        [
+            w
+            for r, c in results.values()
+            for w in [*(c.get("waypoints") or []), *(getattr(r, "auth_sequence", None) or [])]
+        ],
+    )
 
     # The tests are merged here, so this is where each platform's defects meet their tests.
     defects = [

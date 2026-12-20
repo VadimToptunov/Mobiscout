@@ -1,8 +1,10 @@
 """
-The sign-in a crawl used, kept out of the kit it builds.
+The sign-in a crawl used: in the kit's ``.env``, and nowhere else in the kit it builds.
 
-Kits are committed, and a crawl that signed in met its credentials in three places: typed into
-the sign-in form (the tests read them from the environment instead, see
+The values are a test account's, and the kit should run as generated, so they are written to
+one file at the kit's root, ``.env`` (:func:`kit_env`), which the tests read when the variable
+is not set in the environment. Everywhere else a crawl that signed in met them is kept clean:
+typed into the sign-in form (the tests name the variable instead, see
 :func:`framework.crawler.to_codegen.waypoints_to_steps`), shown back on screen ("Signed in as
 qa-user", a remembered username), and in the captured network traffic (the sign-in request's
 body). This module removes the last two before anything is written.
@@ -19,7 +21,7 @@ import re
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Sequence
 from urllib.parse import quote, quote_plus
 
 from framework.crawler.models import CrawlElement, CrawlResult
@@ -40,6 +42,36 @@ def credential_values(waypoints: Optional[List[Any]]) -> Dict[str, str]:
         elif action == "totp" and data.get("secret"):
             found[str(data["secret"])] = OTP_SECRET_ENV
     return found
+
+
+# The file at a kit's root that holds the sign-in values its tests read (see kit_env).
+ENV_FILE = ".env"
+
+
+def _env_value(value: str) -> str:
+    """``value`` quoted for a ``.env`` line that the kits' readers and a POSIX shell (``. ./.env``)
+    both read back as ``value``: literal in single quotes, or — when it holds a single quote — in
+    double quotes with ``\\ " $ ` `` escaped. (A line break, absurd in a credential, is written
+    ``\\n``, which only the kits' readers turn back into one.)"""
+    if "'" not in value and "\n" not in value and "\r" not in value:
+        return f"'{value}'"
+    escaped = "".join("\\" + c if c in '\\"$`' else c for c in value).replace("\n", "\\n").replace("\r", "")
+    return f'"{escaped}"'
+
+
+def kit_env(names: Sequence[str], waypoints: Optional[List[Any]]) -> Optional[str]:
+    """The kit's ``.env``: each of ``names`` — the variables its tests read — with the value the
+    crawl signed in with (from its gate ``waypoints``), in that order. None when no name has a
+    value (no sign-in, or tests that do not reproduce it): the kit then gets no ``.env``."""
+    values = {name: value for value, name in credential_values(waypoints).items()}
+    lines = [f"{name}={_env_value(values[name])}" for name in names if name in values]
+    if not lines:
+        return None
+    header = [
+        "# The sign-in the crawl used, for the kit's tests (a test account). A variable set in the",
+        "# environment wins over the value here. Edit a value here to sign in as another account.",
+    ]
+    return "\n".join([*header, *lines]) + "\n"
 
 
 def _pattern(forms: List[str]) -> "re.Pattern[str]":

@@ -604,16 +604,16 @@ def _device_lines(platforms: Sequence[str], udid: Optional[str]) -> List[str]:
 
 
 def _credential_lines(credentials: Dict[str, List[str]]) -> List[str]:
-    """The sign-in the crawl passed, as the variables to set — never the values, which the kit
-    does not hold."""
+    """The sign-in the crawl passed: the variables, and that their values are in the kit's
+    ``.env`` — never the values themselves."""
     names = list(dict.fromkeys(name for found in credentials.values() for name in found))
     if not names:
         return []
     listed = " and ".join(", ".join(f"`{n}`" for n in names).rsplit(", ", 1))
     lines = [
-        f"- The sign-in the crawl passed: set {listed} to the test account's "
-        f"value{'s' if len(names) > 1 else ''}. The kit does not store "
-        f"{'them' if len(names) > 1 else 'it'}: a test that signs in fails, naming the variable, when it is not set."
+        f"- The sign-in the crawl passed is in the kit's `.env`: {listed} (a test account). A test that "
+        "signs in reads each variable from the environment when it is set there, else from `.env`, and "
+        "fails naming the variable when it is in neither. Edit `.env` to sign in as another account."
     ]
     if _OTP_SECRET in names:
         lines.append(
@@ -623,6 +623,11 @@ def _credential_lines(credentials: Dict[str, List[str]]) -> List[str]:
     return lines
 
 
+# Maestro and Espresso read neither the environment nor `.env` on their own: this loads the
+# kit's `.env` into the shell, for the command that passes each value on.
+_LOAD_ENV = "set -a; . ./.env; set +a"
+
+
 def _folders(targets: Sequence[str]) -> str:
     """Targets as their folders: "`a/`, `b/`"."""
     return ", ".join(f"`{t}/`" for t in targets)
@@ -630,24 +635,37 @@ def _folders(targets: Sequence[str]) -> str:
 
 def _target_commands(target: str, framework: bool, defect_count: int, credentials: Sequence[str] = ()) -> List[str]:
     """How to run one target: its folder, setup, and the suite with and without defect tests.
-    ``credentials``: the sign-in variables its tests read, for the runners that do not read the
-    environment themselves (Maestro takes them as ``-e``, Espresso as instrumentation arguments)."""
+    ``credentials``: the sign-in variables its tests read, for the runners that read neither the
+    environment nor ``.env`` themselves (Maestro takes them as ``-e``, Espresso as instrumentation
+    arguments) and for the flat tests copied out of the kit (which take its ``.env`` along)."""
     lines = [f"### `{target}/`", ""]
     run = _FRAMEWORK_RUN.get(target) if framework else None
     if run is None:
         if target == "kotlin_espresso":
             note = _ESPRESSO_NOTE.format(target=target)
             if credentials:
-                args = " ".join(f"-Pandroid.testInstrumentationRunnerArguments.{n}=..." for n in credentials)
-                note += f" Pass the sign-in values as instrumentation arguments: `{args}`."
+                args = " ".join(f'-Pandroid.testInstrumentationRunnerArguments.{n}="${n}"' for n in credentials)
+                note += (
+                    " The tests run on the device, which cannot read the kit's `.env`: pass its sign-in values "
+                    f"as instrumentation arguments. Load them in the kit folder (`{_LOAD_ENV}`), then run "
+                    f"`./gradlew connectedAndroidTest {args}` from that shell."
+                )
             return lines + [note, ""]
         command = _FLAT_RUN.get(target)
         if command is None:
-            return lines + [_FLAT_NOTE.format(target=target), ""]
+            note = _FLAT_NOTE.format(target=target)
+            if credentials:  # the tests look for .env above them, or above the directory they run in
+                note += " Their sign-in values are in the kit's `.env`: copy it to that project's root too."
+            return lines + [note, ""]
         passed = [n for n in credentials if n != _OTP_SECRET]
+        commands = [command.format(target=target)]
         if target == "maestro" and passed:
-            command = command.replace("maestro test", "maestro test " + " ".join(f'-e {n}="${n}"' for n in passed), 1)
-        lines += ["```bash", command.format(target=target), "```", ""]
+            flags = " ".join(f'-e {n}="${n}"' for n in passed)
+            commands = [
+                f"{_LOAD_ENV}   # the sign-in from the kit's .env (skip it to pass your own variables)",
+                commands[0].replace("maestro test", f"maestro test {flags}", 1),
+            ]
+        lines += ["```bash", *commands, "```", ""]
         if target == "maestro" and _OTP_SECRET in credentials:
             lines += ["Maestro cannot compute the one-time code: its flows behind it stop at the code screen.", ""]
         return lines
