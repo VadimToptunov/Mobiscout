@@ -146,13 +146,15 @@ ADVANCED_SECRET_SPECS: List[Tuple[str, str, str, float]] = [
         "CRITICAL",
         4.5,
     ),
-    # Google
-    ("Google API Key", GOOGLE_API_KEY, "HIGH", 4.0),
+    # Google. Google/Firebase API keys (AIza...) are designed to ship inside apps and are protected
+    # by API-key restrictions, not secrecy: low (the scanner explains why). One spec per key
+    # format, so an AIza key is one finding (the old "Google Maps API Key" spec duplicated it).
+    ("Google API Key", GOOGLE_API_KEY, "LOW", 4.0),
     ("Google OAuth Client ID", r"[0-9]+-[a-z0-9_]{32}\.apps\.googleusercontent\.com", "MEDIUM", 3.5),
     (
         "Firebase API Key",
         r'(?:firebase|FIREBASE)[_\-]?(?:API)?[_\-]?KEY["\'\s:=]+[A-Za-z0-9\-_]{39}',
-        "HIGH",
+        "LOW",
         4.0,
     ),
     # GitHub
@@ -191,7 +193,6 @@ ADVANCED_SECRET_SPECS: List[Tuple[str, str, str, float]] = [
     # JWT
     ("JWT Token", JWT, "MEDIUM", 4.0),
     # Mobile-specific
-    ("Google Maps API Key", r"AIza[0-9A-Za-z\\-_]{35}", "MEDIUM", 4.0),
     ("Facebook App Secret", r'(?:facebook|fb)[_\-]?(?:app)?[_\-]?secret["\'\s:=]+[a-f0-9]{32}', "HIGH", 4.0),
 ]
 
@@ -230,6 +231,27 @@ STRUCTURAL_FP_PATTERNS = [
     re.compile(r"\$\{[^}]+\}"),  # Variable substitution
     re.compile(r"%[sd]"),  # Format strings
 ]
+
+
+# A value that NAMES a stored setting rather than being key material: lowercase words joined by
+# "." "_" "-" ("user_password_pref", "chaosbank.session.token") or a letters-only camelCase
+# identifier ("authTokenPref"). `PASSWORD_KEY = "user_password_pref"` is a preference-key
+# constant, not a hardcoded password: such a match is reported at low, "possible".
+_KEY_NAME = re.compile(r"[a-z]+\d*(?:[._-][a-z]+\d*)+|[a-z]+(?:[A-Z][a-z]+)+")
+# The quoted value assigned in a match or line: `NAME = "value"` / `name: "value"` (a secret
+# pattern's match may stop before the closing quote).
+_ASSIGNED_VALUE = re.compile(r"[=:]\s*[\"']([^\"']+)")
+
+
+def looks_like_key_name(value: str) -> bool:
+    """Whether ``value`` reads as the name of a stored setting, not as a secret."""
+    return bool(_KEY_NAME.fullmatch(value))
+
+
+def assigned_value(text: str) -> str:
+    """The first quoted value assigned in ``text`` (``""`` when there is none)."""
+    m = _ASSIGNED_VALUE.search(text)
+    return m.group(1) if m else ""
 
 
 def is_placeholder_value(value: str) -> bool:

@@ -51,6 +51,15 @@ _LANGUAGE_EXTENSIONS = {
     "swift": {".swift", ".m", ".h", ".plist"},
     "javascript": {".js", ".ts"},
 }
+# SARIF ``properties.security-severity`` from our severity scale, on GitHub code scanning's
+# CVSS-like bands (>= 9.0 critical, 7.0-8.9 high, 4.0-6.9 medium, 0.1-3.9 low).
+_SECURITY_SEVERITY = {
+    Severity.CRITICAL: "9.5",
+    Severity.HIGH: "8.0",
+    Severity.MEDIUM: "5.5",
+    Severity.LOW: "3.0",
+    Severity.INFO: "0.0",
+}
 # App binaries are zip archives of compiled code: SAST over them as text analyzes nothing.
 _BINARY_SUFFIXES = {".apk", ".aab", ".ipa"}
 
@@ -96,21 +105,33 @@ class SASTAnalyzer:
     def _taint_findings(self, file_path: Path) -> List[SASTFinding]:
         """Taint-flow findings for one file, typed by the flow's vulnerability class."""
         findings: List[SASTFinding] = []
+        # Python flows are traced through the AST. Any other language gets a file-wide substring
+        # heuristic (a name assigned near "getText()" and later named on a "Log.d(" line), which
+        # is not a traced flow: at most low, "possible".
+        heuristic = file_path.suffix.lower() != ".py"
         for flow in self.taint_analyzer.analyze_file(file_path):
             # Severity and CWE must reflect the actual vulnerability type of the flow
             # (SQLi -> CWE-89, command injection -> CWE-78, ...) rather than a blanket
             # HIGH / CWE-20 for every taint finding.
             severity, cwe_id = default_severity_and_cwe(flow.vulnerability_type)
+            description = f"User-controlled data flows from {flow.source.name} to {flow.sink.name}"
+            if heuristic:
+                severity = Severity.LOW
+                description = (
+                    f"Possible flow from {flow.source.name} to {flow.sink.name} "
+                    "(a line-based guess for non-Python code, not a traced data flow)"
+                )
             findings.append(
                 SASTFinding(
                     vulnerability_type=flow.vulnerability_type,
                     severity=severity,
-                    title=f"Tainted data flow to {flow.sink.sink_type}",
-                    description=f"User-controlled data flows from {flow.source.name} to {flow.sink.name}",
+                    title=f"{'Possible tainted' if heuristic else 'Tainted'} data flow to {flow.sink.sink_type}",
+                    description=description,
                     file_path=str(file_path),
                     line_number=flow.sink.line_number,
                     taint_flow=flow,
                     cwe_id=cwe_id,
+                    metadata={"confidence": "possible"} if heuristic else {},
                 )
             )
         return findings
@@ -259,7 +280,12 @@ class SASTAnalyzer:
         results = []
 
         for finding in findings:
+            # Code scanning reads security-severity from the RULE, so one rule holds one severity:
+            # a finding below or above its type's default (a "possible" low hardcoded key, an
+            # eval() critical) gets its own "<type>/<severity>" rule.
             rule_id = finding.vulnerability_type.value
+            if finding.severity != default_severity_and_cwe(finding.vulnerability_type)[0]:
+                rule_id = f"{rule_id}/{finding.severity.value}"
 
             if rule_id not in rules:
                 rules[rule_id] = {
@@ -271,7 +297,7 @@ class SASTAnalyzer:
                         "level": "error" if finding.severity in [Severity.CRITICAL, Severity.HIGH] else "warning"
                     },
                     "properties": {
-                        "security-severity": str(finding.cvss_score or 7.0),
+                        "security-severity": _SECURITY_SEVERITY[finding.severity],
                     },
                 }
 
