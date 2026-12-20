@@ -525,7 +525,8 @@ _LEDGER_TEXT = {
     ),
     "unreadable_screen": (
         "**{what}**{on} opens a screen the device returned nothing for, so nothing on it or behind it " "was explored.",
-        "Crawl again; if it repeats, the screen likely never stops moving (a live chart, a video, an "
+        "Crawl again: the device may have stalled (an emulator on a busy host stops answering for a "
+        "while). If it repeats, the screen likely never stops moving (a live chart, a video, an "
         "animation), and the device cannot read it while it does.",
     ),
     "depth_limit": (

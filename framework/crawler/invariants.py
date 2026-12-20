@@ -10,7 +10,10 @@ derived with no extra crawling.
 The graph holds forward taps only. The ways back the crawl saw — a plain Back
 (``CrawlResult.back_returns``) or a modal dismissed by its Cancel/Close control
 (``CrawlResult.returns_by_dismiss``) — are passed in as ``returns``, so a leaf the user
-leaves by Back is neither a trap nor one-way.
+leaves by Back is neither a trap nor one-way. A screen with a tap the device did not answer
+(an ``unreadable_screen`` line in ``CrawlResult.not_explored``: it stalled, a null root, a
+timeout) has a way forward the crawl could not read, so it is not called a trap either: pass
+those screens' fingerprints as ``unanswered``.
 
     for v in check_invariants(graph, result.back_returns + result.returns_by_dismiss):
         print(v.severity, v.message)
@@ -66,9 +69,12 @@ def _can_reach_entry(graph: InteractionGraph, back: List[Tuple[int, int]]) -> Se
     return reachable
 
 
-def check_invariants(graph: InteractionGraph, returns: Iterable[Tuple[str, str]] = ()) -> List[Invariant]:
+def check_invariants(
+    graph: InteractionGraph, returns: Iterable[Tuple[str, str]] = (), unanswered: Iterable[str] = ()
+) -> List[Invariant]:
     """Structural problems in the crawled navigation graph. ``returns`` are the ways back
-    the crawl observed, as (child_fp, parent_fp) pairs (see the module docstring)."""
+    the crawl observed, as (child_fp, parent_fp) pairs; ``unanswered`` the fingerprints of
+    screens with a tap the device did not answer (see the module docstring)."""
     out: List[Invariant] = []
     if not graph.nodes or graph.entry is None:
         return out
@@ -87,7 +93,10 @@ def check_invariants(graph: InteractionGraph, returns: Iterable[Tuple[str, str]]
 
     # A leaf the crawl left by Back (or by dismissing it) has a way out: not a trap.
     left_by_back = {src for src, _ in back}
-    dead_ends = [n for n in graph.dead_ends() if n not in left_by_back]
+    # Nor is one with a tap the device did not answer: the crawl could not read where it went.
+    unread = set(unanswered)
+    unanswered_ids = {n.id for n in graph.nodes if n.fingerprint in unread}
+    dead_ends = [n for n in graph.dead_ends() if n not in left_by_back and n not in unanswered_ids]
     if dead_ends:
         out.append(
             Invariant(
@@ -120,10 +129,12 @@ def _fmt(ids: List[int]) -> str:
     return ", ".join(f"screen {i}" for i in ids)
 
 
-def invariants_markdown(graph: InteractionGraph, returns: Iterable[Tuple[str, str]] = ()) -> str:
+def invariants_markdown(
+    graph: InteractionGraph, returns: Iterable[Tuple[str, str]] = (), unanswered: Iterable[str] = ()
+) -> str:
     """A tester-facing report of structural findings. With none it says what was checked,
     over which screens — not that the app is fine: screens the crawl never saw are not in it."""
-    violations = check_invariants(graph, returns)
+    violations = check_invariants(graph, returns, unanswered)
     out = ["# Structural invariants", ""]
     if not violations:
         if not graph.nodes or graph.entry is None:
