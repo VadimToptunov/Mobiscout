@@ -12,6 +12,7 @@ from framework.security.sast.base import (
     Severity,
     SASTFinding,
     SASTResult,
+    VulnerabilityType,
     default_severity_and_cwe,
 )
 
@@ -86,6 +87,84 @@ def _language_accepts(path: Path, language: str) -> bool:
     return path.suffix.lower() in _LANGUAGE_EXTENSIONS[language]
 
 
+_SEVERITY_RANK = {Severity.INFO: 0, Severity.LOW: 1, Severity.MEDIUM: 2, Severity.HIGH: 3, Severity.CRITICAL: 4}
+# A mobile project is one with app sources or an app manifest.
+_MOBILE_SUFFIXES = {".java", ".kt", ".swift", ".m", ".dart"}
+# Folders that hold a mobile project's build / CI scripts (AntennaPod ``scripts/``, NetNewsWire
+# ``buildscripts/``, Wonderous ``py/``). Python elsewhere may be the app itself (Kivy /
+# python-for-android ``main.py``, Chaquopy ``src/main/python``) or a backend in the same repo.
+_TOOLING_DIRS = frozenset(
+    {"scripts", "script", "buildscripts", "build-scripts", "tools", "tooling", "ci", "py", "fastlane", "buildSrc"}
+    | {"build-logic", "gradle", ".github", ".circleci"}
+)
+_TOOLING_NOTE = (
+    " (in build tooling: a Python script of a mobile app runs on a developer or CI machine, it is not "
+    "shipped in the app)"
+)
+
+
+def _is_mobile_project(paths: List[Path]) -> bool:
+    """Whether the scanned files are a mobile app's: an app manifest or mobile source code."""
+    return any(p.name in _SPECIAL_FILES or p.suffix.lower() in _MOBILE_SUFFIXES for p in paths)
+
+
+def _is_build_tooling(path: Path, root: Path) -> bool:
+    """A Python script in one of a mobile project's build / CI script folders (relative to the
+    scanned ``root``)."""
+    try:
+        folders = path.relative_to(root).parts[:-1]
+    except ValueError:
+        folders = path.parts[:-1]
+    return path.suffix.lower() == ".py" and bool(_TOOLING_DIRS.intersection(folders))
+
+
+def _as_build_tooling(findings: List[SASTFinding]) -> List[SASTFinding]:
+    """Findings in a build/tooling script are at most low: nothing in it reaches the app. A
+    hardcoded secret keeps its severity: committed to the repository, it leaks wherever it runs."""
+    for f in findings:
+        if f.vulnerability_type == VulnerabilityType.HARDCODED_KEY:
+            continue
+        if f.severity in (Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM):
+            f.severity = Severity.LOW
+            f.description += _TOOLING_NOTE
+            f.metadata = {**f.metadata, "scope": "build tooling"}
+    return findings
+
+
+def _one_per_location(findings: List[SASTFinding], config: List[SASTFinding]) -> List[SASTFinding]:
+    """``findings`` plus the manifest / plist analyzer's ``config`` findings, without duplicates.
+    The generic insecure-API rule and the manifest / plist analyzer both report
+    ``usesCleartextTraffic``, ``allowBackup``, ``debuggable`` and ``NSAllowsArbitraryLoads``: the
+    analyzer that parsed the file (and knows the value) keeps it, with the line's code. A traced
+    taint flow and the API rule on its sink line (one ``os.system``) are one issue: the more
+    severe stays (the flow, with its trace, on a tie). So does one of two identical findings (same line, type and title). Other
+    findings of one type on one line are different issues (``"DES/ECB/..."`` is DES and ECB)."""
+    covered = {(f.line_number, f.vulnerability_type): f for f in config}
+    kept: List[SASTFinding] = []
+    seen = set()
+    for f in findings:
+        key = (f.line_number, f.vulnerability_type)
+        twin = covered.get(key)
+        if twin is not None:
+            twin.code_snippet = twin.code_snippet or f.code_snippet
+        elif (key, f.title) not in seen:
+            seen.add((key, f.title))
+            kept.append(f)
+    rules: Dict[tuple, SASTFinding] = {}
+    for f in kept:
+        key = (f.line_number, f.vulnerability_type)
+        if f.taint_flow is None and (
+            key not in rules or _SEVERITY_RANK[f.severity] > _SEVERITY_RANK[rules[key].severity]
+        ):
+            rules[key] = f
+    dropped = set()
+    for flow in (f for f in kept if f.taint_flow is not None):
+        rule = rules.get((flow.line_number, flow.vulnerability_type))
+        if rule is not None:
+            dropped.add(id(rule) if _SEVERITY_RANK[flow.severity] >= _SEVERITY_RANK[rule.severity] else id(flow))
+    return [f for f in kept if id(f) not in dropped] + config
+
+
 def _group_by_path(findings: List[SASTFinding]) -> Dict[str, List[SASTFinding]]:
     """Index findings by their file_path, preserving each file's finding order."""
     out: Dict[str, List[SASTFinding]] = defaultdict(list)
@@ -155,14 +234,16 @@ class SASTAnalyzer:
         if enable_crypto:
             findings.extend(self.crypto_analyzer.analyze(file_path))
         findings.extend(self.api_analyzer.analyze(file_path))
+        return _one_per_location(findings, self._config_findings(file_path))
 
-        # Android manifest / iOS plist
+    def _config_findings(self, file_path: Path, root: Optional[Path] = None) -> List[SASTFinding]:
+        """The Android manifest / iOS Info.plist analyzer's findings for ``file_path`` (scanned
+        from ``root``)."""
         if file_path.name == "AndroidManifest.xml":
-            findings.extend(self.android_analyzer.analyze(file_path))
+            return self.android_analyzer.analyze(file_path, root)
         if file_path.name == "Info.plist":
-            findings.extend(self.ios_analyzer.analyze(file_path))
-
-        return findings
+            return self.ios_analyzer.analyze(file_path)
+        return []
 
     @staticmethod
     def _walk(directory: Path, recursive: bool, exclude_patterns: Optional[List[str]]) -> List[Path]:
@@ -226,18 +307,17 @@ class SASTAnalyzer:
         crypto_by = _group_by_path(self.crypto_analyzer.analyze_files(scan_input, root)) if enable_crypto else {}
         api_by = _group_by_path(self.api_analyzer.analyze_files(scan_input))
 
+        mobile = _is_mobile_project(file_paths)
         findings: List[SASTFinding] = []
         for path, content in loaded:
-            if enable_taint:
-                findings.extend(self._taint_findings(path))
+            file_findings = self._taint_findings(path) if enable_taint else []
             if path.suffix.lower() == ".py":
-                findings.extend(self.control_flow_analyzer.analyze_python(path))
-            findings.extend(crypto_by.get(str(path), []))
-            findings.extend(api_by.get(str(path), []))
-            if path.name == "AndroidManifest.xml":
-                findings.extend(self.android_analyzer.analyze(path))
-            if path.name == "Info.plist":
-                findings.extend(self.ios_analyzer.analyze(path))
+                file_findings.extend(self.control_flow_analyzer.analyze_python(path))
+            file_findings.extend(crypto_by.get(str(path), []))
+            file_findings.extend(api_by.get(str(path), []))
+            file_findings = _one_per_location(file_findings, self._config_findings(path, root))
+            tooling = mobile and _is_build_tooling(path, root)
+            findings.extend(_as_build_tooling(file_findings) if tooling else file_findings)
         return findings
 
     def get_summary(self, findings: List[SASTFinding]) -> Dict[str, Any]:

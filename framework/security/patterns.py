@@ -274,7 +274,7 @@ _CREDENTIAL_KEY_WORDS = {"api", "access", "client", "app", "master"}
 _WORDS_NAME = re.compile(r"[a-z][a-z0-9]*(?:[._-][a-z][a-z0-9]*)+")
 
 
-def _words(name: str) -> List[str]:
+def identifier_words(name: str) -> List[str]:
     """``name`` split into lowercase words (snake, kebab, dotted and camelCase)."""
     return [w.lower() for w in _IDENTIFIER_WORD.findall(name)]
 
@@ -288,7 +288,7 @@ def assignment(text: str) -> Tuple[str, str]:
 def names_a_setting(text: str) -> bool:
     """Whether the assignment in ``text`` is a constant naming a stored setting (see above)."""
     identifier, value = assignment(text)
-    words = _words(identifier)
+    words = identifier_words(identifier)
     if not words or not _NAME_SHAPED.fullmatch(value):
         return False
     if words[0] in _PREF_WORDS or words[-1] in _PREF_WORDS:
@@ -299,7 +299,7 @@ def names_a_setting(text: str) -> bool:
         return True
     stated = words[1:] if words[0] in _NAME_PREFIXES else words
     unsuffixed = stated[:-1] if len(stated) > 1 and stated[-1] == "key" else stated
-    if _words(value) in (words, stated, unsuffixed):
+    if identifier_words(value) in (words, stated, unsuffixed):
         return True
     return identifier.isupper() and words == ["key"] and value.count(".") >= 2
 
@@ -418,13 +418,13 @@ def names_a_secret(identifier: str) -> bool:
     """Whether ``identifier`` names a secret (``aesKey``, ``clientSecret``, ``PASSWORD_KEY``), not
     just any key (``statusKey``, ``iosKey``)."""
     lowered = identifier.lower()
-    return any(w in lowered for w in _SECRET_WORDS) or bool(_SHORT_SECRET_WORDS & set(_words(identifier)))
+    return any(w in lowered for w in _SECRET_WORDS) or bool(_SHORT_SECRET_WORDS & set(identifier_words(identifier)))
 
 
 def names_key_material(identifier: str) -> bool:
     """Whether a "...key" ``identifier`` names key material (``aesKey``, ``signingKey``, ``apiKey``,
     ``clientKey``), not a stored setting (``onboardingSeenKey``, ``themeModeKey``)."""
-    return names_a_secret(identifier) or bool(_CREDENTIAL_KEY_WORDS & set(_words(identifier)))
+    return names_a_secret(identifier) or bool(_CREDENTIAL_KEY_WORDS & set(identifier_words(identifier)))
 
 
 def assignments(text: str) -> List[Tuple[str, str]]:
