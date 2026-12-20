@@ -65,12 +65,13 @@ def test_pinning_missing_path_exits_one(runner, tmp_path):
     assert result.exit_code == 1
 
 
-def test_pinning_missing_reports_gap_and_exits_one(runner, tmp_path):
+def test_pinning_missing_is_an_info_note_and_exits_zero(runner, tmp_path):
+    # Pinning is extra hardening: none found is reported as a note, not a failed (HIGH) check.
     src = _project(tmp_path, {"App.kt": "class App {}\n"})
     result = runner.invoke(security, ["pinning", src, "-p", "android"])
     _no_crash(result)
-    assert result.exit_code == 1
-    assert "No Certificate Pinning" in result.output
+    assert result.exit_code == 0
+    assert "No certificate pinning found" in result.output
 
 
 def test_pinning_present_is_clean(runner, tmp_path):

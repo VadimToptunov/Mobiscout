@@ -130,7 +130,8 @@ def pinning(app_path: Path, platform: str) -> None:
         console.print(f"  [dim]Recommendation:[/dim] {finding.remediation}")
         console.print()
 
-    raise SystemExit(1)
+    # "No pinning found" is an INFO note (pinning is extra hardening), not a failed check.
+    raise SystemExit(1 if any(f.risk_level != RiskLevel.INFO for f in findings) else 0)
 
 
 @security.command()
