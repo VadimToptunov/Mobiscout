@@ -150,7 +150,7 @@ class MTRToolWindow(private val project: Project) : Disposable {
         // actions enable/disable themselves via update() off `daemonRunning`.
         val group = DefaultActionGroup().apply {
             // The primary action is the one registered in plugin.xml (also under Tools ▸
-            // Mobiscout Framework) — add that instance so the toolbar and the menu are the
+            // Mobiscout) — add that instance so the toolbar and the menu are the
             // same action, with its registered text/icon, instead of a forwarder.
             ActionManager.getInstance().getAction("MTR.GenerateKit")?.let { add(it) }
             add(Separator.getInstance())

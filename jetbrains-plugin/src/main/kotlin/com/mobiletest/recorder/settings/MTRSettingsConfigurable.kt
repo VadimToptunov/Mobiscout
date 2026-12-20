@@ -9,6 +9,7 @@ import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBTextField
 import com.intellij.util.ui.FormBuilder
+import com.mobiletest.recorder.ui.GenerateKitDialog
 import java.awt.BorderLayout
 import java.awt.FlowLayout
 import javax.swing.ButtonGroup
@@ -32,8 +33,13 @@ class MTRSettingsConfigurable : Configurable {
     // Defaults for the Generate dialog. Only the values that dialog can actually select:
     // Swift and Go have no codegen target and BOTH has no platform entry, so picking one
     // used to fall back to Python/Android with no hint the setting did nothing.
-    private val platformCombo = ComboBox(PLATFORMS)
-    private val languageCombo = ComboBox(LANGUAGES)
+    // Shown by display label (iOS, C#), not the raw enum constant (IOS, CSHARP).
+    private val platformCombo = ComboBox(PLATFORMS).apply {
+        renderer = GenerateKitDialog.labelRenderer { it.name.lowercase() }
+    }
+    private val languageCombo = ComboBox(LANGUAGES).apply {
+        renderer = GenerateKitDialog.labelRenderer { it.name.lowercase() }
+    }
     private val createNewFrameworkRadio = JRadioButton("Create a new test framework")
     private val useExistingFrameworkRadio = JRadioButton("Integrate with an existing framework")
     private val existingFrameworkPathField = TextFieldWithBrowseButton()
@@ -43,7 +49,8 @@ class MTRSettingsConfigurable : Configurable {
     private val defaultSimulatorField = JBTextField()
 
     // Engine.
-    private val daemonAutoStartCheckbox = JBCheckBox("Start the engine when the IDE opens")
+    // The engine auto-starts when the tool window opens (MTRToolWindow), not when the IDE does.
+    private val daemonAutoStartCheckbox = JBCheckBox("Start the engine when the Mobiscout tool window opens")
 
     override fun getDisplayName(): String = "Mobiscout"
 
@@ -121,7 +128,10 @@ class MTRSettingsConfigurable : Configurable {
         // offer; selecting an absent item is a no-op that would leave the page showing
         // something other than what's stored, so fall back to the default explicitly.
         platformCombo.selectedItem = s.targetPlatform.takeIf { it in PLATFORMS } ?: MTRSettings.Platform.ANDROID
-        languageCombo.selectedItem = s.preferredLanguage.takeIf { it in LANGUAGES } ?: MTRSettings.Language.PYTHON
+        // TYPESCRIPT is shown as JavaScript, the target the Generate dialog maps it to.
+        languageCombo.selectedItem = s.preferredLanguage.takeIf { it in LANGUAGES }
+            ?: if (s.preferredLanguage == MTRSettings.Language.TYPESCRIPT) MTRSettings.Language.JAVASCRIPT
+            else MTRSettings.Language.PYTHON
         createNewFrameworkRadio.isSelected = s.createNewFramework
         useExistingFrameworkRadio.isSelected = !s.createNewFramework
         existingFrameworkPathField.text = s.existingFrameworkPath
@@ -137,11 +147,13 @@ class MTRSettingsConfigurable : Configurable {
         // these are the ones the UI offers.
         private val PLATFORMS = arrayOf(MTRSettings.Platform.ANDROID, MTRSettings.Platform.IOS)
         private val LANGUAGES = arrayOf(
+            MTRSettings.Language.AUTO,
             MTRSettings.Language.PYTHON,
             MTRSettings.Language.JAVA,
             MTRSettings.Language.KOTLIN,
             MTRSettings.Language.JAVASCRIPT,
-            MTRSettings.Language.TYPESCRIPT,
+            MTRSettings.Language.CSHARP,
+            MTRSettings.Language.MAESTRO,
         )
     }
 }
