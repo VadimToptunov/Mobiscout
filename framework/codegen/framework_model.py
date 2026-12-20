@@ -33,6 +33,8 @@ from framework.crawler.to_codegen import (
     _looks_verbose,
     _own,
     _owned,
+    _root_title,
+    _screen_root,
     _screen_title,
     selector_for,
 )
@@ -72,6 +74,9 @@ class PageDef:
     queries: Set[Tuple[str, str]] = field(default_factory=set)
     # Cross-platform kit: the identity element on each platform that has this page.
     identities: Dict[str, Optional[str]] = field(default_factory=dict)
+    # The screen's own root id when it names the screen (``markets.root``): the app has the
+    # hook, so a page Mobiscout still cannot identify is its limitation, not the app's.
+    root_id: str = ""
 
     @property
     def class_name(self) -> str:
@@ -274,7 +279,9 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
             candidate, n = f"{stem}{n}", n + 1
         stem = candidate
         stems.append(stem)
-        page = PageDef(name=stem, title=title, elements=elements, fingerprint=fp)
+        root = _screen_root(owned, chrome)
+        root_id = root.resource_id if root is not None and _root_title(owned, chrome) else ""
+        page = PageDef(name=stem, title=title, elements=elements, fingerprint=fp, root_id=root_id)
         pages.append(page)
         by_fp[fp] = page
 
@@ -371,8 +378,14 @@ def _navigation_scenarios(pages: List[PageDef], skipped: List[Scenario]) -> List
             group=dst.name,
         )
         if dst.identity is None:
+            # Advice to add an id only when the screen lacks one: with its own root id the app
+            # already has the hook, and the gap is Mobiscout's.
             sc.calls, sc.skip = [], (
-                f"Nothing on the {dst.title} screen is distinctive enough to prove the tap arrived there; "
+                f"The {dst.title} screen already has its own root id `{dst.root_id}`, but Mobiscout found nothing "
+                "on it that tells it apart from the other screens it mapped, so it cannot prove the tap arrived "
+                "there. This is a Mobiscout limitation, not a missing id in the app."
+                if dst.root_id
+                else f"Nothing on the {dst.title} screen is distinctive enough to prove the tap arrived there; "
                 "give the screen an accessibility id or a unique title."
             )
             skipped.append(sc)

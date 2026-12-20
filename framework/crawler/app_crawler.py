@@ -527,11 +527,15 @@ class AppCrawler:
         return self._current_fp() == parent_fp
 
     def _note_back(self, result: CrawlResult, child_fp: str, parent_fp: str, returned: bool) -> None:
-        """Record that a plain Back returned from ``child_fp`` to ``parent_fp`` (not a modal
-        dismissed by its Close button or a swipe) — observed behaviour a test can pin."""
+        """Record how the crawl got from ``child_fp`` back to ``parent_fp``: a plain Back in
+        ``back_returns`` (observed behaviour a test can pin), a modal dismissed by its Close
+        button or a swipe in ``returns_by_dismiss`` (a way back, not a Back test)."""
+        if not returned or not parent_fp or child_fp == parent_fp:
+            return
         pair = (child_fp, parent_fp)
-        if returned and self._plain_back and child_fp != parent_fp and pair not in result.back_returns:
-            result.back_returns.append(pair)
+        returns = result.back_returns if self._plain_back else result.returns_by_dismiss
+        if pair not in returns:
+            returns.append(pair)
 
     @staticmethod
     def _screen_bottom(screen: CrawlScreen) -> int:

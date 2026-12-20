@@ -110,9 +110,10 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
     # Structural findings read off the graph (unreachable / dead-end / no-return).
     from framework.crawler.invariants import check_invariants, invariants_markdown
 
-    _write(out / "invariants.md", invariants_markdown(graph))
+    returns = [*result.back_returns, *result.returns_by_dismiss]  # the ways back the crawl saw
+    _write(out / "invariants.md", invariants_markdown(graph, returns))
     _write(out / "defects.md", findings_markdown(result, package))
-    invariant_count = len(check_invariants(graph))
+    invariant_count = len(check_invariants(graph, returns))
 
     model = build_test_model(
         result,
@@ -259,10 +260,13 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
         mocks = emit_mock_from_har(har, out)
     # Deeplinks the app declares — listed in the kit so a tester knows the
     # shortcuts into deep screens (the crawl also seeds from them, see _seed_deeplinks).
-    from framework.crawler.deeplinks import deeplinks_markdown, extract_deeplinks
+    from framework.crawler.deeplinks import deeplinks_markdown, extract_deeplinks_checked
 
-    deeplinks = extract_deeplinks(config)
-    _write(out / "deeplinks.md", deeplinks_markdown(deeplinks, package))
+    deeplinks, deeplinks_read = extract_deeplinks_checked(config)
+    _write(
+        out / "deeplinks.md",
+        deeplinks_markdown(deeplinks, package, deeplinks_read, config.get("platform", "android")),
+    )
 
     # The kit explains itself: defects.json (each defect with the test reproducing it) and a
     # README with what was found, how to run each target, and the graph. Written last, so it

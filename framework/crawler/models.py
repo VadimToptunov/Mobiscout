@@ -210,3 +210,8 @@ class CrawlResult:
     # observed behaviour a generated test can pin. Kept apart from ``transitions`` so the
     # graph (dead ends, depth) still describes forward navigation only.
     back_returns: List[Tuple[str, str]] = field(default_factory=list)
+    # (child_fp, parent_fp) pairs the crawl left only by dismissing the child — its
+    # Close/Cancel/Done control or a swipe-down, where Back alone did not return (a modal
+    # sheet). Not a Back test codegen can pin, but a way back the user has, which the
+    # structural invariants must count before calling a screen one-way.
+    returns_by_dismiss: List[Tuple[str, str]] = field(default_factory=list)
