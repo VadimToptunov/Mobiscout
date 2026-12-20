@@ -14,10 +14,12 @@ it favours the common Gradle/Xcode layouts and does not shell out to the build t
 
 from __future__ import annotations
 
+import itertools
+import json
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 _ANDROID_NS = "http://schemas.android.com/apk/res/android"
 # Dirs that never hold source we care about — skip them so a huge build/ or node_modules
@@ -29,8 +31,20 @@ def _under_skipped(path: Path, root: Path) -> bool:
     return any(part in _SKIP_DIRS for part in path.relative_to(root).parts[:-1])
 
 
-def _android_application_id(module_dir: Path) -> Optional[str]:
-    """The Gradle ``applicationId`` for a module, if a build.gradle(.kts) declares one."""
+# A string literal (kept) or a comment (dropped), so a ``//`` inside a URL survives and a
+# commented-out ``applicationIdSuffix`` is not read.
+_COMMENT_OR_STRING = re.compile(r"""("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|//[^\n]*|/\*.*?\*/""", re.S)
+# A child block's header that names a flavor or build type: Groovy ``free {``, Kotlin DSL
+# ``create("free") {`` / ``getByName("debug") {`` / ``"free" {``.
+_NAMED_HEADER = re.compile(
+    r"""^(?:(?:create|register|maybeCreate|getByName|named)\s*\(\s*["'](\w+)["']\s*\)|["'](\w+)["']|(\w+))$"""
+)
+# Container calls that look like a bare name but configure several flavors in code.
+_NOT_A_NAME = {"all", "configureEach", "each", "forEach", "matching", "whenObjectAdded"}
+
+
+def _gradle_text(module_dir: Path) -> str:
+    """The module's build.gradle(.kts) with comments removed; empty when there is none."""
     for name in ("build.gradle.kts", "build.gradle"):
         gradle = module_dir / name
         if not gradle.is_file():
@@ -39,10 +53,173 @@ def _android_application_id(module_dir: Path) -> Optional[str]:
             text = gradle.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        m = re.search(r"""applicationId\s*=?\s*["']([\w.]+)["']""", text)
-        if m:
-            return m.group(1)
-    return None
+        return _COMMENT_OR_STRING.sub(lambda m: m.group(1) if m.group(1) is not None else " ", text)
+    return ""
+
+
+def _block_body(text: str, open_brace: int) -> str:
+    """The text between the ``{`` at ``open_brace`` and its matching ``}``."""
+    depth = 0
+    for i in range(open_brace, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_brace + 1 : i]
+    return text[open_brace + 1 :]
+
+
+def _named_block(text: str, name: str) -> Optional[str]:
+    """The body of the first ``name { … }`` block, or None."""
+    m = re.search(rf"\b{name}\s*\{{", text)
+    return _block_body(text, m.end() - 1) if m else None
+
+
+def _children(body: str) -> List[Tuple[str, str]]:
+    """The top-level ``header { body }`` blocks of a block body, in order."""
+    out: List[Tuple[str, str]] = []
+    start = i = 0
+    while i < len(body):
+        if body[i] == "{":
+            inner = _block_body(body, i)
+            out.append((body[start:i].strip(), inner))
+            i += len(inner) + 2
+            start = i
+            continue
+        if body[i] in ";\n":
+            start = i + 1
+        i += 1
+    return out
+
+
+def _block_name(header: str) -> Optional[str]:
+    """The flavor/build-type name a child block's header declares; None for code
+    (``list.forEach``, ``create(name)``) whose name only exists when Gradle runs."""
+    m = _NAMED_HEADER.match(header)
+    if not m:
+        return None
+    name = m.group(1) or m.group(2) or m.group(3)
+    return None if name in _NOT_A_NAME else name
+
+
+def _prop(body: str, name: str) -> Optional[str]:
+    """A property set to a plain string literal (Groovy ``name "v"`` or ``name = "v"``,
+    Kotlin ``name = "v"``). A template like ``".$flavor"`` is not a literal: None."""
+    m = re.search(rf"""\b{name}\s*[=(]?\s*["']([\w.]+)["']""", body)
+    return m.group(1) if m else None
+
+
+def _flavor_dimensions(text: str) -> List[str]:
+    """The declared flavor dimensions, in priority order (``flavorDimensions "a", "b"``,
+    ``flavorDimensions += listOf("a", "b")``, ``flavorDimensions.add("a")`` …)."""
+    dims: List[str] = []
+    for line in text.splitlines():
+        if re.search(r"\bflavorDimensions\b", line):
+            dims += [d for d in re.findall(r"""["'](\w+)["']""", line) if d not in dims]
+    return dims
+
+
+def _flavor_combos(
+    flavors: List[Dict[str, Optional[str]]], dimensions: List[str]
+) -> List[List[Dict[str, Optional[str]]]]:
+    """One flavor per dimension, highest-priority dimension first (AGP's variant matrix)."""
+    if len(dimensions) < 2:
+        return [[f] for f in flavors]
+    groups = [[f for f in flavors if f["dimension"] == d] for d in dimensions]
+    if not all(groups):
+        return [[f] for f in flavors]  # flavors not assigned to the dimensions: no matrix to build
+    return [list(combo) for combo in itertools.product(*groups)]
+
+
+def _with_suffixes(app_id: str, *suffixes: Optional[str]) -> str:
+    """``app_id`` plus each non-empty suffix; AGP adds the separating dot when one omits it."""
+    return app_id + "".join(s if s.startswith(".") else "." + s for s in suffixes if s)
+
+
+def _built_debug_outputs(module_dir: Path) -> Dict[str, Tuple[str, str]]:
+    """The debug variants Gradle has built: variant name -> (applicationId, apk path), read
+    from AGP's ``output-metadata.json`` — the package the build really produced."""
+    built: Dict[str, Tuple[str, str]] = {}
+    for meta in sorted((module_dir / "build" / "outputs" / "apk").glob("**/output-metadata.json")):
+        try:
+            data = json.loads(meta.read_text(encoding="utf-8"))
+            variant, app_id = str(data["variantName"]), str(data["applicationId"])
+            apk = meta.parent / str(data["elements"][0]["outputFile"])
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            continue
+        if (variant == "debug" or variant.endswith("Debug")) and apk.is_file():
+            built[variant] = (app_id, str(apk))
+    return built
+
+
+def _debug_apk(module_dir: Path, flavor_dir: str) -> Optional[str]:
+    """A built .apk in the variant's own output dir (``apk/<flavor>/debug/``)."""
+    out = module_dir / "build" / "outputs" / "apk" / flavor_dir / "debug"
+    apks = sorted(out.glob("*.apk")) if out.is_dir() else []
+    return str(apks[0]) if apks else None
+
+
+def _android_variants(module_dir: Path, manifest_package: Optional[str]) -> List[Dict[str, Optional[str]]]:
+    """The debug variants the module builds: ``{variant, package, build_path}`` each, the
+    package with every flavor/build-type ``applicationIdSuffix`` applied, as it is installed.
+
+    A variant Gradle has already built is taken from its build output (authoritative). When
+    flavors are made in code (``list.forEach { create(it) }``) their names are not in the
+    file, so the built outputs are the only source; with none built, the base package."""
+    text = _gradle_text(module_dir)
+    default_config = _named_block(text, "defaultConfig")
+    base = _prop(default_config if default_config is not None else text, "applicationId") or manifest_package
+    default_suffix = _prop(default_config or "", "applicationIdSuffix")
+    debug_suffix = next(
+        (
+            _prop(body, "applicationIdSuffix")
+            for header, body in _children(_named_block(text, "buildTypes") or "")
+            if _block_name(header) == "debug"
+        ),
+        None,
+    )
+    built = _built_debug_outputs(module_dir)
+    flavors_body = _named_block(text, "productFlavors")
+    flavors = [
+        {
+            "name": name,
+            "applicationId": _prop(body, "applicationId"),
+            "suffix": _prop(body, "applicationIdSuffix"),
+            "dimension": _prop(body, "dimension"),
+        }
+        for header, body in _children(flavors_body or "")
+        if (name := _block_name(header))
+    ]
+    plain = _with_suffixes(base, default_suffix, debug_suffix) if base else None
+    if flavors_body is not None and not flavors:
+        # Flavors exist but only Gradle knows their names: use what it built (a plain
+        # ``debug`` output there predates the flavors and is stale), the unsuffixed app first.
+        found: List[Dict[str, Optional[str]]] = [
+            {"variant": v, "package": p, "build_path": apk} for v, (p, apk) in built.items() if v != "debug"
+        ]
+        if found:
+            return sorted(found, key=lambda a: (a["package"] != plain, a["variant"] or ""))
+        return [{"variant": None, "package": plain, "build_path": None}] if plain else []
+    variants: List[Dict[str, Optional[str]]] = []
+    for combo in _flavor_combos(flavors, _flavor_dimensions(text)) if flavors else [[]]:
+        names = [str(f["name"]) for f in combo]
+        flavor_dir = "".join(names[:1] + [n[:1].upper() + n[1:] for n in names[1:]])
+        variant = flavor_dir + "Debug" if flavor_dir else "debug"
+        app_id = next((f["applicationId"] for f in combo if f["applicationId"]), base)
+        package: str
+        build_path: Optional[str]
+        if variant in built:
+            package, build_path = built[variant]
+        elif app_id:
+            package = _with_suffixes(app_id, default_suffix, *[f["suffix"] for f in combo], debug_suffix)
+            build_path = _debug_apk(module_dir, flavor_dir)
+        else:
+            continue
+        variants.append({"variant": variant, "package": package, "build_path": build_path})
+    # A variant that has been built is the one most likely on the device: list it first,
+    # since the IDE fills the form from the first detected app.
+    return sorted(variants, key=lambda a: a["build_path"] is None)
 
 
 def _android_manifest_package(manifest: Path) -> Optional[str]:
@@ -54,19 +231,8 @@ def _android_manifest_package(manifest: Path) -> Optional[str]:
     return pkg or None
 
 
-def _first_apk(module_dir: Path) -> Optional[str]:
-    """A built .apk under the module's output dir, preferring a debug build."""
-    outputs = module_dir / "build" / "outputs" / "apk"
-    if not outputs.is_dir():
-        return None
-    apks = sorted(outputs.rglob("*.apk"))
-    if not apks:
-        return None
-    debug = [a for a in apks if "debug" in a.name.lower()]
-    return str((debug or apks)[0])
-
-
 def _detect_android(root: Path) -> List[Dict[str, Any]]:
+    """One entry per debug variant of every Android module under ``root``."""
     apps: List[Dict[str, Any]] = []
     for manifest in root.rglob("AndroidManifest.xml"):
         if _under_skipped(manifest, root):
@@ -74,17 +240,16 @@ def _detect_android(root: Path) -> List[Dict[str, Any]]:
         # …/<module>/src/main/AndroidManifest.xml -> module is three parents up.
         parents = manifest.parents
         module_dir = parents[2] if len(parents) >= 3 else manifest.parent
-        package = _android_application_id(module_dir) or _android_manifest_package(manifest)
-        if not package:
-            continue
-        apps.append(
-            {
-                "platform": "android",
-                "package": package,
-                "source": str(module_dir),
-                "build_path": _first_apk(module_dir),
-            }
-        )
+        for variant in _android_variants(module_dir, _android_manifest_package(manifest)):
+            apps.append(
+                {
+                    "platform": "android",
+                    "package": variant["package"],
+                    "source": str(module_dir),
+                    "build_path": variant["build_path"],
+                    "variant": variant["variant"],
+                }
+            )
     return apps
 
 
@@ -127,7 +292,11 @@ def _detect_ios(root: Path) -> List[Dict[str, Any]]:
 
 def detect_apps(root: str) -> List[Dict[str, Any]]:
     """The apps found under ``root`` — a list of ``{platform, package, source, build_path}``,
-    de-duplicated by (platform, package). Empty when nothing is recognised. Never raises."""
+    de-duplicated by (platform, package). Empty when nothing is recognised. Never raises.
+
+    An Android module yields one entry per debug variant (product flavor), each with its
+    installed package (``applicationIdSuffix`` applied), its own APK and a ``variant`` name
+    such as ``freeDebug`` (None when the flavors are made in code and none is built yet)."""
     root_path = Path(root)
     if not root_path.is_dir():
         return []
