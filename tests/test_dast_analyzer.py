@@ -255,6 +255,7 @@ class TestSSLEntryPoints:
             recommendation="r",
         )
         analyzer.ssl_analyzer.analyze_host = lambda hostname, port: [finding]
+        analyzer._tls_handshake = lambda host, port: ("TLSv1.3", "TLS_AES_256_GCM_SHA384", "")
 
         result = analyzer.analyze("example.com", port=8443)
 
@@ -282,3 +283,25 @@ class TestSSLEntryPoints:
         assert result.cipher_suite == ""
         assert result.cert_expiry == ""
         assert result.findings == []
+        # …and it says so: empty fields are "not tested", not "secure".
+        assert result.not_analysed.startswith("no TLS connection to example.com:443")
+
+    def test_analyze_without_a_tls_connection_is_not_analysed(self, analyzer, monkeypatch):
+        import framework.security.dast.analyzer as analyzer_mod
+
+        # The SSL/TLS checks swallow connection errors: run against an unreachable host they
+        # returned no findings, read as "0 issues". They must not run at all.
+        def _boom(*args, **kwargs):
+            raise ConnectionRefusedError(61, "Connection refused")
+
+        def _never(hostname, port):
+            raise AssertionError("SSL/TLS checks ran without a connection")
+
+        monkeypatch.setattr(analyzer_mod.socket, "create_connection", _boom)
+        analyzer.ssl_analyzer.analyze_host = _never
+
+        result = analyzer.analyze("example.com", port=443)
+
+        assert result.findings == []
+        assert result.not_analysed.startswith("no TLS connection to example.com:443")
+        assert result.to_dict()["not_analysed"] == result.not_analysed

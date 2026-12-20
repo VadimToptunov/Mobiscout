@@ -52,6 +52,20 @@ def test_scan_android_clean_apk_exits_zero(runner, tmp_path):
     # No apktool/bytecode → only an INFO coverage note → no critical/high → exit 0.
     assert result.exit_code == 0
     assert "Security Scan Results" in result.output
+    # ...but a partial scan is never summarised as "LOW RISK": the gap is shown and the
+    # risk level is left undetermined.
+    text = " ".join(result.output.split())
+    assert "LOW RISK" not in result.output
+    assert "Partial analysis: Only the APK's embedded strings were scanned." in text
+    assert "Risk Level: not determined" in text
+
+
+def test_scan_partial_risk_level_says_what_it_covers(runner, tmp_path):
+    ipa = _fake_ipa(tmp_path / "app.ipa")  # ATS disabled -> HIGH; Mach-O checks not analysed
+    result = runner.invoke(security, ["scan", str(ipa), "-p", "ios", "-n", "App"])
+    _no_crash(result)
+    text = " ".join(result.output.split())
+    assert "Risk Level: HIGH RISK (from the parts that were analysed)" in text
 
 
 def test_scan_writes_report_file(runner, tmp_path):

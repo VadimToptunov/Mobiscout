@@ -6,7 +6,7 @@ from html import escape
 import ssl
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 
 from framework.security.dast.base import (
     DASTTestType,
@@ -39,6 +39,11 @@ def _out_of_scope_finding(url: str, base_url: str, method: str, path: str) -> DA
         endpoint=path,
         method=method,
     )
+
+
+def _no_connection(host: str, port: int, error: BaseException) -> str:
+    """The "not analysed" reason for a host no TLS connection could be made to."""
+    return f"no TLS connection to {host}:{port} ({error}) — nothing was tested"
 
 
 class DASTAnalyzer:
@@ -133,6 +138,13 @@ class DASTAnalyzer:
 
         This is the main entry point for CLI.
         """
+        # The SSL/TLS checks each swallow a connection error, so an unreachable host would
+        # come back with no findings — "0 issues" about a host that was never tested.
+        try:
+            self._tls_handshake(target, port)
+        except (socket.error, ssl.SSLError, OSError) as e:
+            return DASTResult(target=target, port=port, not_analysed=_no_connection(target, port, e))
+
         findings = []
 
         # Run SSL/TLS analysis
@@ -144,36 +156,45 @@ class DASTAnalyzer:
             port=port,
         )
 
+    @staticmethod
+    def _tls_handshake(host: str, port: int) -> Tuple[str, str, str]:
+        """Open one TLS connection (certificate not verified) and read its details.
+
+        Returns:
+            ``(protocol, cipher_suite, cert_expiry)``; an empty string for a detail the
+            server did not give.
+
+        Raises:
+            OSError: (incl. ``ssl.SSLError``) when no TLS connection could be made.
+        """
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+
+        with socket.create_connection((host, port), timeout=5) as sock:
+            with context.wrap_socket(sock, server_hostname=host) as ssock:
+                cipher = ssock.cipher()
+                cert = ssock.getpeercert()
+                return (
+                    ssock.version() or "",
+                    cipher[0] if cipher else "",
+                    str(cert.get("notAfter", "")) if cert else "",
+                )
+
     def analyze_ssl(self, host: str, port: int = 443) -> SSLAnalysisResult:
         """
         Analyze SSL/TLS configuration of a host.
 
         Returns detailed SSL info including protocol and cipher.
         """
-        findings = self.ssl_analyzer.analyze_host(host, port)
-
-        # Try to get connection details
-        protocol = ""
-        cipher_suite = ""
-        cert_expiry = ""
-
+        # Connection details first: without a TLS connection nothing can be tested, and the
+        # checks' empty findings would read as "configuration is secure".
         try:
-            context = ssl.create_default_context()
-            context.check_hostname = False
-            context.verify_mode = ssl.CERT_NONE
+            protocol, cipher_suite, cert_expiry = self._tls_handshake(host, port)
+        except (socket.error, ssl.SSLError, OSError) as e:
+            return SSLAnalysisResult(not_analysed=_no_connection(host, port, e))
 
-            with socket.create_connection((host, port), timeout=5) as sock:
-                with context.wrap_socket(sock, server_hostname=host) as ssock:
-                    protocol = ssock.version() or ""
-                    cipher = ssock.cipher()
-                    if cipher:
-                        cipher_suite = cipher[0]
-
-                    cert = ssock.getpeercert()
-                    if cert:
-                        cert_expiry = str(cert.get("notAfter", ""))
-        except (socket.error, ssl.SSLError, OSError):
-            pass
+        findings = self.ssl_analyzer.analyze_host(host, port)
 
         return SSLAnalysisResult(
             findings=findings,

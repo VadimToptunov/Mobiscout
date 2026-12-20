@@ -28,6 +28,7 @@ from framework.cli.security.base import (
     validate_path,
     get_risk_style,
     create_progress_context,
+    print_not_analysed,
 )
 
 
@@ -421,13 +422,24 @@ def full(
 
     console.print(f"\n[bold]Total Findings:[/bold] {total}")
     console.print(f"[red]Critical:[/red] {critical} | [yellow]High:[/yellow] {high}")
+    print_not_analysed(scanner.not_analysed)
 
-    if critical > 0:
-        console.print("\n[red bold]CRITICAL RISK - Immediate action required![/red bold]")
+    # The verdict comes only from the checks that ran, and says which those were.
+    basis = (
+        f" (based on: {', '.join(scanner.checks_run)}; not analysed: {', '.join(n for n, _ in scanner.not_analysed)})"
+        if scanner.not_analysed
+        else ""
+    )
+    if not scanner.checks_run:
+        console.print("\n[bold]No risk verdict: no check ran (see Not analysed).[/bold]")
+    elif critical > 0:
+        console.print(f"\n[red bold]CRITICAL RISK - Immediate action required![/red bold]{basis}")
     elif high > 0:
-        console.print("\n[yellow bold]HIGH RISK - Action recommended[/yellow bold]")
+        console.print(f"\n[yellow bold]HIGH RISK - Action recommended[/yellow bold]{basis}")
     elif total > 0:
-        console.print("\n[blue]MODERATE RISK - Review recommended[/blue]")
+        console.print(f"\n[blue]MODERATE RISK - Review recommended[/blue]{basis}")
+    elif scanner.not_analysed:
+        console.print(f"\n[bold]No issues in the checks that ran — not a clean result[/bold]{basis}")
     else:
         console.print("\n[green]LOW RISK - No significant issues found[/green]")
 
@@ -450,7 +462,7 @@ def full(
 
     if critical > 0:
         raise SystemExit(2)
-    elif high > 0:
+    elif high > 0 or not scanner.checks_run:  # nothing checked is not a pass
         raise SystemExit(1)
     raise SystemExit(0)
 

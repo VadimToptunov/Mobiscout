@@ -109,6 +109,9 @@ class SSLAnalysisResult:
     protocol: str = ""
     cipher_suite: str = ""
     cert_expiry: str = ""
+    # Why nothing was tested (no TLS connection could be made); None when the analysis ran.
+    # The empty findings and fields then mean "not tested", never "secure".
+    not_analysed: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -116,6 +119,7 @@ class SSLAnalysisResult:
             "protocol": self.protocol,
             "cipher_suite": self.cipher_suite,
             "cert_expiry": self.cert_expiry,
+            "not_analysed": self.not_analysed,
         }
 
 
@@ -127,6 +131,9 @@ class DASTResult:
     target: str = ""
     port: int = 443
     scan_time: str = field(default_factory=lambda: datetime.now().isoformat())
+    # Why nothing was tested (no TLS connection could be made); None when the analysis ran.
+    # The empty findings then mean "not tested", never "no vulnerabilities".
+    not_analysed: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -135,6 +142,7 @@ class DASTResult:
             "scan_time": self.scan_time,
             "total_findings": len(self.findings),
             "findings": [f.to_dict() for f in self.findings],
+            "not_analysed": self.not_analysed,
         }
 
 

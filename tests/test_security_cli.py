@@ -5,6 +5,8 @@ each command end-to-end through CliRunner over a tmp project so a re-break shows
 up as a non-SystemExit exception.
 """
 
+import json
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -120,6 +122,105 @@ def test_full_scan_exports_each_format(runner, tmp_path, fmt):
     )
     _no_crash(result)
     assert out.exists() and any(out.iterdir())  # a report file was written
+
+
+def _apk(path: Path) -> str:
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("classes.dex", b"dex\n035\x00 Lcom/example/MainActivity; onCreate")
+    return str(path)
+
+
+def test_full_on_an_app_binary_gives_no_verdict(runner, tmp_path):
+    # The source checks used to run over the APK path, read nothing, and report "No
+    # Certificate Pinning" (HIGH) + "No Root Detection" -> "HIGH RISK" for code never read.
+    out = tmp_path / "reports"
+    result = runner.invoke(security, ["full", _apk(tmp_path / "app.apk"), "-p", "android", "-n", "App", "-o", str(out)])
+    _no_crash(result)
+    text = " ".join(result.output.split())
+    assert "No Certificate Pinning" not in text and "RISK" not in text
+    assert "Not analysed:" in text and "app.apk is a file; these checks read a project's source" in text
+    report = json.loads((out / "App_security.json").read_text(encoding="utf-8"))
+    assert report["risk_assessment"]["overall_score"] is None
+    assert report["risk_assessment"]["rating"] == "NOT ANALYSED"
+    assert report["not_analysed"] and report["all_vulnerabilities"] == []
+    # The fake APK cannot be decoded by apktool (or apktool is absent): reported, not passed.
+    assert "Binary analysis (APK): app.apk" in text
+    assert result.exit_code == 1  # nothing checked is not a pass
+
+
+def test_full_without_platform_source_does_not_claim_missing_protections(runner, tmp_path):
+    result = runner.invoke(security, ["full", _project(tmp_path), "-p", "android", "-n", "App"])
+    _no_crash(result)
+    text = " ".join(result.output.split())
+    assert "Certificate pinning: no .java/.kt files under" in text
+    assert "Root/jailbreak detection: no .java/.kt files under" in text
+    assert "LOW RISK" not in text
+    assert "No issues in the checks that ran — not a clean result (based on: Hardcoded secrets" in text
+    assert result.exit_code == 0
+
+
+def test_full_with_source_still_reports_missing_pinning(runner, tmp_path):
+    result = runner.invoke(
+        security, ["full", _project(tmp_path, {"Main.kt": "fun main() = println(1)\n"}), "-p", "android", "-n", "App"]
+    )
+    _no_crash(result)
+    assert "M5: Insecure Communication" in result.output  # No Certificate Pinning, from real source
+    assert "Not analysed" not in result.output
+    assert "HIGH RISK - Action recommended" in result.output
+    assert result.exit_code == 1
+
+
+# Hardcoded secrets, Privacy compliance and Secure coding were recorded as run even when they
+# read no file, so a folder with nothing to read got overall_score 0.0 / rating "MINIMAL".
+@pytest.mark.parametrize("fmt", ["json", "html"])
+def test_full_on_a_dir_with_nothing_to_read_rates_not_analysed(runner, tmp_path, fmt):
+    src = tmp_path / "empty_src"
+    src.mkdir()
+    out = tmp_path / "reports"
+    result = runner.invoke(security, ["full", str(src), "-p", "android", "-n", "App", "-o", str(out), "-f", fmt])
+    _no_crash(result)
+    text = " ".join(result.output.split())
+    assert "No risk verdict: no check ran" in text
+    for check in ("Hardcoded secrets", "Privacy compliance", "Secure coding"):
+        assert f"{check}: no " in text, check
+    if fmt == "json":
+        report = json.loads((out / "App_security.json").read_text(encoding="utf-8"))
+        assert report["checks_run"] == []
+        assert report["risk_assessment"]["overall_score"] is None
+        assert report["risk_assessment"]["rating"] == "NOT ANALYSED"
+    else:
+        html = (out / "App_security.html").read_text(encoding="utf-8")
+        assert "MINIMAL" not in html and "Rating: NOT ANALYSED" in html
+    assert result.exit_code == 1
+
+
+# The SARIF export had empty "results" and nothing about the checks that did not run, which a
+# code-scanning UI shows as zero alerts.
+def test_full_sarif_records_the_checks_not_analysed(runner, tmp_path):
+    ipa = tmp_path / "app.ipa"
+    _apk(ipa)
+    out = tmp_path / "reports"
+    result = runner.invoke(security, ["full", str(ipa), "-p", "ios", "-n", "App", "-o", str(out), "-f", "sarif"])
+    _no_crash(result)
+    run = json.loads((out / "App_security.sarif").read_text(encoding="utf-8"))["runs"][0]
+    invocation = run["invocations"][0]
+    assert invocation["executionSuccessful"] is False
+    notes = [n["message"]["text"] for n in invocation["toolExecutionNotifications"]]
+    assert any("app.ipa is a file" in n for n in notes) and all(n.startswith("Not analysed: ") for n in notes)
+    assert run["properties"]["checksRun"] == []
+    assert run["properties"]["notAnalysed"]
+    assert result.exit_code == 1
+
+
+def test_full_sarif_of_a_complete_run_has_no_notifications(runner, tmp_path):
+    src = {"Main.kt": "fun main() = println(1)\n", "build.gradle": "dependencies {}\n"}
+    out = tmp_path / "reports"
+    result = runner.invoke(
+        security, ["full", _project(tmp_path, src), "-p", "android", "-n", "App", "-o", str(out), "-f", "sarif"]
+    )
+    _no_crash(result)
+    invocation = json.loads((out / "App_security.sarif").read_text(encoding="utf-8"))["runs"][0]["invocations"][0]
+    assert invocation == {"executionSuccessful": True, "toolExecutionNotifications": []}
 
 
 # A source file with clear findings so the display code paths actually run.

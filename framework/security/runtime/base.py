@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import ClassVar, Dict, Any, List, Tuple
+from typing import ClassVar, Dict, Any, List, Optional, Tuple
 
 
 class ProtectionCategory(Enum):
@@ -135,6 +135,9 @@ class RuntimeProtectionResult:
     recommendations: List[str] = field(default_factory=list)
     bypass_methods: List[BypassMethod] = field(default_factory=list)
     score: float = 0.0
+    # Why nothing was analysed (an app binary was given, not source); None when the analysis ran.
+    # A not-analysed result has no score: ``score`` stays 0.0 but must not be read as "unprotected".
+    not_analysed: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -147,7 +150,8 @@ class RuntimeProtectionResult:
             "obfuscation": self.obfuscation.to_dict(),
             "recommendations": self.recommendations,
             "bypass_methods": [b.to_dict() for b in self.bypass_methods],
-            "score": self.score,
+            "score": None if self.not_analysed else self.score,
+            "not_analysed": self.not_analysed,
         }
 
 
@@ -161,6 +165,9 @@ class QuickCheckResult:
     has_tamper_detection: bool = False
     has_ssl_pinning: bool = False
     has_obfuscation: bool = False
+    # Why nothing was analysed; None when the check ran. The ``has_*`` flags are then all False
+    # because nothing was read, not because the protections are missing.
+    not_analysed: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -170,6 +177,7 @@ class QuickCheckResult:
             "has_tamper_detection": self.has_tamper_detection,
             "has_ssl_pinning": self.has_ssl_pinning,
             "has_obfuscation": self.has_obfuscation,
+            "not_analysed": self.not_analysed,
         }
 
 

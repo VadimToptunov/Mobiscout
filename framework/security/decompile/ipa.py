@@ -81,12 +81,16 @@ class IPAAnalyzer:
 
         # Extract strings from binary
         strings = []
+        binary_read = False
+        binary_error = f"no Payload/*.app bundle in {ipa_path.name}"
         if app_bundle:
             # Find main binary
             binary_name = info_plist.get("CFBundleExecutable", app_bundle.stem)
             binary_path = app_bundle / binary_name
-            if binary_path.exists():
+            binary_error = f"app binary {binary_name} not found in {app_bundle.name}"
+            if binary_path.is_file():
                 strings = self._extract_binary_strings(binary_path)
+                binary_read = True
 
         # Detect protections
         protections = self._detect_protections(strings)
@@ -123,6 +127,15 @@ class IPAAnalyzer:
                 "minimum_os": info_plist.get("MinimumOSVersion"),
                 "device_family": info_plist.get("UIDeviceFamily"),
                 "ats_settings": info_plist.get("NSAppTransportSecurity", {}),
+                # What could not be read, so empty results are not taken as "nothing declared".
+                "info_plist_parsed": bool(info_plist),
+                "info_plist_error": (
+                    f"Info.plist missing or not parseable in {app_bundle.name}"
+                    if app_bundle
+                    else f"no Payload/*.app bundle in {ipa_path.name}"
+                ),
+                "binary_read": binary_read,
+                "binary_error": binary_error,
             },
         )
 

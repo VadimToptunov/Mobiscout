@@ -140,6 +140,9 @@ class APKDecompiler:
                 # exported" from "the manifest was never read".
                 "manifest_parsed": manifest_info["parsed"],
                 "manifest_error": manifest_info["unparsed_reason"],
+                # Likewise for the code the string/protection checks read: no DEX, no claims.
+                "binary_read": any(extract_dir.glob("*.dex")),
+                "binary_error": f"no classes*.dex in {apk_path.name}",
             },
         )
 

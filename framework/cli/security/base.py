@@ -5,13 +5,14 @@ Shared utilities, console instance, and main security CLI group.
 """
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence, Tuple
 
 import click
 from rich.table import Table
 from rich.progress import Progress, SpinnerColumn, TextColumn
 
 from framework.security.scanner import (
+    PARTIAL_ANALYSIS_TITLE,
     SeverityLevel,
     SecurityScanResult,
 )
@@ -74,13 +75,21 @@ def print_scan_summary(result: SecurityScanResult) -> None:
 
     console.print(table)
 
+    # What the scan could not inspect comes first: the risk level covers only the rest.
+    partial = [f.description for f in result.findings if f.title == PARTIAL_ANALYSIS_TITLE]
+    for note in partial:
+        console.print(f"\n[yellow]Partial analysis:[/yellow] {note}")
+    scope = " (from the parts that were analysed)" if partial else ""
+
     # Overall risk level
     if result.critical_count > 0:
-        risk = "[red bold]CRITICAL RISK[/red bold]"
+        risk = f"[red bold]CRITICAL RISK[/red bold]{scope}"
     elif result.high_count > 0:
-        risk = "[yellow bold]HIGH RISK[/yellow bold]"
+        risk = f"[yellow bold]HIGH RISK[/yellow bold]{scope}"
     elif result.medium_count > 0:
-        risk = "[blue]MEDIUM RISK[/blue]"
+        risk = f"[blue]MEDIUM RISK[/blue]{scope}"
+    elif partial:
+        risk = "[bold]not determined[/bold] — no issues in the parts that were analysed, which is not a clean result"
     else:
         risk = "[green]LOW RISK[/green]"
 
@@ -102,6 +111,15 @@ def save_json_report(data: Any, output_path: Path) -> None:
 
     with open(output_path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, default=str)
+
+
+def print_not_analysed(items: Sequence[Tuple[str, str]]) -> None:
+    """List the checks that did not run, one ``name: reason`` line each (nothing if all ran)."""
+    if not items:
+        return
+    console.print("\n[bold yellow]Not analysed:[/bold yellow]")
+    for name, reason in items:
+        console.print(f"  [yellow]•[/yellow] {name}: {reason}")
 
 
 def exit_with_severity(critical_count: int, high_count: int = 0) -> None:

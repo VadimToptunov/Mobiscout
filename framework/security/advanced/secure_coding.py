@@ -4,7 +4,7 @@ import hashlib
 import logging
 import re
 from pathlib import Path
-from typing import List
+from typing import ClassVar, List
 
 from framework.security.advanced.base import (
     OWASPMobileTop10,
@@ -19,6 +19,9 @@ class SecureCodingAnalyzer:
     """
     Analyzes code for secure coding practices
     """
+
+    # Source files analyze reads.
+    SOURCE_GLOBS: ClassVar[List[str]] = ["*.java", "*.kt", "*.swift", "*.m", "*.py", "*.js", "*.ts"]
 
     def __init__(self) -> None:
         self.insecure_patterns = [
@@ -76,11 +79,15 @@ class SecureCodingAnalyzer:
             ),
         ]
 
+    def reads_any(self, source_dir: Path) -> bool:
+        """Whether ``analyze`` would read at least one file under ``source_dir``."""
+        return any(next(source_dir.rglob(g), None) is not None for g in self.SOURCE_GLOBS)
+
     def analyze(self, source_dir: Path) -> List[SecurityVulnerability]:
         """Analyze source code for insecure practices"""
         vulnerabilities = []
 
-        for ext in ["*.java", "*.kt", "*.swift", "*.m", "*.py", "*.js", "*.ts"]:
+        for ext in self.SOURCE_GLOBS:
             for file_path in source_dir.rglob(ext):
                 try:
                     content = file_path.read_text(encoding="utf-8", errors="ignore")

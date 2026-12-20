@@ -89,6 +89,11 @@ class SecurityFinding:
     evidence: List[str] = field(default_factory=list)
 
 
+# Title of the INFO finding a scanner adds when part of the app could not be inspected; the CLI
+# summary keys on it so a partial scan is never summarised as "LOW RISK".
+PARTIAL_ANALYSIS_TITLE = "Partial analysis — not a clean bill of health"
+
+
 @dataclass
 class SecurityScanResult:
     """Complete security scan results"""
@@ -163,7 +168,7 @@ class AndroidSecurityScanner:
             SecurityFinding(
                 category=SecurityCheckCategory.CLIENT_CODE_QUALITY,
                 severity=SeverityLevel.INFO,
-                title="Partial analysis — not a clean bill of health",
+                title=PARTIAL_ANALYSIS_TITLE,
                 description=(
                     "Only the APK's embedded strings were scanned. Not analysed: "
                     + "; ".join(gaps)
@@ -355,7 +360,7 @@ class IOSSecurityScanner:
             SecurityFinding(
                 category=SecurityCheckCategory.CLIENT_CODE_QUALITY,
                 severity=SeverityLevel.INFO,
-                title="Partial analysis — not a clean bill of health",
+                title=PARTIAL_ANALYSIS_TITLE,
                 description=(
                     "Not analysed: " + "; ".join(gaps) + ". Absence of findings does NOT mean the app is secure."
                 ),

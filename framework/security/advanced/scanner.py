@@ -5,7 +5,7 @@ import logging
 from datetime import datetime
 from html import escape
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from framework.security.advanced.base import (
     OWASPMobileTop10,
@@ -21,6 +21,18 @@ from framework.security.advanced.jailbreak import RootJailbreakAnalyzer
 from framework.security.advanced.secure_coding import SecureCodingAnalyzer
 
 logger = logging.getLogger(__name__)
+
+# The checks that read a project's source tree (they cannot run on an app binary).
+_SOURCE_CHECKS = (
+    "Hardcoded secrets",
+    "Certificate pinning",
+    "Privacy compliance",
+    "Root/jailbreak detection",
+    "Secure coding",
+)
+# The platform source the pinning/root checks look for; without it they would report every
+# protection as missing.
+_SOURCE_GLOBS = {"android": ("*.java", "*.kt"), "ios": ("*.swift", "*.m", "*.mm")}
 
 
 class AdvancedSecurityScanner:
@@ -39,12 +51,21 @@ class AdvancedSecurityScanner:
         self.code_analyzer = SecureCodingAnalyzer()
 
         self.all_vulnerabilities: List[SecurityVulnerability] = []
+        # Names of the checks the last full_scan ran, and (name, reason) for those it could not.
+        self.checks_run: List[str] = []
+        self.not_analysed: List[Tuple[str, str]] = []
         self.scan_start_time: Optional[datetime] = None
         self.scan_end_time: Optional[datetime] = None
 
     def full_scan(self, project_dir: Path, platform: str = "android") -> Dict[str, Any]:
         """
         Perform comprehensive security scan
+
+        Every check that could not run is recorded in ``self.not_analysed`` with its reason
+        instead of contributing findings: the pinning and root/jailbreak checks report a
+        protection as *missing* when no pattern matched, so run over no source (an APK/IPA
+        path, or a folder without platform source) they would claim missing protections in
+        code that was never read.
 
         Args:
             project_dir: Path to project directory
@@ -55,52 +76,107 @@ class AdvancedSecurityScanner:
         """
         self.scan_start_time = datetime.now()
         self.all_vulnerabilities = []
+        self.checks_run = []
+        self.not_analysed = []
 
         logger.info(f"Starting security scan of {project_dir}")
 
-        # 1. Hardcoded secrets scan
-        logger.info("Scanning for hardcoded secrets...")
-        self.all_vulnerabilities.extend(self.secrets_scanner.scan_directory(project_dir))
+        if project_dir.is_file():
+            self.not_analysed.append(
+                (
+                    "Source checks (" + ", ".join(_SOURCE_CHECKS).lower() + ")",
+                    f"{project_dir.name} is a file; these checks read a project's source — pass the project directory",
+                )
+            )
+            if project_dir.suffix.lower() == ".apk":
+                self._binary_checks([project_dir], [])
+            else:
+                self.not_analysed.append(("Binary analysis", f"not supported for {project_dir.suffix or 'this'} files"))
+            self.scan_end_time = datetime.now()
+            return self.generate_report()
 
-        # 2. Certificate pinning analysis
-        logger.info("Analyzing certificate pinning...")
-        if platform == "android":
-            self.all_vulnerabilities.extend(self.cert_analyzer.analyze_android(project_dir))
+        exts = _SOURCE_GLOBS.get(platform, _SOURCE_GLOBS["android"])
+        has_source = any(next(project_dir.rglob(ext), None) is not None for ext in exts)
+        no_source = f"no {'/'.join(e[1:] for e in exts)} files under {project_dir}"
+
+        # 1. Hardcoded secrets scan (a check that read no file found nothing because it read nothing)
+        if self.secrets_scanner.reads_any(project_dir):
+            logger.info("Scanning for hardcoded secrets...")
+            self.all_vulnerabilities.extend(self.secrets_scanner.scan_directory(project_dir))
+            self.checks_run.append("Hardcoded secrets")
         else:
-            self.all_vulnerabilities.extend(self.cert_analyzer.analyze_ios(project_dir))
+            self.not_analysed.append(("Hardcoded secrets", f"no source or config file it reads under {project_dir}"))
+
+        # 2. Certificate pinning analysis (claims "missing" on no match, so it needs source)
+        if has_source:
+            logger.info("Analyzing certificate pinning...")
+            if platform == "android":
+                self.all_vulnerabilities.extend(self.cert_analyzer.analyze_android(project_dir))
+            else:
+                self.all_vulnerabilities.extend(self.cert_analyzer.analyze_ios(project_dir))
+            self.checks_run.append("Certificate pinning")
+        else:
+            self.not_analysed.append(("Certificate pinning", no_source))
 
         # 3. Privacy compliance
-        logger.info("Checking privacy compliance...")
-        self.all_vulnerabilities.extend(self.privacy_checker.check_pii_logging(project_dir))
-        self.all_vulnerabilities.extend(self.privacy_checker.check_tracking_sdks(project_dir))
+        if self.privacy_checker.reads_any(project_dir):
+            logger.info("Checking privacy compliance...")
+            self.all_vulnerabilities.extend(self.privacy_checker.check_pii_logging(project_dir))
+            self.all_vulnerabilities.extend(self.privacy_checker.check_tracking_sdks(project_dir))
+            self.checks_run.append("Privacy compliance")
+        else:
+            self.not_analysed.append(("Privacy compliance", f"no source, Gradle file or Podfile under {project_dir}"))
 
-        # 4. Root/Jailbreak detection
-        logger.info("Analyzing root/jailbreak detection...")
-        self.all_vulnerabilities.extend(self.root_analyzer.analyze(project_dir, platform))
+        # 4. Root/Jailbreak detection (claims "missing" on no match, so it needs source)
+        if has_source:
+            logger.info("Analyzing root/jailbreak detection...")
+            self.all_vulnerabilities.extend(self.root_analyzer.analyze(project_dir, platform))
+            self.checks_run.append("Root/jailbreak detection")
+        else:
+            self.not_analysed.append(("Root/jailbreak detection", no_source))
 
         # 5. Secure coding practices
-        logger.info("Analyzing secure coding practices...")
-        self.all_vulnerabilities.extend(self.code_analyzer.analyze(project_dir))
+        if self.code_analyzer.reads_any(project_dir):
+            logger.info("Analyzing secure coding practices...")
+            self.all_vulnerabilities.extend(self.code_analyzer.analyze(project_dir))
+            self.checks_run.append("Secure coding")
+        else:
+            self.not_analysed.append(("Secure coding", f"no source file under {project_dir}"))
 
-        # 6. Binary analysis (if APK provided)
-        apk_files = list(project_dir.rglob("*.apk"))
-        for apk_file in apk_files:
-            logger.info(f"Analyzing APK: {apk_file}")
-            self.all_vulnerabilities.extend(self.binary_analyzer.analyze_android_apk(apk_file))
-
-        # 7. Native library analysis
-        for so_file in project_dir.rglob("*.so"):
-            logger.info(f"Analyzing native library: {so_file}")
-            self.all_vulnerabilities.extend(self.binary_analyzer.analyze_native_libraries(so_file))
+        # 6./7. Binary analysis of any APK and native library in the project
+        self._binary_checks(list(project_dir.rglob("*.apk")), list(project_dir.rglob("*.so")))
 
         self.scan_end_time = datetime.now()
 
         return self.generate_report()
 
+    def _binary_checks(self, apk_files: List[Path], so_files: List[Path]) -> None:
+        """Run the APK (apktool) and native-library (readelf) checks on each file.
+
+        Both analyzers return an empty list when they could not read a file, which alone would
+        read as "no binary issues"; such a file is recorded as not analysed with the reason.
+        """
+        for files, name, analyze in (
+            (apk_files, "Binary analysis (APK)", self.binary_analyzer.analyze_android_apk),
+            (so_files, "Native library analysis", self.binary_analyzer.analyze_native_libraries),
+        ):
+            analysed = 0
+            for path in files:
+                logger.info(f"{name}: {path}")
+                found = analyze(path)
+                if self.binary_analyzer.last_error:
+                    self.not_analysed.append((f"{name}: {path.name}", self.binary_analyzer.last_error))
+                    continue
+                self.all_vulnerabilities.extend(found)
+                analysed += 1
+            if analysed:
+                self.checks_run.append(name)
+
     def generate_report(self) -> Dict[str, Any]:
         """Generate comprehensive security report"""
-        # Calculate risk score
-        risk_score = self._calculate_risk_score()
+        # Calculate risk score — none when no check ran: "0.0 / MINIMAL" would read as clean.
+        nothing_ran = not self.checks_run and bool(self.not_analysed)
+        risk_score: Optional[float] = None if nothing_ran else self._calculate_risk_score()
 
         # Group by category
         by_category: Dict[str, List[Dict[str, Any]]] = {}
@@ -128,12 +204,14 @@ class AdvancedSecurityScanner:
             },
             "risk_assessment": {
                 "overall_score": risk_score,
-                "rating": self._get_risk_rating(risk_score),
+                "rating": "NOT ANALYSED" if risk_score is None else self._get_risk_rating(risk_score),
                 "critical_count": len([v for v in self.all_vulnerabilities if v.risk_level == RiskLevel.CRITICAL]),
                 "high_count": len([v for v in self.all_vulnerabilities if v.risk_level == RiskLevel.HIGH]),
                 "medium_count": len([v for v in self.all_vulnerabilities if v.risk_level == RiskLevel.MEDIUM]),
                 "low_count": len([v for v in self.all_vulnerabilities if v.risk_level == RiskLevel.LOW]),
             },
+            "checks_run": list(self.checks_run),
+            "not_analysed": [{"check": name, "reason": reason} for name, reason in self.not_analysed],
             "by_owasp_category": by_category,
             "by_severity": by_severity,
             "all_vulnerabilities": [v.to_dict() for v in self.all_vulnerabilities],
@@ -220,6 +298,21 @@ class AdvancedSecurityScanner:
                         }
                     },
                     "results": [],
+                    # The checks that did not run, as tool notifications: an empty "results" alone
+                    # reads as zero alerts, i.e. clean, in a code-scanning UI.
+                    "invocations": [
+                        {
+                            "executionSuccessful": bool(self.checks_run),
+                            "toolExecutionNotifications": [
+                                {"level": "warning", "message": {"text": f"Not analysed: {name}: {reason}"}}
+                                for name, reason in self.not_analysed
+                            ],
+                        }
+                    ],
+                    "properties": {
+                        "checksRun": list(self.checks_run),
+                        "notAnalysed": [{"check": name, "reason": reason} for name, reason in self.not_analysed],
+                    },
                 }
             ],
         }
@@ -311,7 +404,7 @@ class AdvancedSecurityScanner:
         <div class="summary">
             <div class="card">
                 <h3>Risk Score</h3>
-                <div class="score {report['risk_assessment']['rating'].lower()}">{report['risk_assessment']['overall_score']}</div>
+                <div class="score {report['risk_assessment']['rating'].lower()}">{'n/a' if report['risk_assessment']['overall_score'] is None else report['risk_assessment']['overall_score']}</div>
                 <p>Rating: {report['risk_assessment']['rating']}</p>
             </div>
             <div class="card">
@@ -332,6 +425,19 @@ class AdvancedSecurityScanner:
             </div>
         </div>
 
+"""
+
+        # Checks that did not run come before the findings, so an empty list is not read as clean.
+        if report["not_analysed"]:
+            html += """
+        <h2>Not analysed</h2>
+        <ul>
+"""
+            for item in report["not_analysed"]:
+                html += f"            <li><strong>{escape(item['check'])}</strong>: {escape(item['reason'])}</li>\n"
+            html += "        </ul>\n"
+
+        html += f"""
         <h2>Vulnerabilities ({report['scan_info']['total_vulnerabilities']} total)</h2>
 """
 

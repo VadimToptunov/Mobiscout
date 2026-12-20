@@ -2,6 +2,7 @@
 
 from html import escape
 from pathlib import Path
+from typing import List
 
 from framework.security.runtime.base import (
     ProtectionCategory,
@@ -15,18 +16,37 @@ from framework.security.runtime.android import AndroidProtectionAnalyzer
 from framework.security.runtime.ios import IOSProtectionAnalyzer
 
 
-def _not_analysed(app_path: Path) -> RuntimeProtectionResult:
-    """The result for an app binary: nothing detected, every status marked "Not analysed".
+def _binary_note(app_path: Path) -> str:
+    """The "Not analysed" reason for an app binary.
 
     The protection patterns are source-code patterns (``frida``, ``which su``, ``CRC32``…);
     grepped over an APK/IPA's strings they match license texts, UI resources and library
-    code, so a plain app would score as protected. No bypass methods are listed either —
-    "App can run on rooted devices" would be a claim about code that was never read.
+    code, so a plain app would score as protected.
     """
-    note = (
+    return (
         f"Not analysed: {app_path.name} is an app binary — runtime protections are detected from "
         "source. Decompile it (jadx / apktool / class-dump) and pass the source directory."
     )
+
+
+def _no_source_note(source_dir: Path, platform: str, extensions: List[str]) -> str:
+    """The "Not analysed" reason for a directory without a file the platform analyzer reads.
+
+    Every check would find no pattern there, which reads as "every protection missing"
+    about code that was never read (an empty folder, docs only, or the other platform's source).
+    """
+    return (
+        f"Not analysed: no {platform} source files ({', '.join(extensions)}) in {source_dir} — "
+        "pass the app's source directory."
+    )
+
+
+def _not_analysed(note: str) -> RuntimeProtectionResult:
+    """The result when nothing was read: nothing detected, every status marked "Not analysed".
+
+    No bypass methods are listed either — "App can run on rooted devices" would be a claim
+    about code that was never read.
+    """
     return RuntimeProtectionResult(
         root_detection=ProtectionStatus(details=note),
         emulator_detection=ProtectionStatus(details=note),
@@ -36,6 +56,7 @@ def _not_analysed(app_path: Path) -> RuntimeProtectionResult:
         ssl_pinning=ProtectionStatus(details=note),
         obfuscation=ProtectionStatus(details=note),
         recommendations=[note],
+        not_analysed=note,
     )
 
 
@@ -59,8 +80,11 @@ class RuntimeProtectionAnalyzer:
         # A directory is analyzed as source. A file (APK/IPA/binary) is reported as not
         # analysed — never via its parent folder, whose unrelated files are not the app.
         if app_path.is_file():
-            return _not_analysed(app_path)
+            return _not_analysed(_binary_note(app_path))
         platform_analyzer = self.android_analyzer if platform == "android" else self.ios_analyzer
+        extensions = platform_analyzer.EXTENSIONS
+        if not any(next(app_path.rglob(f"*{ext}"), None) is not None for ext in extensions):
+            return _not_analysed(_no_source_note(app_path, platform, extensions))
         analyses = platform_analyzer.analyze_source(app_path)
 
         result = RuntimeProtectionResult()
@@ -151,11 +175,23 @@ class RuntimeProtectionAnalyzer:
             has_tamper_detection=full_result.tamper_detection.detected,
             has_ssl_pinning=full_result.ssl_pinning.detected,
             has_obfuscation=full_result.obfuscation.detected,
+            not_analysed=full_result.not_analysed,
         )
 
     def export_html(self, result: RuntimeProtectionResult, output_path: Path) -> None:
         """Export RuntimeProtectionResult to HTML report"""
         output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # A not-analysed result has no score: a "0%" would read as "no protections".
+        if result.not_analysed:
+            score_html = '<div class="score not-analysed">Not analysed</div>'
+        else:
+            band = (
+                "excellent"
+                if result.score >= 80
+                else "good" if result.score >= 60 else "moderate" if result.score >= 40 else "weak"
+            )
+            score_html = f'<div class="score {band}">{result.score:.0f}%</div>'
 
         html = f"""<!DOCTYPE html>
 <html>
@@ -170,12 +206,14 @@ class RuntimeProtectionAnalyzer:
         .score.good {{ color: #17a2b8; }}
         .score.moderate {{ color: #ffc107; }}
         .score.weak {{ color: #dc3545; }}
+        .score.not-analysed {{ color: #6c757d; font-size: 28px; }}
         .protection {{ display: flex; justify-content: space-between; padding: 15px; border: 1px solid #ddd; margin: 10px 0; border-radius: 4px; }}
         .protection.detected {{ border-left: 4px solid #28a745; }}
         .protection.missing {{ border-left: 4px solid #dc3545; background: #fff5f5; }}
         .status {{ font-weight: bold; }}
         .status.detected {{ color: #28a745; }}
         .status.missing {{ color: #dc3545; }}
+        .status.not-analysed {{ color: #6c757d; }}
         .strength {{ color: #666; font-size: 14px; }}
         .recommendations {{ background: #e7f3ff; padding: 15px; border-radius: 4px; margin-top: 20px; }}
         .bypass {{ background: #fff3cd; padding: 10px; margin: 5px 0; border-radius: 4px; }}
@@ -184,9 +222,7 @@ class RuntimeProtectionAnalyzer:
 <body>
     <div class="container">
         <h1>Runtime Protection Analysis</h1>
-        <div class="score {'excellent' if result.score >= 80 else 'good' if result.score >= 60 else 'moderate' if result.score >= 40 else 'weak'}">
-            {result.score:.0f}%
-        </div>
+        {score_html}
 
         <h2>Protection Mechanisms</h2>
 """
@@ -202,8 +238,11 @@ class RuntimeProtectionAnalyzer:
         ]
 
         for name, prot in protections:
-            status_class = "detected" if prot.detected else "missing"
-            status_text = "✓ Detected" if prot.detected else "✗ Missing"
+            if result.not_analysed:
+                status_class, status_text = "not-analysed", "Not analysed"
+            else:
+                status_class = "detected" if prot.detected else "missing"
+                status_text = "✓ Detected" if prot.detected else "✗ Missing"
             html += f"""
         <div class="protection {status_class}">
             <div>

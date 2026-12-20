@@ -4,7 +4,7 @@ import hashlib
 import logging
 import re
 from pathlib import Path
-from typing import List, Optional
+from typing import ClassVar, List, Optional
 
 from framework.security import patterns
 from framework.security.advanced.base import (
@@ -24,6 +24,31 @@ class HardcodedSecretsScanner:
     Detects API keys, tokens, passwords, private keys with high accuracy
     using pattern matching, entropy analysis, and context validation.
     """
+
+    # File suffixes scan_directory reads by default.
+    SCAN_EXTENSIONS: ClassVar[List[str]] = [
+        ".py",
+        ".java",
+        ".kt",
+        ".swift",
+        ".m",
+        ".h",
+        ".js",
+        ".ts",
+        ".jsx",
+        ".tsx",
+        ".json",
+        ".xml",
+        ".yml",
+        ".yaml",
+        ".properties",
+        ".gradle",
+        ".plist",
+        ".env",
+        ".config",
+        ".cfg",
+        ".ini",
+    ]
 
     def __init__(self) -> None:
         self.patterns = self._initialize_patterns()
@@ -134,32 +159,14 @@ class HardcodedSecretsScanner:
             logger.warning(f"Could not scan {file_path}: {e}")
             return []
 
+    def reads_any(self, directory: Path) -> bool:
+        """Whether ``scan_directory`` would read at least one file under ``directory``."""
+        return any(p.is_file() and p.suffix in self.SCAN_EXTENSIONS for p in directory.rglob("*"))
+
     def scan_directory(self, directory: Path, extensions: Optional[List[str]] = None) -> List[SecurityVulnerability]:
         """Scan directory recursively for hardcoded secrets"""
         if extensions is None:
-            extensions = [
-                ".py",
-                ".java",
-                ".kt",
-                ".swift",
-                ".m",
-                ".h",
-                ".js",
-                ".ts",
-                ".jsx",
-                ".tsx",
-                ".json",
-                ".xml",
-                ".yml",
-                ".yaml",
-                ".properties",
-                ".gradle",
-                ".plist",
-                ".env",
-                ".config",
-                ".cfg",
-                ".ini",
-            ]
+            extensions = self.SCAN_EXTENSIONS
 
         vulnerabilities = []
         for file_path in directory.rglob("*"):
