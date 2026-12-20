@@ -165,6 +165,18 @@ def test_a_list_full_empty_and_searched_under_one_root_stays_apart_and_the_repor
     ]
 
 
+def test_a_legacy_tuple_transition_is_read_like_a_transition():
+    full, searched = _transactions(["t01"]), _transactions(["t09"], "to")
+    result = _result(("full", full), ("searched", searched))
+    result.transitions.append(("full", full[2], "searched"))
+    analysis = analyze(result, PKG)
+    assert [g.members for g in analysis.groups] == [["full"], ["searched"]]
+    assert analysis.report == [
+        "kept apart [full] and [searched]: one root transactions.root and a tap edge, "
+        "but no edge proves the screen did not change"
+    ]
+
+
 def _wizard_step(*fields, progress=None):
     inputs = [_field(f"signup.{name}", bounds=(0, 400 + i * 120, 1080, 500 + i * 120)) for i, name in enumerate(fields)]
     extra = [_el(progress, rid="signup.progress", bounds=(0, 300, 1080, 350))] if progress else []

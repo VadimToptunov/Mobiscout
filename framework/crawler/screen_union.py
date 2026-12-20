@@ -78,7 +78,7 @@ def analyze(result: CrawlResult, app_package: str, chrome: Optional[Chrome] = No
         groups.append(Group([fp], fp, anchors[fp], states))
 
     edges: Dict[Tuple[str, str], Set[str]] = {}
-    for src, dst, kind in [(t.src, t.dst, getattr(t, "kind", "tap")) for t in result.transitions] + [
+    for src, dst, kind in [(t[0], t[2], getattr(t, "kind", "tap")) for t in result.transitions] + [
         (child, parent, "back") for child, parent in result.back_returns
     ]:
         if src in anchors and dst in anchors and src != dst and anchors[src] and anchors[src] == anchors[dst]:
