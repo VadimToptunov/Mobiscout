@@ -27,7 +27,7 @@ from framework.codegen.ir import (
     TestModel,
 )
 from framework.crawler.app_crawler import CrawlElement, CrawlResult, CrawlScreen
-from framework.crawler.locator_check import resolves_to
+from framework.crawler.locator_check import resolve, resolves_to
 from framework.crawler.models import is_generic_error
 
 
@@ -309,7 +309,20 @@ def selector_for(
     (inside the clickable) triggers the same action. If even that finds nothing
     (a truly label-less icon), fall back to a positional locator so the control is
     still reachable.
+
+    A locator that also matches one of the screen's hidden nodes (see :class:`Owned`) scores
+    below :data:`_ASSERTABLE_SCORE`: the driver may return that node, which is never
+    displayed, so no assertion may rest on it (it stays the element's locator for a tap).
     """
+    sel = _selector_among(element, siblings, platform)
+    hidden = getattr(siblings, "hidden", None)
+    if sel is not None and hidden and resolve(sel, hidden, platform):
+        return replace(sel, score=min(sel.score, _FINDS_HIDDEN_SCORE))
+    return sel
+
+
+def _selector_among(element: CrawlElement, siblings: Optional[List[CrawlElement]], platform: str) -> Optional[Selector]:
+    """:func:`selector_for` before the hidden-node score cap."""
     own = _selector_for(element, platform)
     # Uniqueness is judged against everything the driver searches: the screen's hidden
     # nodes too (see Owned), or a locator "unique" on screen finds a covered duplicate first.
@@ -410,6 +423,8 @@ _MAX_SCREEN_ELEMENTS = 8
 # for an unlabelled control, which matches "the Nth View" on *any* screen. Asserting
 # through one proves nothing, so every assertion path shares this bar.
 _ASSERTABLE_SCORE = 0.5
+# The score of a locator that also finds a hidden node (see selector_for): below the bar.
+_FINDS_HIDDEN_SCORE = 0.3
 
 
 def _slug(text: str, max_len: int = 32) -> str:

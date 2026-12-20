@@ -24,7 +24,6 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from framework.codegen.emitters._naming import pascal, snake
 from framework.codegen.ir import ActionType, AssertionType, Platform, Selector, Step, TestCase, TestModel
-from framework.crawler.locator_check import resolve
 from framework.crawler.models import CrawlElement, CrawlResult, is_generic_error
 from framework.crawler.to_codegen import (
     _ASSERTABLE_SCORE,
@@ -245,7 +244,6 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
     pages: List[PageDef] = []
     by_fp: Dict[str, PageDef] = {}
     stems: List[str] = []
-    covered: Set[Tuple[str, str]] = set()  # (fingerprint, key) of locators that also find a hidden node
     chrome = _chrome(result, app_package)  # what most screens share names none of them
     for i, (fp, screen) in enumerate(result.screens.items(), 1):
         owned = _owned(screen, app_package)
@@ -264,8 +262,6 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
                 key, n = f"{base}_{n}", n + 1
             taken.add(pascal(key))
             elements.append(ElementDef(key=key, selector=sel, role=_role(e), label=_label(e)))
-            if resolve(sel, owned.hidden, screen.platform):
-                covered.add((fp, key))
         if not elements:
             continue
         stem, title = _page_stem(i, owned, chrome)
@@ -290,7 +286,8 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
     # bind it to a look-alike on another screen — the guarantee graph._non_advance_anchor
     # gives a "the form did not advance" check. Prefer the page title; never rest on a
     # positional/fragile locator, nor on one that also finds a hidden node (a covered screen
-    # under a sheet): the driver may return that one, and it is never displayed.
+    # under a sheet): the driver may return that one, and it is never displayed — selector_for
+    # scores such a locator below the assertion bar.
     values = {p.name: {s.value for e in p.elements for s in [e.selector, *e.selector.fallbacks]} for p in pages}
     for page in pages:
         elsewhere: Set[str] = set().union(*(values[p.name] for p in pages if p is not page))
@@ -302,7 +299,6 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
             if e.label
             and e.selector.value not in elsewhere
             and e.selector.score >= _ASSERTABLE_SCORE
-            and (page.fingerprint, e.key) not in covered
             and not is_generic_error(e.label)
         ]
         titled = [e for e in distinctive if e.label == page.title]

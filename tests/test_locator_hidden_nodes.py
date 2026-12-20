@@ -5,10 +5,12 @@ Home's "Exchange" quick action under the sheet (visible="false"); find_element r
 that hidden one first, so ``is_displayed()`` was False and every Exchange test failed.
 The parser dropped hidden nodes, so the uniqueness self-check never saw the duplicate."""
 
+from framework.codegen.ir import ActionType
 from framework.crawler.locator_check import ambiguous_locators, resolve
 from framework.crawler.models import CrawlResult, CrawlScreen, Transition
 from framework.crawler.page_kit import build_framework_kit
 from framework.crawler.parse import parse_screen
+from framework.crawler.report import inventory_json
 from framework.crawler.to_codegen import _owned, build_test_model, selector_for
 
 
@@ -137,3 +139,74 @@ def test_a_page_identity_never_rests_on_a_locator_that_also_finds_a_hidden_node(
         )
         kit = build_framework_kit(result, build_test_model(result, ""), "")
         assert expected in _identity_locators(kit, "pages/settings_page.py")
+
+
+def _accounts(visible):
+    return _ios(
+        "Other",
+        "accounts.root",
+        w=402,
+        h=874,
+        visible=visible,
+        children=_ios("StaticText", "My Accounts", "My Accounts", "My Accounts", 16, 119, visible=visible)
+        + _ios("Button", "accounts.convert", "Convert", "", 16, 400, 200, 50, visible=visible),
+    )
+
+
+def _sheet_two_hops_deep():
+    """Home -> My Accounts (pushed over Home) -> the Exchange sheet (over both)."""
+    home = parse_screen(_source(_home("true")))
+    accounts = parse_screen(_source(_home("false") + _accounts("true")))
+    sheet = parse_screen(_source(_home("false") + _accounts("false") + _SHEET))
+    send = next(e for e in home.elements if e.resource_id == "Send")
+    convert = next(e for e in accounts.elements if e.resource_id == "accounts.convert")
+    result = CrawlResult(
+        screens={home.fingerprint: home, accounts.fingerprint: accounts, sheet.fingerprint: sheet},
+        transitions=[
+            Transition(home.fingerprint, send, accounts.fingerprint),
+            Transition(accounts.fingerprint, convert, sheet.fingerprint),
+        ],
+    )
+    return result, sheet
+
+
+def _asserts(case):
+    return [s.selector for s in case.steps if s.action is ActionType.ASSERT]
+
+
+def test_no_assertion_on_the_sheet_rests_on_a_locator_that_also_finds_a_hidden_node():
+    # The sheet's title has no exact locator: its bare id "Exchange" also finds the covered
+    # quick action, which the driver returns first — never displayed, so asserting it fails
+    # on a sheet that is showing. Neither the controls case nor the arrival check may use it.
+    result, sheet = _sheet_over_home()
+    model = build_test_model(result, "")
+    on_sheet = [c for c in model.cases if c.name != "home_screen_shows_expected_controls"]
+    assert any(c.name == "exchange_screen_shows_expected_controls" for c in on_sheet)
+    for case in on_sheet:
+        assert _asserts(case), case.name
+        for sel in _asserts(case):
+            assert not resolve(sel, sheet.hidden, "ios"), (case.name, sel.value)
+    kit = build_framework_kit(result, model, "")
+    assert "has_exchange()" not in kit["tests/test_exchange.py"]
+
+
+def test_a_journey_never_proves_arrival_by_a_locator_that_also_finds_a_hidden_node():
+    result, sheet = _sheet_two_hops_deep()
+    journey = next(c for c in build_test_model(result, "").cases if c.name.startswith("journey_"))
+    arrival = _asserts(journey)[-1]
+    assert not resolve(arrival, sheet.hidden, "ios"), arrival.value
+
+
+def test_the_inventory_recommends_the_locator_the_kit_uses():
+    # inventory.json/.md is where the kit README sends a user for locators: it must judge
+    # uniqueness against the hidden nodes too, or it recommends the gate's failing XPath.
+    result, sheet = _sheet_over_home()
+    row = next(s for s in inventory_json(result, "")["screens"] if s["fingerprint"] == sheet.fingerprint)
+    owned = _owned(sheet, "")
+    for element, inventory in zip(owned, row["elements"]):
+        sel = selector_for(element, owned, "ios")
+        assert (inventory["locator"]["strategy"], inventory["locator"]["value"]) == (
+            (sel.strategy.value, sel.value) if sel else ("", "")
+        )
+    values = [e["locator"]["value"] for e in row["elements"]]
+    assert '//*[@name="Exchange" and @label="Exchange"]' not in values

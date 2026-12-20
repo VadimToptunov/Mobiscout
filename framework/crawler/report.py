@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from framework.crawler.app_crawler import CrawlElement, CrawlResult
 from framework.crawler.classify import classify, classify_many
 from framework.crawler.graph import build_graph, mermaid_block
-from framework.crawler.to_codegen import audit_accessibility, selector_for
+from framework.crawler.to_codegen import Owned, audit_accessibility, selector_for
 
 if TYPE_CHECKING:
     from framework.crawler.graph import InteractionGraph
@@ -29,10 +29,18 @@ def _locator(element: CrawlElement, siblings: List[CrawlElement], platform: str 
     return {"strategy": sel.strategy.value, "value": sel.value}
 
 
-def _elements_json(elements: List[CrawlElement], app_package: str, platform: str) -> List[Dict[str, Any]]:
+def _elements_json(
+    elements: List[CrawlElement], app_package: str, platform: str, hidden: Optional[List[CrawlElement]] = None
+) -> List[Dict[str, Any]]:
     """One snapshot's app-owned elements as inventory rows. ``parent`` is re-indexed into
-    the returned list: the nearest owned ancestor, or -1."""
-    owned = [e for e in elements if not app_package or e.package in ("", app_package)]
+    the returned list: the nearest owned ancestor, or -1. ``hidden`` are the snapshot's
+    hidden nodes (``CrawlScreen.hidden``): each locator is unique against them too, as in the kit."""
+
+    def ours(e: CrawlElement) -> bool:
+        return not app_package or e.package in ("", app_package)
+
+    owned = Owned(e for e in elements if ours(e))
+    owned.hidden = [e for e in hidden or [] if ours(e)]
     row_of = {id(e): i for i, e in enumerate(owned)}
     rows = []
     for e in owned:
@@ -76,7 +84,7 @@ def inventory_json(result: CrawlResult, app_package: str = "") -> Dict[str, Any]
     )
     screens = []
     for index, (fp, screen) in enumerate(result.screens.items(), 1):
-        elements = _elements_json(screen.elements, app_package, screen.platform)
+        elements = _elements_json(screen.elements, app_package, screen.platform, screen.hidden)
         screens.append(
             {
                 "index": index,
