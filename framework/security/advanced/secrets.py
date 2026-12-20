@@ -29,6 +29,34 @@ _PUBLIC_KEY_REMEDIATION = (
     "In the Google Cloud console, restrict this key: to your app (Android package name + "
     "signing-certificate SHA-1, or iOS bundle id) and to only the APIs it needs."
 )
+# Base64 characters. A match made only of them (an AWS key id) and glued to a long run of them sits
+# inside an embedded blob (a base64 PNG in sample JSON, a ``data:...;base64,`` URI), where any
+# 20-character window can spell a key format by chance; real tokens stand alone between quotes or
+# separators. A match with other characters (a PEM header, ``API_KEY = "...``) is never a blob window.
+_BASE64_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+_BLOB_RUN = 64
+
+
+def _is_base64_at(content: str, i: int) -> bool:
+    """Whether ``content[i]`` belongs to a base64 run: a base64 character, or the backslash of the
+    JSON-escaped slash ``\\/`` (never of ``\\n``)."""
+    return content[i] in _BASE64_CHARS or (content[i] == "\\" and content[i + 1 : i + 2] == "/")
+
+
+def _inside_base64_blob(content: str, start: int, end: int) -> bool:
+    """Whether the base64-only match ``content[start:end]`` is a window of a base64 blob or data URI
+    (see above)."""
+    if not set(content[start:end]) <= _BASE64_CHARS:
+        return False
+    left = start
+    while left > 0 and start - left < _BLOB_RUN and _is_base64_at(content, left - 1):
+        left -= 1
+    right = end
+    while right < len(content) and right - end < _BLOB_RUN and _is_base64_at(content, right):
+        right += 1
+    return (start - left) + (right - end) >= _BLOB_RUN or content[max(0, left - 7) : left] == "base64,"
+
+
 # Labelled patterns (`password = "..."`) whose value may be a setting NAME: a preference-key
 # constant (`PASSWORD_KEY = "user_password_pref"`) is reported at low, "possible".
 _NAMEABLE = {"Password in Code", "Generic Secret", "Generic API Key", "Secret in Environment File"}
@@ -133,9 +161,14 @@ class HardcodedSecretsScanner:
         """
         return patterns.is_false_positive(match, context)
 
-    def scan_content(self, content: str, filename: str = "unknown") -> List[SecurityVulnerability]:
-        """Scan content for hardcoded secrets"""
+    def scan_content(
+        self, content: str, filename: str = "unknown", in_test: Optional[bool] = None
+    ) -> List[SecurityVulnerability]:
+        """Scan content for hardcoded secrets. ``in_test`` says whether the file is test code; by
+        default ``filename`` is judged as given (``scan_file`` judges the path below the scan root)."""
         vulnerabilities = []
+        if in_test is None:
+            in_test = patterns.is_test_path(filename)
 
         for pattern in self.patterns:
             for match in pattern.pattern.finditer(content):
@@ -152,6 +185,8 @@ class HardcodedSecretsScanner:
                 if self.is_false_positive(matched_text, context):
                     continue
                 if pattern.name == _FREE_TEXT_PATTERN and filename.endswith(_UI_TEXT_SUFFIX):
+                    continue
+                if _inside_base64_blob(content, match.start(), match.end()):
                     continue
                 # A Google API key is reported once, by its own spec: a generic label pattern
                 # (`MAPS_API_KEY = "AIza..."`) matching the same key would report it again, at high.
@@ -178,14 +213,20 @@ class HardcodedSecretsScanner:
                 line_end = content.find("\n", match.end())
                 statement = content[line_start : line_end if line_end != -1 else len(content)]
                 vulnerabilities.append(
-                    self._vulnerability(pattern, matched_text, statement, filename, line_num, vuln_id)
+                    self._vulnerability(pattern, matched_text, statement, filename, line_num, vuln_id, in_test)
                 )
 
         return vulnerabilities
 
     @staticmethod
     def _vulnerability(
-        pattern: SecretPattern, matched_text: str, statement: str, filename: str, line_num: int, vuln_id: str
+        pattern: SecretPattern,
+        matched_text: str,
+        statement: str,
+        filename: str,
+        line_num: int,
+        vuln_id: str,
+        in_test: bool = False,
     ) -> SecurityVulnerability:
         """The finding for one match: low for a public-by-design Google key, low and "possible" for
         a labelled value whose ``statement`` is a constant naming a stored setting, otherwise at the
@@ -206,6 +247,18 @@ class HardcodedSecretsScanner:
         metadata = {}
         if pattern.name in _PUBLIC_BY_DESIGN:
             description, remediation = _PUBLIC_KEY_DESCRIPTION, _PUBLIC_KEY_REMEDIATION
+        elif in_test:
+            risk_level = RiskLevel.LOW
+            title = f"{pattern.name} in test code"
+            description = (
+                f"A {pattern.name} is hardcoded in a test source (a fixture or test vector). "
+                "Test code does not ship in the app."
+            )
+            remediation = (
+                "Nothing to do if this is a test fixture; if it is a real credential, rotate it and load it "
+                "from the test environment instead."
+            )
+            metadata = {"confidence": "possible"}
         elif pattern.name in _NAMEABLE and patterns.names_a_setting(statement):
             risk_level = RiskLevel.LOW
             title = f"Possible {pattern.name}: the constant looks like a storage key name"
@@ -234,20 +287,25 @@ class HardcodedSecretsScanner:
             metadata=metadata,
         )
 
-    def scan_file(self, file_path: Path) -> List[SecurityVulnerability]:
-        """Scan a file for hardcoded secrets"""
+    def scan_file(self, file_path: Path, root: Optional[Path] = None) -> List[SecurityVulnerability]:
+        """Scan a file for hardcoded secrets. Whether it is test code is judged on its path below
+        ``root`` (the scanned directory), so a checkout under ``~/tests/`` is not all test code."""
         try:
             content = file_path.read_text(encoding="utf-8", errors="ignore")
-            found = self.scan_content(content, str(file_path))
+            in_test = patterns.is_test_path(patterns.path_below(file_path, root))
+            found = self.scan_content(content, str(file_path), in_test)
             if _is_dotenv(file_path.name):
-                found += self._dotenv_secrets(content, str(file_path), {f.location for f in found})
+                found += self._dotenv_secrets(content, str(file_path), {f.location for f in found}, in_test)
             return found
         except Exception as e:
             logger.warning(f"Could not scan {file_path}: {e}")
             return []
 
-    def _dotenv_secrets(self, content: str, filename: str, reported: Set[str]) -> List[SecurityVulnerability]:
-        """``_DOTENV_SECRET`` findings in a dotenv file, on lines no other pattern ``reported``."""
+    def _dotenv_secrets(
+        self, content: str, filename: str, reported: Set[str], in_test: bool = False
+    ) -> List[SecurityVulnerability]:
+        """``_DOTENV_SECRET`` findings in a dotenv file, on lines no other pattern ``reported``
+        (``in_test``: the file is test code, see ``scan_content``)."""
         found = []
         for m in _DOTENV_SECRET.pattern.finditer(content):
             name, value = m.group("name"), m.group("value")
@@ -262,7 +320,9 @@ class HardcodedSecretsScanner:
                 continue
             vuln_id = hashlib.sha256(f"{filename}:{line_num}:{_DOTENV_SECRET.name}".encode()).hexdigest()[:12]
             found.append(
-                self._vulnerability(_DOTENV_SECRET, m.group(0), f'{name} = "{value}"', filename, line_num, vuln_id)
+                self._vulnerability(
+                    _DOTENV_SECRET, m.group(0), f'{name} = "{value}"', filename, line_num, vuln_id, in_test
+                )
             )
         return found
 
@@ -279,9 +339,10 @@ class HardcodedSecretsScanner:
     def scan_directory(self, directory: Path, extensions: Optional[List[str]] = None) -> List[SecurityVulnerability]:
         """Scan ``directory`` recursively (or the one file it names) for hardcoded secrets."""
         vulnerabilities = []
+        root = directory if directory.is_dir() else None
         for file_path in files_under(directory):
             if file_path.suffix in extensions if extensions is not None else self.reads(file_path):
-                vulnerabilities.extend(self.scan_file(file_path))
+                vulnerabilities.extend(self.scan_file(file_path, root))
 
         return vulnerabilities
 

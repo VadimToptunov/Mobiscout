@@ -209,10 +209,12 @@ class SASTAnalyzer:
         insecure-API, manifest, plist — so results are identical to the per-file path.
         """
         file_paths = self._collect_files(directory, recursive, exclude_patterns, language)
-        return self._analyze_paths(file_paths, enable_taint, enable_crypto)
+        return self._analyze_paths(file_paths, enable_taint, enable_crypto, directory)
 
-    def _analyze_paths(self, file_paths: List[Path], enable_taint: bool, enable_crypto: bool) -> List[SASTFinding]:
-        """Batched analysis of already-selected files (see :meth:`analyze_directory`)."""
+    def _analyze_paths(
+        self, file_paths: List[Path], enable_taint: bool, enable_crypto: bool, root: Path
+    ) -> List[SASTFinding]:
+        """Batched analysis of already-selected files under ``root`` (see :meth:`analyze_directory`)."""
         # Read each file once; batch the two regex analyzers across all readable files.
         loaded: List[tuple] = []
         for path in file_paths:
@@ -221,7 +223,7 @@ class SASTAnalyzer:
             except (OSError, UnicodeDecodeError):
                 loaded.append((path, None))
         scan_input = [(p, c) for p, c in loaded if c is not None]
-        crypto_by = _group_by_path(self.crypto_analyzer.analyze_files(scan_input)) if enable_crypto else {}
+        crypto_by = _group_by_path(self.crypto_analyzer.analyze_files(scan_input, root)) if enable_crypto else {}
         api_by = _group_by_path(self.api_analyzer.analyze_files(scan_input))
 
         findings: List[SASTFinding] = []
@@ -391,7 +393,7 @@ class SASTAnalyzer:
         elif source_path.is_dir():
             walked = self._walk(source_path, recursive, exclude_patterns)
             file_paths = [p for p in walked if _language_accepts(p, language)]
-            findings = self._analyze_paths(file_paths, enable_taint, enable_crypto)
+            findings = self._analyze_paths(file_paths, enable_taint, enable_crypto, source_path)
             files_scanned = len(file_paths)
             not_analysed = coverage.split_by_reads(walked, _has_rules)[1]
 
