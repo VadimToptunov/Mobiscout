@@ -12,8 +12,9 @@ transitions, plus a standalone accessibility audit. This is the
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from framework.codegen.ir import (
     ActionType,
@@ -87,14 +88,15 @@ def _looks_dynamic(text: str) -> bool:
     built from it is fragile and should score lower. Harvested from the former
     ``selectors.selector_scorer``: flags multi-digit runs (counts, ids, times),
     currency amounts, and very short strings (often generated/opaque)."""
-    if _looks_like_data(text):
+    if _has_data_digits(text):
         return True
     return len(text.strip()) < 3
 
 
-def _looks_like_data(text: str) -> bool:
-    """Whether a text reads as app data — a multi-digit run (a count, an id, a time) or a
-    currency amount — rather than a static label."""
+def _has_data_digits(text: str) -> bool:
+    """Whether a text carries app data — a multi-digit run (a count, an id, a time) or a
+    currency amount. Narrower than :func:`_looks_like_data`: a lone key label such as ``5``
+    is not data here, so a keypad key can still be located by its label."""
     return bool(re.search(r"\d{2,}", text)) or any(symbol in text for symbol in ("$", "€", "£", "¥"))
 
 
@@ -326,7 +328,7 @@ def _exact_among_siblings(
         attr, label = ("text", element.text) if element.text.strip() else ("content-desc", element.content_desc)
         id_attr = "resource-id"
     label = label.strip()
-    if not label or _looks_like_data(label):
+    if not label or _has_data_digits(label):
         return own
     id_score = max(s.score for s in [own, *own.fallbacks] if s.value == rid)
     combined = Selector(
@@ -371,37 +373,290 @@ def _slug(text: str, max_len: int = 32) -> str:
     return "_".join(words)[:max_len].strip("_")
 
 
-def _title_element(owned: List[CrawlElement]) -> Optional[CrawlElement]:
+# An id that names a screen's own root container: ``notifications.root``, ``auth.gate``,
+# ``com.app:id/home_screen``, ``checkoutPage``. Only a container that spans the screen counts
+# (:func:`_screen_root`): a ``btn_next_page`` button or an ``item_root`` row ends the same way.
+_ROOT_ID = re.compile(r"(?:[._:/-](?:root|screen|page|gate)|(?<=[a-z0-9])(?:Root|Screen|Page|Gate))$")
+# A heading or control label on more than this share of a crawl's screens is app chrome — an
+# app-bar title, a build badge, a tab bar — not what any one screen is about. On fewer than the
+# minimum screens it is a coincidence, or one screen recorded in two states that swap an id (a
+# helper text replaced by an error, a list scrolled to other rows) — never chrome.
+_CHROME_SHARE = 0.5
+_CHROME_MIN_SCREENS = 3
+# Chrome as (kind, value) keys — see _chrome_key / _chrome. A key read inside a screen's own
+# root container is also counted under this prefix (``("in root text", "Home")``).
+Chrome = frozenset[tuple[str, str]]
+_IN_ROOT = "in root "
+# ``(_SCREEN_ROOT, id)``: an id that is some screen's own root in the crawl — met under another
+# screen, it is the screen beneath (:func:`_own`). Not chrome, but carried with it.
+_SCREEN_ROOT = "screen root"
+# A root tag that names its screen: ``<screen>.root`` (a Compose testTag / accessibility id
+# namespaced by the screen), not a layout id ending like one (``layout_root``) — see _root_title.
+_TAG_ROOT = re.compile(r"(?:^|[.:/])([^.:/]+)\.(?:root|screen|page|gate)$")
+# What a root tag says when it names no screen: ``main.root``, ``app.root``.
+_GENERIC_ROOT_WORDS = {"root", "screen", "page", "gate", "main", "content", "container", "fragment", "activity", "app"}
+# A count, amount or date reads as a signed number (``+0.40% today``), a number then one
+# lowercase word (``4 transactions``), a time (``19:40``) or a day next to a month (``8 Jul``,
+# ``May 2024``) — not a word then a number (``Step 1 of 3``, ``Level 2``, ``iPhone 15``) nor a
+# number led name (``2-Step Verification``, ``3 Ways to Pay``, ``3 ways to pay``, ``7-Eleven``),
+# which are names.
+_MONTH = (
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
+    r"|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+)
+_COUNT = re.compile(r"^(?:[+\-−]\d|\d[\d.,]*\s+[a-z]+$)")
+_VALUE = re.compile(rf"\d:\d\d|\b\d{{1,2}}\s+{_MONTH}\b|\b{_MONTH}\.?\s+\d", re.IGNORECASE)
+
+
+def _looks_like_data(text: str) -> bool:
+    """Whether a visible text is a value rather than a name — an amount (``€17,379.28``), a
+    count (``3``, ``4 transactions``), a date/time (``8 Jul · 19:40``) or a bare symbol/emoji
+    (``🔔``, ``⇄``). It changes run to run or names nothing, so it never titles a screen or
+    keys a locator. A number inside a name (``Web3``, ``2FA``, ``Step 1 of 3``) is still a name."""
+    stripped = (text or "").strip()
+    if not any(ch.isalpha() for ch in stripped):
+        return True
+    if any(symbol in stripped for symbol in ("$", "€", "£", "¥")):
+        return True
+    return bool(_COUNT.search(stripped) or _VALUE.search(stripped))
+
+
+def _area(e: CrawlElement) -> int:
+    x1, y1, x2, y2 = e.bounds
+    return max(0, x2 - x1) * max(0, y2 - y1)
+
+
+def _screen_area(owned: List[CrawlElement]) -> int:
+    """The area the screen's elements span."""
+    if not owned:
+        return 0
+    x1, y1 = min(o.bounds[0] for o in owned), min(o.bounds[1] for o in owned)
+    x2, y2 = max(o.bounds[2] for o in owned), max(o.bounds[3] for o in owned)
+    return max(0, x2 - x1) * max(0, y2 - y1)
+
+
+def _spans_screen(e: CrawlElement, screen_area: int) -> bool:
+    """Whether ``e`` covers most (half or more) of the screen (:func:`_screen_area`)."""
+    return screen_area > 0 and _area(e) * 2 >= screen_area
+
+
+def _root_like(e: CrawlElement) -> bool:
+    return bool(e.resource_id) and not e.clickable and bool(_ROOT_ID.search(e.resource_id))
+
+
+def _screen_root(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> Optional[CrawlElement]:
+    """The screen's own root container: a non-clickable element with a root-like id that spans
+    most of the screen — not a button or a list row whose id merely ends like one, nor a tab
+    bar's strip. A screen pushed over another often keeps the one beneath in the tree
+    (``home.root`` still there, clipped, under ``notifications.root``); of the qualifying
+    roots the last in document order is the one on top. A chrome root (a shell every screen
+    sits in) is passed over. None when the screen has no root of its own."""
+    area = _screen_area(owned)
+    roots = [e for e in owned if _root_like(e) and _spans_screen(e, area) and ("root", e.resource_id) not in chrome]
+    return roots[-1] if roots else None
+
+
+def _controls(owned: List[CrawlElement]) -> List[CrawlElement]:
+    """The screen's clickable controls — not a clickable spanning the screen (Compose's
+    ``Modifier.clickable`` on a body that clears focus), which makes nothing in it a control."""
+    area = _screen_area(owned)
+    return [e for e in owned if e.clickable and not _spans_screen(e, area)]
+
+
+def _chrome_key(e: CrawlElement, controls: List[CrawlElement]) -> tuple[str, str]:
+    """An element's text in its role — ``("text", …)`` for a heading, ``("control", …)`` for a
+    control or the label inside one (:func:`_controls`). The tab labelled "Markets" is on every
+    screen; the "Markets" heading only on its own, and must still name it."""
+    control = e.clickable or any(_contains(c, e) for c in controls)
+    return ("control" if control else "text"), (e.text or e.content_desc or "").strip()
+
+
+def _screen_keys(owned: List[CrawlElement]) -> tuple[set, set]:
+    """The screen's chrome keys (:func:`_chrome_key`) and, apart, its root's: ``("root", id)``
+    and every key inside that root under :data:`_IN_ROOT`."""
+    controls = _controls(owned)
+    keys = {key for key in (_chrome_key(e, controls) for e in owned) if key[1]}
+    in_root: set = set()
+    root = _screen_root(owned)
+    if root is not None:
+        in_root.add(("root", root.resource_id))
+        for e in owned:
+            kind, value = _chrome_key(e, controls)
+            if value and _contains(root, e):
+                in_root.add((_IN_ROOT + kind, value))
+    return keys, in_root
+
+
+def _shape(owned: List[CrawlElement]) -> set:
+    """What a screen is made of, whatever state it is in: the ids of its elements. Their texts
+    are the state (a hint replaced by the typed value, an error shown, the rows a list is
+    scrolled to), so a screen with no ids has no shape: nothing tells it apart from another
+    state of a screen it resembles. An id that is the element's own label is no id: XCUITest
+    falls back to the label for an element with no accessibility identifier."""
+    return {e.resource_id for e in owned if e.resource_id and e.resource_id not in (e.text, e.content_desc)}
+
+
+def _variants(a: set, b: set) -> bool:
+    """Whether two screens are states of one screen (their :func:`_shape`) — the same
+    elements, one with a few more (an error shown, a dialog or sheet open over it, a toggle
+    flipped)."""
+    small, large = sorted((a, b), key=len)
+    return small <= large and len(small) * 2 >= len(large)
+
+
+def _chrome(result: CrawlResult, app_package: str) -> Chrome:
+    """What is app chrome in this crawl: the headings and control labels (:func:`_chrome_key`)
+    on more than half its distinct screens, and the root containers (``("root", id)``) that
+    are the root of more than half — a shell every screen sits in — and in either case on at
+    least :data:`_CHROME_MIN_SCREENS` of them: states whose ids do not nest (an error view
+    swapped for a helper text, rows scrolled to) count apart, so two is no evidence. States of one screen
+    (:func:`_variants`) count once: a login form recorded before and after a failed submit is
+    one screen, and its heading is not chrome. A screen with no ids (no :func:`_shape`) could
+    be such a state, so it does not count: with none to count, nothing is chrome — the names
+    master gave. A key inside the screen's own root on more
+    than half of them is chrome there too (``_IN_ROOT``): every root spans the window and
+    holds the app bar. The entry screen's ``home.root``, still in the tree under every screen
+    pushed over it but their root only on its own, is not. Chrome is on the entry screen too
+    (the first the crawl recorded): app chrome is on the screen the app opens to, while a
+    heading most screens share but the entry does not names a kind of screen the crawl dwelt
+    on — item details, the pages of a settings list — and still names each of them.
+    Deterministic: a pure count.
+
+    Also carries every id that is some screen's own root (``_SCREEN_ROOT``), however few the
+    screens: :func:`_own` tells the screen beneath an overlay from a header by it."""
+    groups: List[tuple[set, set]] = []  # (the first state's shape, every key of all its states)
+    screen_roots: set = set()
+    entry: set = set()
+    for index, screen in enumerate(result.screens.values()):
+        owned = _owned(screen, app_package)
+        if index == 0:
+            entry = set().union(*_screen_keys(owned))
+        area = _screen_area(owned)
+        screen_roots.update((_SCREEN_ROOT, e.resource_id) for e in owned if _root_like(e) and _spans_screen(e, area))
+        shape = _shape(owned)
+        if not shape:
+            continue  # no ids: maybe a state of a screen already counted, so it does not count
+        keys, in_root = _screen_keys(owned)
+        group = next((g for g in groups if _variants(g[0], shape)), None)
+        if group is None:
+            groups.append((shape, keys | in_root))
+        else:
+            group[1].update(keys | in_root)
+    counts: Counter = Counter(key for _, keys in groups for key in keys)
+    shared = {
+        key
+        for key, n in counts.items()
+        if n >= _CHROME_MIN_SCREENS and n > len(groups) * _CHROME_SHARE and key in entry
+    }
+    return frozenset(screen_roots | shared)
+
+
+def _own(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> Callable[[CrawlElement], bool]:
+    """Whether an element is this screen's own — not ``chrome`` (:func:`_chrome`), and not the
+    screen underneath an overlay. Inside the screen's root (:func:`_screen_root`) only what is
+    inside most screens' roots is chrome: Home's header lingers under pushed screens but is
+    Home's own. Text inside another screen's root (the screen beneath, ``_SCREEN_ROOT``) is not
+    this screen's; text outside every root (an activity toolbar, a ``header_root``) is, unless
+    chrome. A screen whose every text is chrome is the screen the others overlay, and nothing
+    on it is chrome. Nor is anything on a form (a screen with an input): past its heading come
+    field labels, helper and error texts, which name a field, not the screen — the heading
+    names a form however many screens share it (a wizard's steps, a sign-in in three states)."""
+    from framework.crawler.classify import classify
+
+    root = _screen_root(owned, chrome)
+    controls = _controls(owned)
+    keys = {key for key in (_chrome_key(e, controls) for e in owned) if key[1]}
+    beneath = [
+        r
+        for r in owned
+        if root is not None
+        and r is not root
+        and _root_like(r)
+        and not _contains(r, root)
+        and (_SCREEN_ROOT, r.resource_id) in chrome
+    ]
+    if (keys and keys <= chrome) or any(classify(e)[0] == "input" for e in owned):
+        chrome = frozenset()
+
+    def own(e: CrawlElement) -> bool:
+        kind, value = _chrome_key(e, controls)
+        if root is not None and _contains(root, e):
+            return (_IN_ROOT + kind, value) not in chrome
+        if any(_contains(r, e) for r in beneath):
+            return False
+        return (kind, value) not in chrome
+
+    return own
+
+
+def _root_title(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> str:
+    """A screen name read off its root container's tag, namespaced by the screen —
+    ``notifications.root`` -> ``Notifications``, ``account_details.screen`` -> ``Account
+    details``; '' when the screen has no root of its own, or its id names no screen
+    (``main.root``) or not surely one: a layout id (``@+id/layout_root``, ``coordinator_root``,
+    ``fullScreen``) names the container, and the screen keeps the name master gave it."""
+    root = _screen_root(owned, chrome)
+    match = _TAG_ROOT.search(root.resource_id) if root is not None else None
+    if match is None:
+        return ""
+    words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", match.group(1)).replace("_", " ").split()
+    if all(word.lower() in _GENERIC_ROOT_WORDS for word in words):
+        return ""
+    return " ".join(words).capitalize()
+
+
+def _title_element(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> Optional[CrawlElement]:
     """The static-text element that best names the screen — a short header/title,
     not a paragraph. Picking the *first* text made a screen's description blurb its
     landmark and its test name (``generate_realistic_test_data_car…`` off a marketing
-    sentence); a title-like text (short, not a sentence, not a bare number) is the
-    identity a human would read. Shortest good candidate wins — headers are terse."""
+    sentence); a title-like text (short, not a sentence, not a value — see
+    :func:`_looks_like_data`) is the identity a human would read. First good candidate
+    wins — headers come first. Only the screen's own text is a candidate (:func:`_own`):
+    not the app-bar title every screen shows, nor the header of a screen underneath."""
     from framework.crawler.classify import classify
 
+    own = _own(owned, chrome)
     for e in owned:
         if classify(e)[0] != "text":
             continue
         text = (e.text or "").strip()
-        if text and not _looks_verbose(text) and not _looks_dynamic(text) and re.search(r"[A-Za-z]", text):
+        if (
+            text
+            and not _looks_verbose(text)
+            and not _looks_dynamic(text)
+            and not _looks_like_data(text)
+            and re.search(r"[A-Za-z]", text)
+            and own(e)
+        ):
             return e  # first title-like static text, in document order (headers come first)
     return None  # no good title (only a blurb / numbers) — the screen's controls carry its identity
 
 
-def _screen_title(owned: List[CrawlElement]) -> str:
+def _screen_title(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> str:
     """A readable name for the screen, so a test reads like
     ``total_balance_screen_shows_expected_controls`` rather than ``screen_1``.
-    Prefer a title-like static text (a header, not a blurb); failing that — a
-    login or other control-only screen has no static text — name it after its most
-    salient control (a button/input label), which still describes the screen."""
+    Prefer a title-like static text (a header, not a blurb), then the screen's root
+    container id; failing both — a login or other control-only screen has no static
+    text — name it after its most salient control (a button/input label), which still
+    describes the screen. ``chrome`` most screens share (:func:`_chrome`) only names a
+    screen with no heading of its own — a shared heading (a wizard's steps) still beats
+    a control."""
     from framework.crawler.classify import classify
 
-    title = _title_element(owned)
+    title = _title_element(owned, chrome)
     if title is not None:
         return title.text.strip()
+    root_title = _root_title(owned, chrome)
+    if root_title:
+        return root_title
+    shared = _title_element(owned, frozenset(key for key in chrome if key[0] in ("root", _SCREEN_ROOT)))
+    if shared is not None:
+        return shared.text.strip()
+    own = _own(owned, chrome)
     for e in owned:
-        if classify(e)[0] in _MEANINGFUL_TYPES and (e.label or "").strip() and not _looks_verbose(e.label):
-            return e.label.strip()
+        label = (e.label or "").strip()
+        if classify(e)[0] in _MEANINGFUL_TYPES and label and not _looks_verbose(label) and own(e):
+            return label
     return ""
 
 
@@ -467,6 +722,7 @@ def _screen_cases(
     app_package: str,
     nav_prefix: Optional[List[Step]] = None,
     assert_values: bool = False,
+    chrome: Chrome = frozenset(),
 ) -> Optional[TestCase]:
     """A per-screen state case — meaningful, not exhaustive: assert the screen's
     landmark and its actionable elements (buttons/inputs/…), not every label.
@@ -478,7 +734,9 @@ def _screen_cases(
 
     When ``assert_values`` is True, ALSO pin the observed text of stable static
     values (TEXT_EQUALS) on top of the VISIBLE checks, so a defect that changes a
-    displayed value makes the test fail. Off by default (byte-identical output)."""
+    displayed value makes the test fail. Off by default (byte-identical output).
+
+    ``chrome`` (:func:`_chrome`) is what most of the crawl's screens share, never this screen's name."""
     steps: List[Step] = [Step(ActionType.LAUNCH, description="Open app")]
     if nav_prefix:
         steps.extend(nav_prefix)
@@ -545,7 +803,7 @@ def _screen_cases(
             Step(ActionType.SWITCH_CONTEXT, text="web", description="Switch to the WebView context"),
         )
         steps.append(Step(ActionType.SWITCH_CONTEXT, text="native", description="Back to the native context"))
-    title = _slug(_screen_title(owned))
+    title = _slug(_screen_title(owned, chrome))
     # A titleless screen is named from its crawl-stable fingerprint, NOT its enumeration index:
     # inserting a screen elsewhere used to renumber every later screen_N, so diff-aware
     # regeneration reported spurious added/removed churn. The fingerprint prefix is stable
@@ -562,6 +820,7 @@ def _navigation_cases(result: CrawlResult, app_package: str) -> List[TestCase]:
     if not result.screens:
         return []
     start_fp = next(iter(result.screens))
+    chrome = _chrome(result, app_package)
     cases: List[TestCase] = []
     seen_taps = set()
     from_screen = result.screens.get(start_fp)
@@ -617,7 +876,9 @@ def _navigation_cases(result: CrawlResult, app_package: str) -> List[TestCase]:
         # after the destination instead: navigate_to_<screen>. Use the *real* label
         # (text/desc/id), not the class-name fallback that element.label provides.
         tap_slug = _slug((element.text or element.content_desc or element.resource_id or "").strip())
-        dest_slug = _slug(_screen_title(target_elements)) or _slug(landmark.description or "") or "the_next_screen"
+        dest_slug = (
+            _slug(_screen_title(target_elements, chrome)) or _slug(landmark.description or "") or "the_next_screen"
+        )
         steps = [
             Step(ActionType.LAUNCH, description="Open app"),
             Step(ActionType.TAP, selector=tap, description=f"Tap {tapped}"),
@@ -734,6 +995,7 @@ def build_test_model(
     auth_steps = waypoints_to_steps(auth_order, platform_str)
     nav = navigation_steps(result, app_package, graph=graph, auth_steps=auth_steps)
 
+    chrome = _chrome(result, app_package)  # what most screens share names none of them
     cases: List[TestCase] = []
     for index, screen in enumerate(result.screens.values()):
         if screen.fingerprint not in nav:
@@ -744,6 +1006,7 @@ def build_test_model(
             app_package,
             nav_prefix=nav[screen.fingerprint],
             assert_values=assert_values,
+            chrome=chrome,
         )
         if case is not None:
             cases.append(case)
