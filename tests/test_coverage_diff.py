@@ -79,7 +79,9 @@ def test_pipeline_only_new_writes_gap_and_filters(tmp_path, monkeypatch):
     # Existing tests already cover the fake app's login button -> its case drops.
     existing = tmp_path / "existing"
     existing.mkdir()
-    (existing / "test_login.py").write_text('AppiumBy.ID, "id/login"\nAppiumBy.ID, "id/help"')
+    (existing / "test_login.py").write_text(
+        'AppiumBy.ID, "com.example.app:id/login"\nAppiumBy.ID, "com.example.app:id/help"'
+    )
 
     out = tmp_path / "kit"
     summary = run_kit(

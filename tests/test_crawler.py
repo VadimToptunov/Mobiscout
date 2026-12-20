@@ -24,14 +24,14 @@ def _screen(*nodes):
 #   settings -- "Open Store" --> external app (must be backed out of)
 SCREENS = {
     "login": _screen(
-        _node("Login", "id/login", True, (0, 0, 100, 50)),
-        _node("Help", "id/help", True, (0, 60, 100, 110)),
+        _node("Login", "com.example.app:id/login", True, (0, 0, 100, 50)),
+        _node("Help", "com.example.app:id/help", True, (0, 60, 100, 110)),
     ),
-    "home": _screen(_node("Settings", "id/settings", True, (0, 0, 100, 50))),
-    "help": _screen(_node("Back home", "id/nope", False, (0, 0, 100, 50))),
+    "home": _screen(_node("Settings", "com.example.app:id/settings", True, (0, 0, 100, 50))),
+    "help": _screen(_node("Back home", "com.example.app:id/nope", False, (0, 0, 100, 50))),
     "settings": _screen(
-        _node("Logout", "id/logout", True, (0, 0, 100, 50)),
-        _node("Open Store", "id/store", True, (0, 60, 100, 110)),
+        _node("Logout", "com.example.app:id/logout", True, (0, 0, 100, 50)),
+        _node("Open Store", "com.example.app:id/store", True, (0, 60, 100, 110)),
     ),
 }
 TRANSITIONS = {

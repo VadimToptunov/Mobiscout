@@ -90,6 +90,10 @@ def resolve(selector: Selector, elements: List[CrawlElement], platform: str) -> 
     v, s = selector.value, selector.strategy
     ios = platform == "ios"
     if s is SelectorStrategy.ID:
+        # UiAutomator2 rewrites a bare Android id to "<pkg>:id/<id>", so an id without
+        # ":id/" (a Compose testTag, a React Native testID) is never found at runtime.
+        if not ios and ":id/" not in v:
+            return []
         return [e for e in elements if e.resource_id == v]
     if s is SelectorStrategy.ACCESSIBILITY_ID:
         return [e for e in elements if (e.resource_id if ios else e.content_desc) == v]

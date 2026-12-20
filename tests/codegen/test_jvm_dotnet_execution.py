@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -150,3 +151,33 @@ def test_kit_survives_a_screen_that_re_renders_under_it(target, tmp_path):
         proc = _run(tmp_path, tool, args, server)
         assert not server.unknown, f"the kit called endpoints the fake does not serve: {server.unknown}"
     assert proc.returncode == 0, f"{target} failed on a re-rendering app:\n{proc.stdout[-5000:]}\n{proc.stderr[-2000:]}"
+
+
+def _compose_tags():
+    """The shared-chrome app as Jetpack Compose: every id a bare testTag (testTagsAsResourceId)."""
+    result = _shared_chrome()
+    tag = {"com.x:id/signin": "home.signIn", "com.x:id/prod": "catalog.product"}
+    for screen in result.screens.values():
+        screen.elements = [replace(e, resource_id=tag.get(e.resource_id, e.resource_id)) for e in screen.elements]
+    result.transitions = [(a, replace(e, resource_id=tag[e.resource_id]), b) for a, e, b in result.transitions]
+    return result
+
+
+@pytest.mark.parametrize("target", sorted(_RUNNERS))
+def test_kit_taps_a_compose_testtag_by_resource_id_xpath(target, tmp_path):
+    # UiAutomator2 rewrites a bare ID lookup to "<pkg>:id/<tag>", so an ID locator never finds a
+    # Compose testTag (ChaosBank Android: 0/60 green). The kit must compile with the
+    # //*[@resource-id="<tag>"] XPath and navigate through it: here only that XPath carries the tap.
+    name, args = _RUNNERS[target]
+    tool = _tool(name)
+    if tool is None:
+        pytest.skip(f"{name} not installed")
+    result = _compose_tags()
+    _emit(target, result, tmp_path, ios=False)
+    app = _fake_app(result, "com.x")
+    app["transitions"] = [t for t in app["transitions"] if t[1] == "xpath"]
+    assert [t[2] for t in app["transitions"]] == ['//*[@resource-id="home.signIn"]']
+    with FakeAppiumServer(app) as server:
+        proc = _run(tmp_path, tool, args, server)
+        assert not server.unknown, f"the kit called endpoints the fake does not serve: {server.unknown}"
+    assert proc.returncode == 0, f"{target} failed on a Compose app:\n{proc.stdout[-5000:]}\n{proc.stderr[-2000:]}"

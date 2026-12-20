@@ -34,8 +34,8 @@ def _all_steps(cases):
 def test_probe_edge_is_not_replayed_as_a_navigation_tap():
     # entry reaches the form by BOTH a probe edge (invalid-data submit) and a real tap.
     # The nav prefix must use the real element, never the probe one.
-    entry = _screen(_btn("Real Nav", "id/real"), _btn("Probe", "id/probe"))
-    form = _screen(_field("id/email", "Email"), _btn("Save", "id/save"))
+    entry = _screen(_btn("Real Nav", "com.example:id/real"), _btn("Probe", "com.example:id/probe"))
+    form = _screen(_field("com.example:id/email", "Email"), _btn("Save", "com.example:id/save"))
     result = CrawlResult(
         screens={entry.fingerprint: entry, form.fingerprint: form},
         transitions=[
@@ -46,15 +46,15 @@ def test_probe_edge_is_not_replayed_as_a_navigation_tap():
     cases = fuzz_form_cases(result, APP)
     assert cases, "expected fuzz cases for the reachable form"
     locators = [s.selector.value for s in _all_steps(cases) if s.selector is not None]
-    assert "id/real" in locators  # the real nav tap is used
-    assert "id/probe" not in locators  # the probe edge is never replayed as a tap
+    assert "com.example:id/real" in locators  # the real nav tap is used
+    assert "com.example:id/probe" not in locators  # the probe edge is never replayed as a tap
 
 
 def test_gated_form_prepends_auth_and_does_not_tap_the_gate():
     # The form is behind a login gate. The generated case must reach it via the auth prefix
     # (from auth_sequence), NOT by tapping the login button as if it were plain navigation.
-    login = _screen(_btn("Sign in", "id/signin"))
-    form = _screen(_field("id/email", "Email"), _btn("Continue", "id/continue"))
+    login = _screen(_btn("Sign in", "com.example:id/signin"))
+    form = _screen(_field("com.example:id/email", "Email"), _btn("Continue", "com.example:id/continue"))
     result = CrawlResult(
         screens={login.fingerprint: login, form.fingerprint: form},
         transitions=[Transition(login.fingerprint, login.elements[0], form.fingerprint, kind="gate")],
@@ -66,9 +66,9 @@ def test_gated_form_prepends_auth_and_does_not_tap_the_gate():
     steps = cases[0].steps
     locators = [s.selector.value for s in steps if s.selector is not None]
     # The synthetic gate element is never tapped as navigation...
-    assert "id/signin" not in locators
+    assert "com.example:id/signin" not in locators
     # ...and the form's own controls are exercised (reached past the gate).
-    assert "id/continue" in locators
+    assert "com.example:id/continue" in locators
     # An auth step (typing credentials) precedes the form interaction.
     from framework.codegen.ir import ActionType
 
