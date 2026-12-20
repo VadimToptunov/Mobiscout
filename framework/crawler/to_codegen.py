@@ -417,30 +417,70 @@ def _owned(screen: CrawlScreen, app_package: str) -> Owned:
 # the framework's own containers (Android ``android:id/content``/``statusBarBackground``, the
 # iOS application, window, status bar, tab bar and keyboard), a Back control (``nav.back``, an
 # iOS ``BackButton``, "Navigate up") and a build badge (``build.badge`` reading
-# ``sandbox · 1.0 · clean``). Asserting one passes on the wrong screen.
+# ``sandbox · 1.0 · clean``). Asserting one passes on the wrong screen. Only the window's own
+# containers: the rest of ``android:id/*`` is a dialog's title, message and buttons, or a
+# settings row — a screen's own content.
+_FRAMEWORK_IDS = {
+    f"android:id/{name}"
+    for name in (
+        "content",
+        "statusBarBackground",
+        "navigationBarBackground",
+        "action_bar_root",
+        "action_bar_container",
+        "decor_content_parent",
+        "home",  # the action bar's Up control
+    )
+}
 _FRAMEWORK_CLASSES = {"Application", "Window", "StatusBar", "TabBar", "Keyboard"}
 # Of those, the bars whose items are on every screen too (a tab, a key, the clock).
 _BAR_CLASSES = {"StatusBar", "TabBar", "Keyboard"}
-_BACK_ID = re.compile(r"(?:(?:^|[._:/-])[Bb]ack|(?<=[a-z0-9])Back)(?:[._-]?(?:[Bb]utton|[Bb]tn))?$")
+# A Back control's id is "back" and words that say where it sits or what it is (``nav.back``,
+# ``btn_back``, ``BackButton``, ``toolbarBack``) — never another word with it: ``cashBack``,
+# ``card.chargeBack``, ``feedBack`` and ``btn_feed_back`` are the app's own.
+_BACK_WORDS = {"nav", "navigation", "toolbar", "header", "appbar", "go", "btn", "button", "ic", "icon"}
 _BACK_LABELS = {"back", "navigate up"}
-_BADGE_ID = re.compile(r"(?:^|[._:/-])(?:build|version|env|environment)[._-]?(?:badge|label|info|stamp|tag)$", re.I)
-_BUILD_STAMP = re.compile(
-    r"(?=.*\b\d+\.\d+)(?=.*\b(?:sandbox|staging|stage|debug|dev|qa|uat|beta|alpha|build|release|prod)\b)", re.I
-)
+_BADGE_ID = re.compile(r"(?:^|[._:/-])(?:build|version|env|environment)[._-]?(?:badge|stamp)$", re.I)
+# A build stamp is made of nothing but build facts: an environment, a version, a build number,
+# a commit, its state — ``sandbox · 1.0 · clean``, ``v2.3.1 (45) debug``. A label with any other
+# word ("Interest 2.5% (beta)", "Release 2.4 notes") is the app's, and so is a bare "Beta 1.2".
+_STAMP_ENVS = {"sandbox", "staging", "stage", "debug", "dev", "qa", "uat", "beta", "alpha", "release", "prod"}
+_STAMP_WORDS = _STAMP_ENVS | {"build", "clean", "dirty", "snapshot"}
+_STAMP_VERSION = re.compile(r"v?\d+(?:\.\d+)+(?:[-+][0-9a-z.]+)?", re.I)
+_STAMP_OTHER = re.compile(r"#?\d+|[0-9a-f]{7,40}", re.I)
+
+
+def _is_back_id(rid: str) -> bool:
+    """Whether ``rid`` names a Back control (see ``_BACK_WORDS``)."""
+    last = re.split(r"[.:/]", rid)[-1]
+    words = [
+        w.lower() for part in re.split(r"[_-]", last) for w in re.findall(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])", part)
+    ]
+    return words.count("back") == 1 and set(words) <= _BACK_WORDS | {"back"}
+
+
+def _is_build_stamp(label: str) -> bool:
+    """Whether ``label`` reads like a build badge (see ``_STAMP_WORDS``)."""
+    tokens = [t for t in re.split(r"[\s·•|/,()\[\]]+", label.lower()) if t]
+    if len(tokens) < 3 or len(label) > 40:
+        return False
+    versions = [t for t in tokens if _STAMP_VERSION.fullmatch(t)]
+    others = [t for t in tokens if t not in versions and t not in _STAMP_WORDS and not _STAMP_OTHER.fullmatch(t)]
+    return bool(versions) and not others and any(t in _STAMP_ENVS for t in tokens)
 
 
 def _is_universal_chrome(e: CrawlElement) -> bool:
-    """Whether ``e`` is on every screen (see ``_FRAMEWORK_CLASSES``), so asserting it can never
+    """Whether ``e`` is on every screen (see ``_FRAMEWORK_IDS``), so asserting it can never
     tell one screen from another."""
     rid = (e.resource_id or "").strip()
     label = (e.content_desc or e.text or "").strip()
     return (
-        rid.startswith("android:id/")
+        rid in _FRAMEWORK_IDS
         or e.class_name.removeprefix("XCUIElementType") in _FRAMEWORK_CLASSES
-        or bool(_BACK_ID.search(rid))
+        or _is_back_id(rid)
         or label.lower() in _BACK_LABELS
         or bool(_BADGE_ID.search(rid))
-        or (len(label) <= 40 and bool(_BUILD_STAMP.match(label)))
+        or _is_build_stamp(label)
     )
 
 
@@ -448,7 +488,8 @@ def _assertable(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> Call
     """Whether an element of this screen may carry an assertion: not on every screen
     (:func:`_is_universal_chrome`, or an item of such a bar — the "Markets" tab), not in the
     screen beneath an overlay, and not crawl chrome (:func:`_chrome`). An element with an id of
-    its own is chrome by that id: a "Card" quick action is not the "Card" tab."""
+    its own is chrome by that id, when the id is what locates it: a "Card" quick action is not
+    the "Card" tab, but a settings row is found by its text, whatever id every row shares."""
     own = _own(owned, chrome)
     not_beneath = _own(owned, frozenset(key for key in chrome if key[0] == _SCREEN_ROOT))
     bars = [b for b in owned if b.class_name.removeprefix("XCUIElementType") in _BAR_CLASSES]
@@ -456,7 +497,7 @@ def _assertable(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> Call
     def assertable(e: CrawlElement) -> bool:
         if _is_universal_chrome(e) or any(_contains(b, e) for b in bars):
             return False
-        if e.resource_id and e.resource_id not in (e.text, e.content_desc):
+        if e.resource_id and e.resource_id not in (e.text, e.content_desc) and not _shares_resource_id(e, owned):
             return ("id", e.resource_id) not in chrome and not_beneath(e)
         return own(e)
 

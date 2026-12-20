@@ -16,7 +16,7 @@ from framework.codegen.framework_model import build_framework_model
 from framework.codegen.ir import ActionType
 from framework.codegen.targets import available_targets
 from framework.crawler.app_crawler import CrawlElement, CrawlResult, CrawlScreen
-from framework.crawler.models import Transition
+from framework.crawler.models import Finding, Transition
 from framework.crawler.page_kit import target_files
 from framework.crawler.to_codegen import build_test_model
 from tests.codegen.test_kit_execution import _emit_kit, _emit_pom_kit, _fake_app, _run_pytest
@@ -203,3 +203,183 @@ def test_a_tap_that_opens_the_wrong_screen_fails_every_test_that_takes_it(tmp_pa
     proc = _run_pytest(kit, _wrong_destination(app, result), verbose=True)
     passed = set(re.findall(r"::(test_\w+) PASSED", proc.stdout))
     assert not passed & taking_eur, f"green although EUR opened Notifications: {passed & taking_eur}\n{proc.stdout}"
+
+
+# --- A screen's own android:id content (NFG-1), a defect's error page (NFG-2), banking words (NFG-3)
+
+
+def _view(rid, text="", clk=False, bounds=(40, 300, 1040, 400), cls="android.widget.TextView"):
+    return _el(rid, text, clk, bounds, cls)
+
+
+def _wallet_with_dialog() -> CrawlResult:
+    """Home -> Pay -> an AlertDialog over Home; Home -> Settings -> a PreferenceScreen. Both
+    screens are made of ``android:id/*`` views whose locators are their own."""
+    pay = _view("com.x:id/btn_pay", "Pay", True, (40, 300, 1040, 400), "android.widget.Button")
+    settings_btn = _view("com.x:id/btn_settings", "Settings", True, (40, 700, 1040, 800), "android.widget.Button")
+    title = _view("com.x:id/home_title", "Wallet", bounds=(140, 100, 600, 160))
+    home = CrawlScreen("home", [title, pay, settings_btn])
+    dialog = CrawlScreen(
+        "dialog",
+        [
+            _view("com.x:id/home_title", "Wallet", bounds=(140, 100, 600, 160)),
+            _view("android:id/alertTitle", "Insufficient funds", bounds=(100, 900, 980, 980)),
+            _view("android:id/message", "Top up your wallet to pay", bounds=(100, 1000, 980, 1100)),
+            _view("android:id/button1", "OK", True, (700, 1200, 980, 1300), "android.widget.Button"),
+        ],
+    )
+    settings = CrawlScreen(
+        "settings",
+        [
+            _view("android:id/title", "Dark mode", bounds=(40, 300, 1040, 360)),
+            _view("android:id/summary", "Use dark theme", bounds=(40, 360, 1040, 400)),
+            _view("android:id/switch_widget", "", True, (900, 300, 1040, 400), "android.widget.Switch"),
+            _view("android:id/title", "Language", bounds=(40, 500, 1040, 560)),
+            _view("android:id/summary", "English", bounds=(40, 560, 1040, 600)),
+        ],
+    )
+    result = CrawlResult(screens={"home": home, "dialog": dialog, "settings": settings})
+    result.transitions = [Transition("home", pay, "dialog"), Transition("home", settings_btn, "settings")]
+    return result
+
+
+def _asserted(case) -> set:
+    return {s.selector.value for s in case.steps if s.action is ActionType.ASSERT and s.selector is not None}
+
+
+def test_a_dialog_and_a_settings_screen_are_checked_by_their_own_android_ids():
+    result = _wallet_with_dialog()
+    model = build_test_model(result, APP, app_activity=".Main")
+    by_name = {c.name: c for c in model.cases}
+    assert "android:id/button1" in _asserted(by_name["wallet_screen_shows_expected_controls_2"])
+    assert _asserted(by_name["tapping_pay_opens_wallet"]) == {"android:id/alertTitle"}
+    assert _asserted(by_name["tapping_settings_opens_dark_mode"]) == {"Dark mode"}
+    assert "dark_mode_screen_shows_expected_controls" in by_name
+    fm = build_framework_model(result, model, APP)
+    assert all(p.identity for p in fm.pages), [(p.name, p.identity) for p in fm.pages]
+    assert not fm.skipped, [(s.name, s.skip) for s in fm.skipped]
+
+
+def test_a_tap_that_opens_no_dialog_fails_the_dialogs_tests(tmp_path):
+    result = _wallet_with_dialog()
+    kit = _emit_kit(result, tmp_path)
+    app = _fake_app(result, APP)
+    assert _run_pytest(kit, app).returncode == 0
+    fps = list(result.screens)
+    dead_pay = {**app, "transitions": [t for t in app["transitions"] if fps[t[3]] != "dialog"]}
+    proc = _run_pytest(kit, dead_pay, verbose=True)
+    failed = set(re.findall(r"::(test_\w+) FAILED", proc.stdout))
+    assert {"test_wallet_screen_shows_expected_controls_2", "test_tapping_pay_opens_wallet"} <= failed, proc.stdout
+
+
+def test_a_row_found_by_its_text_is_no_chrome_by_the_id_every_row_shares():
+    from framework.crawler.to_codegen import _assertable
+
+    rows = _wallet_with_dialog().screens["settings"].elements
+    assertable = _assertable(rows, frozenset({("id", "android:id/title"), ("id", "android:id/summary")}))
+    assert assertable(rows[0]) and assertable(rows[3])  # "Dark mode", "Language"
+
+
+def _wallet_with_defect(message_id: str, button: bool) -> CrawlResult:
+    """Home -> Load statement -> a generic error over Home (the recorded defect)."""
+    load = _view("home.load", "Load statement", True, (40, 300, 1040, 400), "android.widget.Button")
+    cards = _view("home.cards", "Cards", True, (40, 500, 1040, 600), "android.widget.Button")
+    home = CrawlScreen("home", [_view("home.title", "Wallet", bounds=(140, 100, 600, 160)), load, cards])
+    err = [
+        _view("home.title", "Wallet", bounds=(140, 100, 600, 160)),
+        _view(message_id, "Something went wrong", bounds=(100, 1000, 980, 1100)),
+    ]
+    if button:
+        err.append(_view("android:id/button1", "OK", True, (700, 1200, 980, 1300), "android.widget.Button"))
+    my_cards = CrawlScreen("cards", [_view("cards.title", "My cards", bounds=(140, 100, 600, 160))])
+    result = CrawlResult(screens={"home": home, "err": CrawlScreen("err", err), "cards": my_cards})
+    result.transitions = [Transition("home", load, "err"), Transition("home", cards, "cards")]
+    result.findings = [Finding("error_screen", "home", load, "err", "Something went wrong")]
+    return result
+
+
+@pytest.mark.parametrize(
+    "message_id, button", [("android:id/message", True), ("err.message", False)], ids=["alert", "inline"]
+)
+def test_only_the_defect_test_takes_the_defective_tap(message_id, button):
+    result = _wallet_with_defect(message_id, button)
+    fm = build_framework_model(result, build_test_model(result, APP, app_activity=".Main"), APP)
+    taking = [sc for sc in fm.scenarios if any(c.element == "load_statement" for c in sc.calls)]
+    assert [sc.name for sc in taking if sc.defect is None] == [], [(sc.name, sc.calls) for sc in taking]
+    if button:  # the error is a checkable element: the defect is reproduced
+        assert [sc.calls[-1].op for sc in taking] == ["lacks"], [(sc.name, sc.calls) for sc in taking]
+
+
+@pytest.mark.parametrize(
+    "rid",
+    [
+        "rewards.cashBack",
+        "cash_back",
+        "com.x:id/cash_back",
+        "card.chargeBack",
+        "transfer.payBack",
+        "feedBack",
+        "playBack",
+        "btn_feed_back",
+        "about.version.label",
+        "com.x:id/version_info",
+        "android:id/alertTitle",
+        "android:id/button1",
+        "android:id/title",
+    ],
+)
+def test_an_apps_own_id_is_no_universal_chrome(rid):
+    from framework.crawler.to_codegen import _is_universal_chrome
+
+    assert not _is_universal_chrome(_el(rid, "Cashback"))
+
+
+@pytest.mark.parametrize("label", ["Interest 2.5% (beta)", "Dev fee 1.5%", "Release 2.4 notes", "Beta 1.2"])
+def test_an_apps_own_label_is_no_build_stamp(label):
+    from framework.crawler.to_codegen import _is_universal_chrome
+
+    assert not _is_universal_chrome(_el("offer.label", label))
+
+
+@pytest.mark.parametrize(
+    "rid, label",
+    [
+        ("nav.back", ""),
+        ("BackButton", ""),
+        ("com.x:id/btn_back", ""),
+        ("toolbarBack", ""),
+        ("android:id/content", ""),
+        ("android:id/statusBarBackground", ""),
+        ("build.badge", "sandbox · 1.0 · clean"),
+        ("status.text", "sandbox · 1.0 · clean"),
+        ("status.text", "v2.3.1 (45) debug"),
+        ("", "Navigate up"),
+    ],
+)
+def test_what_every_screen_shows_is_still_universal_chrome(rid, label):
+    from framework.crawler.to_codegen import _is_universal_chrome
+
+    assert _is_universal_chrome(_el(rid, label))
+
+
+def test_a_banking_screen_named_by_a_back_word_is_reached_and_checked():
+    title = _view("home.title", "Wallet", bounds=(140, 100, 600, 160))
+    rewards_btn = _view("home.rewards", "Rewards", True, (40, 300, 1040, 400), "android.widget.Button")
+    dispute_btn = _view("home.dispute", "Dispute a payment", True, (40, 500, 1040, 600), "android.widget.Button")
+    home = CrawlScreen("home", [title, rewards_btn, dispute_btn])
+    rewards = CrawlScreen(
+        "rewards", [title, _view("rewards.cashBack", "Cashback", True, (40, 300, 1040, 400), "android.widget.Switch")]
+    )
+    dispute = CrawlScreen(
+        "dispute",
+        [title, _view("card.chargeBack", "Start chargeback", True, (40, 300, 1040, 400), "android.widget.Button")],
+    )
+    result = CrawlResult(screens={"home": home, "rewards": rewards, "dispute": dispute})
+    result.transitions = [Transition("home", rewards_btn, "rewards"), Transition("home", dispute_btn, "dispute")]
+    model = build_test_model(result, APP, app_activity=".Main")
+    by_name = {c.name: c for c in model.cases}
+    assert _asserted(by_name["tapping_rewards_opens_wallet"]) == {"rewards.cashBack"}
+    assert _asserted(by_name["tapping_dispute_a_payment_opens_wallet"]) == {"card.chargeBack"}
+    fm = build_framework_model(result, model, APP)
+    assert all(p.identity for p in fm.pages), [(p.name, p.identity) for p in fm.pages]
+    assert not fm.skipped, [(s.name, s.skip) for s in fm.skipped]

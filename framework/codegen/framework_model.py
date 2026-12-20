@@ -20,7 +20,7 @@ from __future__ import annotations
 import keyword
 import re
 from dataclasses import dataclass, field, replace
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from framework.codegen.emitters._naming import pascal, snake
 from framework.codegen.ir import ActionType, AssertionType, Platform, Selector, Step, TestCase, TestModel
@@ -349,18 +349,40 @@ def _wire_navigation(result: CrawlResult, app_package: str, by_fp: Dict[str, Pag
     for transition in result.transitions:
         if getattr(transition, "kind", "tap") != "tap" or tuple(transition) in defect_edges:
             continue
-        from_fp, element, to_fp = transition
-        src, dst = by_fp.get(from_fp), by_fp.get(to_fp)
-        if src is None or dst is None or src is dst:
+        tapped = _tapped(result, app_package, by_fp, transition)
+        if tapped is None:
             continue
-        screen = result.screens[from_fp]
-        sel = selector_for(element, _owned(screen, app_package), screen.platform)
-        if sel is None:
-            continue
-        for e in src.elements:
-            if _sel_key(e.selector) == _sel_key(sel) and e.navigates_to is None:
-                e.navigates_to = dst.name
-                break
+        el = next((e for e in tapped[1] if e.navigates_to is None), None)
+        if el is not None:
+            el.navigates_to = tapped[2].name
+
+
+def _tapped(
+    result: CrawlResult, app_package: str, by_fp: Dict[str, PageDef], transition: Any
+) -> Optional[Tuple[PageDef, List[ElementDef], PageDef]]:
+    """The page a tap happened on, its elements the tap's locator finds and the page it opened —
+    None for a tap that stays on its page or touches no element of it."""
+    from_fp, element, to_fp = transition
+    src, dst = by_fp.get(from_fp), by_fp.get(to_fp)
+    if src is None or dst is None or src is dst:
+        return None
+    screen = result.screens[from_fp]
+    sel = selector_for(element, _owned(screen, app_package), screen.platform)
+    if sel is None:
+        return None
+    els = [e for e in src.elements if _sel_key(e.selector) == _sel_key(sel)]
+    return (src, els, dst) if els else None
+
+
+def _defect_taps(result: CrawlResult, app_package: str, by_fp: Dict[str, PageDef]) -> Dict[Tuple[str, str], str]:
+    """(page, element) -> the defect's error page that tap opened. Not navigation (see
+    :func:`_wire_navigation`), but a test taking it is on that error page, not still where it tapped."""
+    out: Dict[Tuple[str, str], str] = {}
+    for edge in _defect_edges(result):
+        tapped = _tapped(result, app_package, by_fp, edge)
+        if tapped is not None:
+            out.setdefault((tapped[0].name, tapped[1][0].key), tapped[2].name)
+    return out
 
 
 def _navigation_scenarios(pages: List[PageDef], skipped: List[Scenario]) -> List[Scenario]:
@@ -423,7 +445,10 @@ def _unbuilt(missing: str, unproven: Optional[PageDef], entry: PageDef) -> str:
 
 
 def _flow_scenarios(
-    cases: List[TestCase], pages: List[PageDef], skipped: Optional[List[Scenario]] = None
+    cases: List[TestCase],
+    pages: List[PageDef],
+    skipped: Optional[List[Scenario]] = None,
+    defect_taps: Optional[Dict[Tuple[str, str], str]] = None,
 ) -> List[Scenario]:
     """The IR's behavioural cases (screen state, journeys, form filling, negative input)
     as page calls. The current page is tracked through the steps, so an element that
@@ -437,7 +462,8 @@ def _flow_scenarios(
     Nor does a case pass on the wrong screen: the first check after the test moves to another
     page is that page's identity (:func:`_build_pages`), added when the case checks something
     else there, and a case that must check a page with no identity is skipped. Actions after the
-    last check are dropped — nothing verifies them."""
+    last check are dropped — nothing verifies them. A tap in ``defect_taps`` (see
+    :func:`_defect_taps`) moves the test to the defect's error page."""
     if not pages:
         return []
     entry = pages[0]
@@ -485,7 +511,7 @@ def _flow_scenarios(
                 acted = page
             if step.action is ActionType.TAP:
                 calls.append(Call(page.name, "tap", el.key))
-                current = by_name.get(el.navigates_to or "", page)
+                current = by_name.get(el.navigates_to or (defect_taps or {}).get((page.name, el.key), ""), page)
                 if current is not page:
                     history.append(page)
                     proven = None
@@ -605,6 +631,7 @@ def build_framework_model(result: CrawlResult, model: TestModel, app_package: st
     """A crawl + its test model -> the language-agnostic Page-Object framework model."""
     pages, by_fp = _build_pages(result, app_package)
     _wire_navigation(result, app_package, by_fp)
+    defect_taps = _defect_taps(result, app_package, by_fp)
 
     unique: List[Tuple[Scenario, tuple]] = []
     seen_sigs: Set[tuple] = set()
@@ -612,16 +639,16 @@ def build_framework_model(result: CrawlResult, model: TestModel, app_package: st
 
     # The app must survive too-long input and special characters (whatever it does with them).
     skipped: List[Scenario] = []
-    robustness = _flow_scenarios(robustness_form_cases(result, app_package), pages, skipped)
+    robustness = _flow_scenarios(robustness_form_cases(result, app_package), pages, skipped, defect_taps)
     defects: List[Scenario] = []
     for case, evidence in defect_cases(result, app_package):
-        for sc in _flow_scenarios([case], pages, skipped):
+        for sc in _flow_scenarios([case], pages, skipped, defect_taps):
             sc.defect = evidence
             defects.append(sc)
     navigation = _navigation_scenarios(pages, skipped)
     # Only a defect test may visit a defect's error screen: any other test there asserts the bug.
     defect_pages = {by_fp[fp].name for fp in _defect_screens(result) if fp in by_fp}
-    for sc in navigation + _flow_scenarios(model.cases, pages, skipped) + robustness + defects:
+    for sc in navigation + _flow_scenarios(model.cases, pages, skipped, defect_taps) + robustness + defects:
         if sc.defect is None and any(c.page in defect_pages for c in sc.calls):
             sc.calls, sc.skip = [], (
                 "It visits the error screen of a recorded defect, so it would pass only while the bug is there; "
