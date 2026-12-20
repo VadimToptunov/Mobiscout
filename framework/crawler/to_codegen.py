@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from framework.codegen.ir import (
@@ -27,6 +27,7 @@ from framework.codegen.ir import (
     TestModel,
 )
 from framework.crawler.app_crawler import CrawlElement, CrawlResult, CrawlScreen
+from framework.crawler.locator_check import resolves_to
 from framework.crawler.models import is_generic_error
 
 
@@ -87,11 +88,16 @@ def _looks_dynamic(text: str) -> bool:
     built from it is fragile and should score lower. Harvested from the former
     ``selectors.selector_scorer``: flags multi-digit runs (counts, ids, times),
     currency amounts, and very short strings (often generated/opaque)."""
-    if re.search(r"\d{2,}", text):
-        return True
-    if any(symbol in text for symbol in ("$", "€", "£", "¥")):
+    if _has_data_digits(text):
         return True
     return len(text.strip()) < 3
+
+
+def _has_data_digits(text: str) -> bool:
+    """Whether a text carries app data — a multi-digit run (a count, an id, a time) or a
+    currency amount. Narrower than :func:`_looks_like_data`: a lone key label such as ``5``
+    is not data here, so a keypad key can still be located by its label."""
+    return bool(re.search(r"\d{2,}", text)) or any(symbol in text for symbol in ("$", "€", "£", "¥"))
 
 
 def _looks_verbose(text: str) -> bool:
@@ -110,16 +116,20 @@ def _looks_verbose(text: str) -> bool:
     return bool(re.search(r"[.!?…]\s|\s[—–-]\s|[,;:]\s", stripped))
 
 
-def _xpath_by_label(value: str) -> str:
-    """An iOS-safe XPath that locates an element by its visible label / name.
-    Quote-safe: uses whichever quote the value lacks, or concat() if it has both."""
+def _xpath_literal(value: str) -> str:
+    """A quote-safe XPath string literal: whichever quote the value lacks, or concat()
+    if it has both."""
     if '"' not in value:
-        lit = f'"{value}"'
-    elif "'" not in value:
-        lit = f"'{value}'"
-    else:  # contains both quote kinds — build a concat() literal
-        pieces = value.split('"')
-        lit = "concat(" + ", '\"', ".join(f'"{p}"' for p in pieces) + ")"
+        return f'"{value}"'
+    if "'" not in value:
+        return f"'{value}'"
+    pieces = value.split('"')  # contains both quote kinds — build a concat() literal
+    return "concat(" + ", '\"', ".join(f'"{p}"' for p in pieces) + ")"
+
+
+def _xpath_by_label(value: str) -> str:
+    """An iOS-safe XPath that locates an element by its visible label / name."""
+    lit = _xpath_literal(value)
     return f"//*[@label={lit} or @name={lit}]"
 
 
@@ -267,6 +277,8 @@ def selector_for(
     still reachable.
     """
     own = _selector_for(element, platform)
+    if own is not None and siblings and _shares_resource_id(element, siblings):
+        return _exact_among_siblings(element, own, siblings, platform)
     if own is not None or not element.clickable or not siblings:
         return own
     best: Optional[Selector] = None
@@ -284,6 +296,58 @@ def selector_for(
     if best is not None:
         return best
     return _structural_selector(element, siblings, platform)
+
+
+def _shares_resource_id(element: CrawlElement, siblings: List[CrawlElement]) -> bool:
+    """Whether another sibling carries the same resource-id (keypad keys, a segmented
+    control) — so a bare id locator taps whichever of them comes FIRST. A sibling equal to
+    the element (the transition's own copy of it) is not another sharer."""
+    rid = (element.resource_id or "").strip()
+    if not rid or (element.class_name or "").startswith("Flutter"):
+        return False
+    return any((o.resource_id or "").strip() == rid and o != element for o in siblings)
+
+
+def _exact_among_siblings(
+    element: CrawlElement, own: Selector, siblings: List[CrawlElement], platform: str
+) -> Selector:
+    """A locator chain for a shared-id sibling whose every tier resolves to exactly this
+    element in the recorded state: the label tier first (when that label is unique and
+    assertable — it is the one Maestro/Espresso can render), then id + label (Android
+    ``//*[@resource-id=.. and @text=..]``, iOS ``//*[@name=.. and @label=..]``). The bare
+    shared id is dropped — as a fallback it would self-heal onto the first sibling.
+
+    Data text (an amount, a count) marks a list row rather than a static control: pinning a
+    row to this run's data would break on the next, so it keeps today's locator, as does an
+    element nothing but the id can tell apart."""
+    rid = element.resource_id.strip()
+    if platform == "ios":
+        attr, label = ("label", element.content_desc) if element.content_desc.strip() else ("value", element.text)
+        id_attr = "name"
+    else:
+        attr, label = ("text", element.text) if element.text.strip() else ("content-desc", element.content_desc)
+        id_attr = "resource-id"
+    label = label.strip()
+    if not label or _has_data_digits(label):
+        return own
+    id_score = max(s.score for s in [own, *own.fallbacks] if s.value == rid)
+    combined = Selector(
+        SelectorStrategy.XPATH,
+        f"//*[@{id_attr}={_xpath_literal(rid)} and @{attr}={_xpath_literal(label)}]",
+        score=id_score,
+        description=own.description,
+    )
+    exact = [
+        replace(s, fallbacks=[]) for s in [own, *own.fallbacks, combined] if resolves_to(s, element, siblings, platform)
+    ]
+    if not exact:
+        return own
+    # A label too short to trust ("5" on a keypad) scores below the assert bar; callers that
+    # gate on the primary would then drop the element, so an assertable tier leads instead.
+    exact.sort(key=lambda s: s.score < _ASSERTABLE_SCORE)
+    primary, *rest = exact
+    primary.fallbacks = rest
+    return primary
 
 
 def _owned(screen: CrawlScreen, app_package: str) -> List[CrawlElement]:
