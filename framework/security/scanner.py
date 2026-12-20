@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from html import escape
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from xml.parsers.expat import ExpatError
 
 from framework.security import patterns
@@ -40,13 +40,13 @@ _PRINTABLE = re.compile(rb"[\x20-\x7e]{6,}")
 _DEX_DESCRIPTOR = re.compile(r"L([A-Za-z0-9_/$]+);")
 
 
-def _zip_strings(archive: Path, want: Callable[[str], bool]) -> str:
-    """Printable ASCII strings from the entries of a zip (an APK/IPA is a zip)
-    whose name satisfies ``want``. Real, stdlib-only content for string-based
-    scanning — no apktool/jadx needed. Empty string if it is not a readable zip."""
+def _zip_entry_strings(archive: Path, want: Callable[[str], bool]) -> List[Tuple[str, str]]:
+    """``(entry name, printable ASCII strings)`` for the entries of a zip (an APK/IPA is a zip)
+    whose name satisfies ``want``. Real, stdlib-only content for string-based scanning — no
+    apktool/jadx needed. Empty if it is not a readable zip."""
     try:
         with zipfile.ZipFile(archive) as zf:
-            out: List[str] = []
+            out: List[Tuple[str, str]] = []
             for name in zf.namelist():
                 if not want(name):
                     continue
@@ -54,10 +54,30 @@ def _zip_strings(archive: Path, want: Callable[[str], bool]) -> str:
                     data = zf.read(name)
                 except (OSError, zipfile.BadZipFile, RuntimeError, zlib.error, EOFError):
                     continue  # damaged / encrypted / unsupported-compression entry
-                out.append(b"\n".join(_PRINTABLE.findall(data)).decode("ascii", "ignore"))
-            return "\n".join(out)
+                out.append((name, b"\n".join(_PRINTABLE.findall(data)).decode("ascii", "ignore")))
+            return out
     except (zipfile.BadZipFile, OSError):
-        return ""
+        return []
+
+
+def _zip_strings(archive: Path, want: Callable[[str], bool]) -> str:
+    """Printable ASCII strings of the matching zip entries, joined (see ``_zip_entry_strings``)."""
+    return "\n".join(text for _name, text in _zip_entry_strings(archive, want))
+
+
+def _is_hardcoded_value(text: str, match: "re.Match[str]") -> bool:
+    """Whether a secret-pattern ``match`` in extracted ``text`` is a hardcoded value: not on a
+    comment line (SDK doc text such as ``/// ..usePrivateKey(key, password: 'dartdart')``) and
+    not a constant naming the field (a ``newPassword`` constant holding the string newPassword).
+    The constant judged is the matched one, from the start of its identifier: a minified bundle
+    holds many assignments on one line (``var LOGIN="login",cfg={password:"..."}``)."""
+    start = text.rfind("\n", 0, match.start()) + 1
+    end = text.find("\n", match.end())
+    line = text[start : end if end != -1 else len(text)].strip()
+    ident = match.start()
+    while ident > start and (text[ident - 1].isalnum() or text[ident - 1] in "_$"):
+        ident -= 1
+    return not line.startswith(("//", "/*", "*", "#")) and not patterns.names_a_setting(text[ident : match.end()])
 
 
 class SecurityCheckCategory(Enum):
@@ -238,23 +258,25 @@ class AndroidSecurityScanner:
         """Check for hardcoded secrets in code"""
         findings = []
 
-        # In production, extract and scan source files
-        code_content = self._extract_source_code(apk_path)
-
-        for secret_type, pattern in patterns.SCANNER_SECRET_PATTERNS.items():
-            matches = re.findall(pattern, code_content, re.IGNORECASE)
-            if matches:
-                findings.append(
-                    SecurityFinding(
-                        category=SecurityCheckCategory.INSUFFICIENT_CRYPTOGRAPHY,
-                        severity=SeverityLevel.CRITICAL,
-                        title=f"Hardcoded {secret_type}",
-                        description=f"Found {len(matches)} hardcoded {secret_type.lower()}(s) in code",
-                        location="Source code",
-                        recommendation="Move secrets to secure storage (e.g., Android Keystore)",
-                        evidence=[str(m)[:50] + "..." for m in matches[:3]],
+        # One finding per secret type per APK entry, located at that entry (``classes2.dex``,
+        # ``assets/flutter_assets/kernel_blob.bin``): the strings carry no file/line of their own.
+        for entry, text in self._extract_source_entries(apk_path):
+            for secret_type, pattern in patterns.SCANNER_SECRET_PATTERNS.items():
+                matches = [
+                    m.group(0) for m in re.finditer(pattern, text, re.IGNORECASE) if _is_hardcoded_value(text, m)
+                ]
+                if matches:
+                    findings.append(
+                        SecurityFinding(
+                            category=SecurityCheckCategory.INSUFFICIENT_CRYPTOGRAPHY,
+                            severity=SeverityLevel.CRITICAL,
+                            title=f"Hardcoded {secret_type}",
+                            description=f"Found {len(matches)} hardcoded {secret_type.lower()}(s) in {entry}",
+                            location=entry,
+                            recommendation="Move secrets to secure storage (e.g., Android Keystore)",
+                            evidence=[m[:50] + "..." for m in matches[:3]],
+                        )
                     )
-                )
 
         return findings
 
@@ -302,11 +324,11 @@ class AndroidSecurityScanner:
             return ""
 
     @staticmethod
-    def _extract_source_code(apk_path: Path) -> str:
-        """Printable strings from the APK's dex + bundled text resources. Real and
+    def _extract_source_entries(apk_path: Path) -> List[Tuple[str, str]]:
+        """``(entry, printable strings)`` for the APK's dex + bundled text resources. Real and
         stdlib-only — enough to catch secrets embedded as string literals. (Full
         decompilation would need jadx; this is the honest floor, not a fake.)"""
-        return _zip_strings(
+        return _zip_entry_strings(
             apk_path,
             lambda n: n.endswith(".dex")
             or n.startswith(("assets/", "res/raw/"))

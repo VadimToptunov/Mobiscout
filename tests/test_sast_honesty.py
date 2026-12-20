@@ -150,7 +150,8 @@ def test_forkey_argument_labels_are_not_hardcoded_keys(tmp_path, line):
 
 
 def test_real_hardcoded_keys_are_still_flagged(tmp_path):
-    path = _write(tmp_path / "A.swift", 'let aesKey = "0123456789abcdef0123"\nlet key = "supersecretvalue"\n')
+    # (a bare `key` holding a word, `key = "encoding"`, is a key NAME: see test_hardcoded_key_precision.py)
+    path = _write(tmp_path / "A.swift", 'let aesKey = "0123456789abcdef0123"\nlet key = "q7Rw2xZ9pL4mK8vT"\n')
     keys = [f for f in CryptoAnalyzer().analyze(path) if f.vulnerability_type.value == "hardcoded_key"]
     assert [f.line_number for f in keys] == [1, 2]
 
