@@ -29,7 +29,10 @@ def _parse_bounds(raw: str) -> Optional[Tuple[int, int, int, int]]:
 
 
 # iOS element types that are tappable (used to infer "clickable" — XCUITest has
-# no clickable attribute).
+# no clickable attribute). Containers are deliberately absent: an
+# XCUIElementTypeTabBar is the strip that *holds* the tab buttons, not a target. A tap
+# at its centre lands on whatever sits there — on a four-tab bar, the seam between the
+# 2nd and 3rd tab — so the tab Buttons inside it are what gets tapped.
 _IOS_INTERACTIVE = {
     "Button",
     "Cell",
@@ -41,7 +44,6 @@ _IOS_INTERACTIVE = {
     "Slider",
     "MenuItem",
     "Tab",
-    "TabBar",
     "SegmentedControl",
     "PickerWheel",
     "Stepper",
