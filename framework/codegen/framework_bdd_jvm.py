@@ -27,9 +27,9 @@ from framework.codegen.emitters._java_common import java_str
 from framework.codegen.emitters._kotlin_common import kotlin_str
 from framework.codegen.emitters._naming import camel, pascal, snake
 from framework.codegen.framework_java import _env as _java_env
-from framework.codegen.framework_java import java_value, platform_context, render_java_pages
+from framework.codegen.framework_java import _javadoc, java_value, platform_context, render_java_pages
 from framework.codegen.framework_kotlin import _env as _kotlin_env
-from framework.codegen.framework_kotlin import kotlin_value, render_kotlin
+from framework.codegen.framework_kotlin import _kdoc, kotlin_value, render_kotlin
 from framework.codegen.framework_model import FrameworkModel
 from framework.codegen.scaffold import APPIUM_JAVA_CLIENT_VERSION, SELENIUM_VERSION
 
@@ -75,18 +75,53 @@ def _call(bm: BddModel, d: StepDef, new: str, driver: str) -> Tuple[str, Set[str
         return f"assertTrue({new}{start}({driver}){chain}.isDisplayed())", {start}
     statement = {
         "tap": f"{obj}.tap{pascal(el)}()",
-        "enter": f"{obj}.enter{pascal(el)}(value)",
+        "enter": f"{obj}.enter{pascal(el)}(text(value))",
         "enter_long": f"{obj}.enter{pascal(el)}({java_value(d.sample) if new else kotlin_value(d.sample)})",
         "is_displayed": f"assertTrue({obj}.isDisplayed())",
         "stays": f"assertTrue({obj}.isDisplayed())",
         "has": f"assertTrue({obj}.has{pascal(el)}())",
         "lacks": f"assertTrue({obj}.lacks{pascal(el)}())",
-        "text_is": f"assertEquals(value, {obj}.{camel(el)}Text())",
+        "text_is": f"assertEquals(text(value), {obj}.{camel(el)}Text())",
         "is_enabled": f"assertTrue({obj}.{camel(el)}IsEnabled())",
         "app_running": f"assertTrue({obj}.isAppRunning())",
         "back": f"{obj}.goBack()",
     }[d.op]
     return statement, {cls}
+
+
+# Every step class with a value un-escapes it the way bdd_model.step_value escaped it.
+_JAVA_TEXT = r"""
+    /** A step's quoted value, un-escaped: \" \\ \n \\uXXXX in the feature are " \ a line break and that character. */
+    private static String text(String value) {
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '\\' && i + 5 < value.length() && value.charAt(i + 1) == 'u'
+                    && value.substring(i + 2, i + 6).matches("[0-9a-fA-F]{4}")) {
+                out.append((char) Integer.parseInt(value.substring(i + 2, i + 6), 16));
+                i += 5;
+            } else if (c == '\\' && i + 1 < value.length()) {
+                char next = value.charAt(++i);
+                out.append(next == 'n' ? '\n' : next == 'r' ? '\r' : next);
+            } else {
+                out.append(c);
+            }
+        }
+        return out.toString();
+    }
+"""
+
+_KOTLIN_TEXT = r'''
+    /** A step's quoted value, un-escaped: \" \\ \n \uXXXX in the feature are " \ a line break and that character. */
+    private fun text(value: String): String =
+        Regex("""\\(u[0-9a-fA-F]{4}|.)""").replace(value) {
+            when (val c = it.groupValues[1]) {
+                "n" -> "\n"
+                "r" -> "\r"
+                else -> if (c.length == 5) c.substring(1).toInt(16).toChar().toString() else c
+            }
+        }
+'''
 
 
 def _asserts(statements: List[str]) -> List[str]:
@@ -120,9 +155,10 @@ def _java_steps(bm: BddModel, page_name: str) -> str:
         + "\n".join(sorted(static))
         + "\n\n"
         + "\n".join(sorted(imports))
-        + f"\n\n/**\n * Steps on the {title} screen — each one a call on a page object.\n *\n * <p>{_HEADER}\n */\n"
+        + f"\n\n/**\n * Steps on the {_javadoc(title)} screen — each one a call on a page object.\n *\n * <p>{_HEADER}\n */\n"
         + f"public class {pascal(page_name)}Steps {{\n\n"
         + "\n".join(blocks)
+        + (_JAVA_TEXT if any(d.has_param for d in defs) else "")
         + "}\n"
     )
 
@@ -151,9 +187,10 @@ def _kotlin_steps(bm: BddModel, page_name: str) -> str:
     return (
         "package mobiscout.steps\n\n"
         + "".join(f"import {i}\n" for i in sorted(imports))
-        + f"\n/**\n * Steps on the {title} screen — each one a call on a page object.\n *\n * {_HEADER}\n */\n"
+        + f"\n/**\n * Steps on the {_kdoc(title)} screen — each one a call on a page object.\n *\n * {_HEADER}\n */\n"
         + f"class {pascal(page_name)}Steps {{\n\n"
         + "\n".join(blocks)
+        + (_KOTLIN_TEXT if any(d.has_param for d in defs) else "")
         + "}\n"
     )
 

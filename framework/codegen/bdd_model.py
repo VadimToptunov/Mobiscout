@@ -111,10 +111,36 @@ def _words(text: str) -> str:
     return " ".join(_UNSAFE.sub(" ", text or "").split())
 
 
-def safe_value(value: Optional[str]) -> str:
-    """A step's quoted value made safe for every target: no quote to end it early, no
-    newline to split the step, no table/outline syntax."""
-    return " ".join(re.sub(r"[\"\\|<>]", "'", value or "").split())
+# The line boundaries besides \n and \r that Python's str.splitlines breaks at — behave reads a
+# feature with it, so one raw in a step splits the step and the whole feature fails to parse.
+_LINE_BOUNDARIES = "\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+
+
+def step_value(value: Optional[str]) -> str:
+    """A step's value as written between the quotes of a Gherkin step — escaped, never
+    altered: ``\\`` ``"`` and line breaks become ``\\\\`` ``\\"`` ``\\n`` ``\\r``, any other
+    line boundary (see ``_LINE_BOUNDARIES``) ``\\uXXXX``, and every step definition un-escapes
+    it (``\\X`` -> ``X``, ``\\n``/``\\r``/``\\uXXXX`` -> that character), so a BDD kit types
+    and compares exactly what the Page-Object kit does. A ``'`` right after a backslash is
+    escaped as well: Cucumber's ``{string}`` itself turns ``\\'`` (and ``\\"``) into the bare
+    quote, and must not eat a backslash the value really has."""
+    out: List[str] = []
+    prev = ""
+    for ch in value or "":
+        if ch in '\\"' or (ch == "'" and prev == "\\"):
+            out.append("\\" + ch)
+        elif ch in _LINE_BOUNDARIES:
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append({"\n": "\\n", "\r": "\\r"}.get(ch, ch))
+        prev = ch
+    return "".join(out)
+
+
+def table_cell(value: str) -> str:
+    """A :func:`step_value` as a Scenario Outline's Examples cell: the Gherkin parser
+    un-escapes ``\\\\`` and ``\\|`` in a cell before substituting it into the step."""
+    return value.replace("\\", "\\\\").replace("|", "\\|")
 
 
 def _label(page: PageDef, key: str) -> str:
@@ -246,7 +272,7 @@ def _lines(catalog: _Catalog, start: str, calls: List[Call], with_given: bool) -
             steps.append(GherkinStep(d.keyword, d))
             continue
         d = catalog.get(call.page, op, call.element)
-        steps.append(GherkinStep(d.keyword, d, safe_value(call.value) if d.has_param else None))
+        steps.append(GherkinStep(d.keyword, d, step_value(call.value) if d.has_param else None))
     prev = None
     for s in steps:
         clause = s.step.keyword
@@ -387,6 +413,6 @@ def render_feature(feature: Feature, app_name: str) -> str:
         if sc.examples:
             columns, rows = sc.examples
             out += ["", "    Examples:", "      | " + " | ".join(columns) + " |"]
-            out += ["      | " + " | ".join(row) + " |" for row in rows]
+            out += ["      | " + " | ".join(table_cell(cell) for cell in row) + " |" for row in rows]
         out.append("")
     return "\n".join(out)
