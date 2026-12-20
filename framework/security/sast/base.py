@@ -57,6 +57,7 @@ class VulnerabilityType(Enum):
     SCREENSHOT_ENABLED = "screenshot_enabled"
     BACKUP_ENABLED = "backup_enabled"
     DEBUGGABLE = "debuggable_app"
+    DANGEROUS_PERMISSION = "dangerous_permission"
 
     # Deserialization
     UNSAFE_DESERIALIZATION = "unsafe_deserialization"
@@ -105,6 +106,7 @@ VULN_TYPE_DEFAULTS: Dict[VulnerabilityType, tuple] = {
     VulnerabilityType.SCREENSHOT_ENABLED: (Severity.LOW, "CWE-200"),
     VulnerabilityType.BACKUP_ENABLED: (Severity.MEDIUM, "CWE-530"),
     VulnerabilityType.DEBUGGABLE: (Severity.CRITICAL, "CWE-489"),
+    VulnerabilityType.DANGEROUS_PERMISSION: (Severity.INFO, "CWE-250"),
     # Deserialization / traversal / xss
     VulnerabilityType.UNSAFE_DESERIALIZATION: (Severity.HIGH, "CWE-502"),
     VulnerabilityType.PATH_TRAVERSAL: (Severity.HIGH, "CWE-22"),

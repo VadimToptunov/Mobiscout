@@ -14,6 +14,29 @@ from framework.security.advanced.base import (
 
 logger = logging.getLogger(__name__)
 
+# ``android:networkSecurityConfig="@xml/<name>"`` on a manifest's <application>.
+_NSC_REF = re.compile(r'networkSecurityConfig\s*=\s*["\']@xml/([\w.]+)["\']')
+
+
+def _network_security_configs(source_dir: Path) -> List[Path]:
+    """The network-security-config files of the Android project under ``source_dir``.
+
+    ``source_dir`` may be the project root, a Gradle module or a ``src/main`` dir, so the
+    conventional ``res/xml/network_security_config.xml`` is searched at any depth (a module keeps
+    it at ``src/main/res/xml``), plus whatever file each manifest names in
+    ``android:networkSecurityConfig`` (``res/xml`` next to that manifest).
+    """
+    found = {source_dir / "res" / "xml" / "network_security_config.xml"}
+    found.update(source_dir.rglob("res/xml/network_security_config.xml"))
+    for manifest in source_dir.rglob("AndroidManifest.xml"):
+        try:
+            text = manifest.read_text(encoding="utf-8", errors="ignore")
+        except OSError as e:
+            logger.warning(f"Could not read {manifest}: {e}")
+            continue
+        found.update(manifest.parent / "res" / "xml" / f"{name}.xml" for name in _NSC_REF.findall(text))
+    return sorted(p for p in found if p.exists())
+
 
 class CertificatePinningAnalyzer:
     """
@@ -61,8 +84,7 @@ class CertificatePinningAnalyzer:
         has_bypass = False
 
         # Check for network security config
-        network_config = source_dir / "res" / "xml" / "network_security_config.xml"
-        if network_config.exists():
+        for network_config in _network_security_configs(source_dir):
             try:
                 content = network_config.read_text(encoding="utf-8", errors="ignore")
                 if any(p.search(content) for p in self.android_pinning_patterns[2:4]):
@@ -111,17 +133,17 @@ class CertificatePinningAnalyzer:
                             )
                         )
 
-        # Check if pinning is missing entirely
+        # Pinning is extra hardening, not a baseline requirement: none found is a note, not a risk.
         if not has_pinning and not has_bypass:
             vulnerabilities.append(
                 SecurityVulnerability(
                     id="CERT-NO-PINNING",
-                    title="No Certificate Pinning Implemented",
-                    description="The app does not implement certificate pinning, making it vulnerable "
-                    "to man-in-the-middle attacks using rogue certificates.",
+                    title="No certificate pinning found",
+                    description="No certificate pinning was found in the source or network security config. "
+                    "Pinning is extra hardening against rogue certificates, not a baseline requirement.",
                     owasp_category=OWASPMobileTop10.M5_INSECURE_COMMUNICATION,
-                    risk_level=RiskLevel.HIGH,
-                    cvss_score=7.5,
+                    risk_level=RiskLevel.INFO,
+                    cvss_score=0.0,
                     cwe_ids=[295],
                     location="Application-wide",
                     evidence="No certificate pinning patterns found in source code",
@@ -185,11 +207,12 @@ class CertificatePinningAnalyzer:
             vulnerabilities.append(
                 SecurityVulnerability(
                     id="CERT-NO-PINNING-IOS",
-                    title="No Certificate Pinning Implemented",
-                    description="The iOS app does not implement certificate pinning.",
+                    title="No certificate pinning found",
+                    description="No certificate pinning was found in the iOS source. "
+                    "Pinning is extra hardening against rogue certificates, not a baseline requirement.",
                     owasp_category=OWASPMobileTop10.M5_INSECURE_COMMUNICATION,
-                    risk_level=RiskLevel.HIGH,
-                    cvss_score=7.5,
+                    risk_level=RiskLevel.INFO,
+                    cvss_score=0.0,
                     cwe_ids=[295],
                     location="Application-wide",
                     evidence="No certificate pinning patterns found",

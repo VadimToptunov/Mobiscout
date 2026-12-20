@@ -164,10 +164,11 @@ def test_full_with_source_still_reports_missing_pinning(runner, tmp_path):
         security, ["full", _project(tmp_path, {"Main.kt": "fun main() = println(1)\n"}), "-p", "android", "-n", "App"]
     )
     _no_crash(result)
-    assert "M5: Insecure Communication" in result.output  # No Certificate Pinning, from real source
+    assert "M5: Insecure Communication" in result.output  # No certificate pinning (info), from real source
     assert "Not analysed" not in result.output
-    assert "HIGH RISK - Action recommended" in result.output
-    assert result.exit_code == 1
+    # Missing pinning is an INFO note; the missing root detection (MEDIUM) sets the verdict.
+    assert "MODERATE RISK - Review recommended" in result.output
+    assert result.exit_code == 0
 
 
 # Hardcoded secrets, Privacy compliance and Secure coding were recorded as run even when they
