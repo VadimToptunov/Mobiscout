@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from framework.codegen.launch_args import non_extra_args
-from framework.crawler.coverage_report import describe_stop_reason
+from framework.crawler.coverage_report import NOT_REACHED_HEADING, describe_stop_reason
 
 # A target's rendered files: target id -> {kit-relative path under the target: content}.
 Rendered = Dict[str, Dict[str, str]]
@@ -391,6 +391,9 @@ def kit_readme(
         *[f"- {line}" for line in found],
         "",
     ]
+    # Right under what was found: what was not, so "N screens mapped" never reads as the whole app.
+    if coverage.not_explored:
+        lines += [f"## {NOT_REACHED_HEADING}", "", *coverage.not_explored_markdown(), ""]
     lines += _defects_section(defects, tests_elsewhere)
     lines += ["## Run the tests", ""]
     if tests_elsewhere:

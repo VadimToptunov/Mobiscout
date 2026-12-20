@@ -39,6 +39,16 @@ class KitReportTest {
     }
 
     @Test
+    fun `a crawl that left something behind never says it explored everything`() {
+        val s = summary("""{"screens": 6, "stop_reason": "explored_with_gaps"}""")
+        assertEquals(
+            "Explored 6 screen(s), but not everything — the kit README lists what was not reached and why.",
+            KitReport.stopReasonText(s, 40),
+        )
+        assertFalse(KitReport.canCrawlDeeper(s))
+    }
+
+    @Test
     fun `time and plateau stops can crawl deeper, device errors and cancels cannot`() {
         assertTrue(KitReport.canCrawlDeeper(summary("""{"stop_reason": "time_budget"}""")))
         assertTrue(KitReport.canCrawlDeeper(summary("""{"stop_reason": "novelty_plateau"}""")))

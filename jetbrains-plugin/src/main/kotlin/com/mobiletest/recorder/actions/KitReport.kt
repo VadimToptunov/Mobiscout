@@ -37,6 +37,8 @@ internal object KitReport {
         val screens = int(summary, "screens")
         return when (string(summary, "stop_reason")) {
             "explored" -> "Explored everything reachable."
+            "explored_with_gaps" -> "Explored $screens screen(s), but not everything — the kit README lists " +
+                "what was not reached and why."
             "step_budget" -> "Stopped at the ${maxSteps?.let { "$it-step" } ?: "step"} budget after $screens " +
                 "screen(s) — more of the app is likely unexplored."
             "time_budget" -> "Stopped at the time budget after $screens screen(s) — more of the app is likely unexplored."

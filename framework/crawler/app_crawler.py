@@ -22,7 +22,7 @@ import re
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Deque, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Deque, Dict, Iterable, List, Optional, Tuple
 
 from framework.crawler.errors import CrawlerDriverError
 from framework.crawler.form_values import (
@@ -35,6 +35,7 @@ from framework.crawler.form_values import (
     _sample_value,
 )
 from framework.crawler.models import (
+    BUDGET_STOPS,
     CrawlElement,
     CrawlResult,
     CrawlerDriver,
@@ -131,6 +132,22 @@ def _id_words(resource_id: str) -> str:
     name = (resource_id or "").rsplit("/", 1)[-1]
     name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", name)
     return re.sub(r"[_\-.]+", " ", name).strip()
+
+
+def _control_name(element: CrawlElement) -> str:
+    """How the "not reached" ledger names a control: what it shows, else its id as words."""
+    return element.label.strip() or _id_words(element.resource_id) or "an unlabelled control"
+
+
+def note_empty_screens(result: CrawlResult, app_package: str) -> None:
+    """Put every screen the crawl could read nothing on in the "not reached" ledger: no
+    control of the app to tap and no text of it to check. That is a WebView, Flutter or game
+    canvas the tree does not see into, or a screen still loading when it was read — the kit
+    then holds that screen and nothing behind it."""
+    for fingerprint, screen in result.screens.items():
+        own = [e for e in screen.elements if e.package in ("", app_package)]
+        if not any(e.clickable or (e.text or "").strip() or (e.content_desc or "").strip() for e in own):
+            result.note_gap("empty_screen", where=fingerprint)
 
 
 # Tap-order priority by semantic role (lower = tapped sooner). High-leverage
@@ -329,6 +346,11 @@ class AppCrawler:
         as blocked only when ``money_context`` — the screen shows a money field. So an OTP
         "Send code" or a chat "Send" is still crawled, while "Send" on a transfer form is not.
         """
+        return self._block_token(element, money_context) is not None
+
+    def _block_token(self, element: CrawlElement, money_context: bool = False) -> Optional[str]:
+        """The blocklist token that keeps this control from being tapped, or None (see
+        :meth:`_blocked`)."""
         # Every name the control shows (text and content-desc can differ: "Edit" / "Delete").
         # The id is read only when it shows none — an icon button ("btn_delete",
         # "deleteAccountButton"); a labelled control's id names its flow, not its action
@@ -342,8 +364,26 @@ class AppCrawler:
                 continue
             if self._context_gated and not money_context and b in _CONTEXT_FINANCIAL_LABELS:
                 continue  # ambiguous verb, no money field on this screen → not blocked
+            return b
+        return None
+
+    def _note_blocked(self, result: CrawlResult, element: CrawlElement, where: str, money_context: bool) -> bool:
+        """Whether ``element`` is blocked; a blocked control goes in the "not reached" ledger
+        with why (it may move money, delete data, or is on the caller's blocklist). A
+        session-ender (Log out) is left out: leaving the session reaches no screen of the app."""
+        token = self._block_token(element, money_context)
+        if token is None:
+            return False
+        if token in _FINANCIAL_LABELS:
+            reason = "moves_money"
+        elif token in DESTRUCTIVE_BLOCKLIST:
+            reason = "destructive"
+        elif token in SESSION_BLOCKLIST:
             return True
-        return False
+        else:
+            reason = "blocklisted"
+        result.note_gap(reason, _control_name(element), where)
+        return True
 
     def _money_screen(self, screen: CrawlScreen) -> bool:
         """Does this screen involve money (a currency symbol / amount field)? Gates the
@@ -710,7 +750,13 @@ class AppCrawler:
             )
             result.ended_early = f"unexpected device error after {len(result.screens)} screen(s): {type(exc).__name__}"
             _stopped(result, "device_error")
-        _stopped(result, "explored")  # no budget, cancel or device error ended it first
+        if result.stop_reason == "device_error":
+            result.note_gap("device_error")  # the rest of the app, past the screens mapped so far
+        note_empty_screens(result, self.app_package)
+        result.forget_reached()
+        # No budget, cancel or device error ended it first: it ran out of things to try. That
+        # reads "explored" only when it left nothing behind.
+        _stopped(result, "explored_with_gaps" if result.not_explored else "explored")
         result.auth_sequence = list(self._fired_waypoints)  # gates in the order passed, for codegen
         return result
 
@@ -826,10 +872,11 @@ class AppCrawler:
         roots: List[Tuple[CrawlElement, CrawlScreen]] = []
         seen_fps = set()
         money = self._money_screen(home)
-        for tab in nav:
+        for index, tab in enumerate(nav):
             if not self._within_budget(result):
+                self._note_untried(result, home.fingerprint, nav[index:], money)
                 break
-            if self._blocked(tab, money_context=money):
+            if self._note_blocked(result, tab, home.fingerprint, money):
                 continue
             self.driver.tap(*tab.center)
             result.steps += 1
@@ -838,6 +885,7 @@ class AppCrawler:
                 continue
             section = parse_screen(self.driver.page_source())
             if not section.fingerprint:
+                result.note_gap("unreadable_screen", _control_name(tab), home.fingerprint)
                 continue
             result.transitions.append(Transition(home.fingerprint, tab, section.fingerprint))
             if section.fingerprint in seen_fps:
@@ -848,11 +896,24 @@ class AppCrawler:
             self._handle_form(result, section)  # exercise a section root's form both ways
             roots.append((tab, section))
 
-        for tab, section in roots:
+        for index, (tab, section) in enumerate(roots):
             if not self._within_budget(result):
+                for _tab, untried in roots[index:]:
+                    self._note_untried(
+                        result,
+                        untried.fingerprint,
+                        self._own_interactive(untried, exclude_nav=True),
+                        self._money_screen(untried),
+                    )
                 break
             if not self._reanchor(tab, section.fingerprint, result):
-                continue  # can't get back to this section; its root is still mapped
+                # Can't get back to this section: its root is mapped, nothing inside it is.
+                todo = self._own_interactive(section, exclude_nav=True)
+                money = self._money_screen(section)
+                left = sum(1 for e in todo if not self._blocked(e, money_context=money))
+                if left:
+                    result.note_gap("lost_navigation", _control_name(tab), section.fingerprint, left)
+                continue
             self._dfs(
                 result,
                 section.fingerprint,
@@ -1066,6 +1127,16 @@ class AppCrawler:
             return True
         return False
 
+    def _note_untried(self, result: CrawlResult, where: str, todo: Iterable[CrawlElement], money: bool) -> None:
+        """A budget ran out with ``todo`` still queued on screen ``where``: put the controls of
+        the app it would have tapped in the "not reached" ledger, under the budget's name. Not
+        after a cancel or a device error — those already say the kit is partial."""
+        if result.stop_reason not in BUDGET_STOPS:
+            return
+        left = sum(1 for e in todo if self._own(e) and not self._blocked(e, money_context=money))
+        if left:
+            result.note_gap(result.stop_reason, where=where, count=left)
+
     def _within_budget(self, result: CrawlResult) -> bool:
         """All three budgets: the step count, the wall clock (when set), and the
         novelty plateau (when set). Checked at every loop boundary so a slow device
@@ -1197,7 +1268,7 @@ class AppCrawler:
                 continue
 
             element = todo.popleft()
-            if self._blocked(element, money_context=frame.money) or not self._own(element):
+            if not self._own(element) or self._note_blocked(result, element, current_fp, frame.money):
                 continue
 
             x, y = element.center
@@ -1219,6 +1290,9 @@ class AppCrawler:
             # screen on the first empty read.
             new_screen = self._read_content_screen()
             if not new_screen.fingerprint:
+                # The device returned nothing for the screen this opened: nothing on it, or
+                # behind it, was explored.
+                result.note_gap("unreadable_screen", _control_name(element), current_fp)
                 continue
             self._relaunched = False  # the crawl stands on a screen it has just read
 
@@ -1276,7 +1350,9 @@ class AppCrawler:
                 # but never explored — don't tap Subscribe/Update (spends money /
                 # leaves the app) or loop on a challenge we must not solve; record
                 # it and back out to the parent.
-                if terminal_obstacle(new_screen) is not None:
+                obstacle = terminal_obstacle(new_screen)
+                if obstacle is not None:
+                    result.note_gap(obstacle, _control_name(element), current_fp)
                     result.steps += 1
                     frame.synced = self._go_back(current_fp)
                     continue
@@ -1294,6 +1370,9 @@ class AppCrawler:
                     )
                 )
             else:
+                if new_screen.fingerprint not in result.screens:
+                    # A new screen past the depth limit: neither recorded nor explored.
+                    result.note_gap("depth_limit", _control_name(element), current_fp, leads_to=new_screen.fingerprint)
                 # Already seen — but if an earlier visit was cut short here, we are standing
                 # on that screen again, which is the one moment its parked work is reachable.
                 # Take it now instead of backing out and losing it a second time.
@@ -1305,3 +1384,21 @@ class AppCrawler:
                 result.steps += 1
                 frame.synced = self._go_back(current_fp)
                 self._note_back(result, new_screen.fingerprint, current_fp, frame.synced)
+        self._note_left_behind(result, stack, pending)
+
+    def _note_left_behind(
+        self, result: CrawlResult, stack: List["_Frame"], pending: Dict[str, Deque["CrawlElement"]]
+    ) -> None:
+        """What one depth-first walk still owed when it ended, in the "not reached" ledger:
+        queued on the frames a budget cut short (under the budget's name), or parked on a
+        screen the crawl never got back to (``lost_navigation``)."""
+        for frame in stack:
+            self._note_untried(result, frame.fingerprint, frame.todo, frame.money)
+        for fingerprint, parked in pending.items():
+            if stack or result.stop_reason in BUDGET_STOPS:
+                self._note_untried(result, fingerprint, parked, False)
+                continue
+            money = self._money_screen(result.screens[fingerprint]) if fingerprint in result.screens else False
+            left = sum(1 for e in parked if self._own(e) and not self._blocked(e, money_context=money))
+            if left:
+                result.note_gap("lost_navigation", where=fingerprint, count=left)
