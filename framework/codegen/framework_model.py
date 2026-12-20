@@ -29,12 +29,11 @@ from framework.crawler.to_codegen import (
     _ASSERTABLE_SCORE,
     Chrome,
     _chrome,
-    _chrome_key,
     _looks_like_data,
     _looks_verbose,
+    _own,
     _owned,
-    _root_title,
-    _title_element,
+    _screen_title,
     selector_for,
 )
 
@@ -187,10 +186,11 @@ def _label(e: CrawlElement) -> str:
 def _element_key(e: CrawlElement) -> str:
     """A readable, valid identifier stem for an element's methods (``sign_in`` ->
     ``tap_sign_in``). A paragraph is never a name — it becomes ``description`` — and nor is a
-    value (an amount, a count, an emoji): an element that has an id is named by it."""
+    displayed value (an amount, a count, an emoji): a value that has an id is named by it. A
+    control's label still names it — keypad keys sharing one id are ``e_1``..``e_0``."""
     rid = e.resource_id.split("/")[-1] if e.resource_id else ""
     raw = (e.content_desc or e.text or rid or e.class_name.split(".")[-1] or "").strip()
-    if rid and raw != rid and _looks_like_data(raw):
+    if rid and raw != rid and not e.clickable and _looks_like_data(raw):
         raw = rid  # an amount or count names nothing: "home.totalBalance", not "e_17_379_28"
     if _looks_verbose(raw):
         raw = rid or ("description" if not e.clickable else e.class_name.split(".")[-1])
@@ -222,16 +222,15 @@ def _pascal_ident(text: str) -> str:
 
 
 def _page_stem(index: int, owned: List[CrawlElement], chrome: Chrome = frozenset()) -> Tuple[str, str]:
-    """(class stem, human title) from the screen's real title — not its first text, which
-    is often a description paragraph, nor ``chrome`` most screens share (an app-bar title
-    names none of them). Then the screen's root container id (``notifications.root``); a
-    control-only screen is named after its salient control; failing everything, ``Screen{N}``."""
-    title_el = _title_element(owned, chrome)
-    titles = [title_el.text.strip()] if title_el is not None else []
-    titles.append(_root_title(owned, chrome))
+    """(class stem, human title) from the title the screen's tests are named after
+    (:func:`_screen_title`) — not its first text, which is often a description paragraph,
+    nor ``chrome`` most screens share (an app-bar title names none of them). Failing that, a
+    control-only screen is named after a clickable's label; failing everything, ``Screen{N}``."""
+    own = _own(owned, chrome)
+    titles = [_screen_title(owned, chrome)]
     for e in owned:
         label = (e.label or "").strip()
-        if e.clickable and label and _chrome_key(e, []) not in chrome and not _looks_verbose(label):
+        if e.clickable and label and not _looks_verbose(label) and own(e):
             titles.append(label)
     for title in filter(None, titles):  # pascal("") is a placeholder name, not a title
         stem = _pascal_ident(title)

@@ -13,7 +13,7 @@ import pytest
 from framework.codegen.framework_model import _element_key, build_framework_model
 from framework.crawler.app_crawler import CrawlElement, CrawlResult, CrawlScreen
 from framework.crawler.models import Transition
-from framework.crawler.to_codegen import _chrome, _screen_title, build_test_model
+from framework.crawler.to_codegen import _chrome, _looks_like_data, _screen_title, build_test_model
 
 
 @pytest.fixture(autouse=True)
@@ -206,3 +206,235 @@ def test_the_renamed_pom_kit_runs_green(crawl, tmp_path):
     assert (kit / "pages" / "notifications_page.py").is_file(), sorted(p.name for p in (kit / "pages").iterdir())
     proc = _run_pytest(kit, _fake_app(result, "com.x"))
     assert proc.returncode == 0, f"renamed POM kit failed against a healthy app:\n{proc.stdout}\n{proc.stderr}"
+
+
+# --- Regressions vs master the chrome heuristic must not cause (review of #648) ---------------
+
+
+def _edit(rid, bounds):
+    return _el(rid=rid, clk=True, bounds=bounds, cls="android.widget.EditText")
+
+
+def _case_names(result):
+    return [c.name for c in build_test_model(result, "com.x").cases]
+
+
+def test_state_variants_of_one_screen_do_not_make_its_title_chrome():
+    # A login form before and after a failed submit is one screen recorded twice: its heading
+    # is on 2 of 3 screens only because of that, not because every screen shares it.
+    def login(extra=()):
+        return [
+            _el("Sign in", bounds=(0, 100, 1080, 200)),
+            _edit("com.x:id/username", (0, 400, 1080, 500)),
+            _edit("com.x:id/password", (0, 600, 1080, 700)),
+            _tap("com.x:id/login", "Log in", (0, 900, 1080, 1000)),
+        ] + list(extra)
+
+    plain, failed = login(), login([_el("Wrong password", rid="com.x:id/error", bounds=(0, 750, 1080, 800))])
+    home = [_el("Dashboard", bounds=(0, 100, 1080, 200)), _tap("com.x:id/logout", "Log out")]
+    result = _result(
+        ("login", plain),
+        ("login_err", failed),
+        ("home", home),
+        taps=[("login", plain[3], "home"), ("login", plain[3], "login_err")],
+    )
+    assert _page_names(result) == ["SignIn", "SignIn2", "Dashboard"]
+    names = _case_names(result)
+    assert "rejects_invalid_input_on_sign_in" in names, names
+    assert not any("wrong_password" in n or "username" in n for n in names), names
+
+
+def test_a_toolbar_title_outside_the_screen_root_still_names_it():
+    # Single-activity app: the activity Toolbar holds each destination's title, outside the
+    # fragment root (``orders_screen``), whose rows carry a "Pending" status.
+    def screen(title, root, rows):
+        els = [
+            _el(title, rid="com.x:id/toolbar_title", bounds=(0, 60, 1080, 160)),
+            _el(rid=f"com.x:id/{root}", cls="android.widget.FrameLayout", bounds=(0, 200, 1080, 2200)),
+        ]
+        for i, row in enumerate(rows):
+            els.append(_tap("com.x:id/row", row, bounds=(0, 300 + i * 120, 1080, 400 + i * 120)))
+            els.append(_el("Pending", rid="com.x:id/status", bounds=(800, 300 + i * 120, 1080, 400 + i * 120)))
+        return els
+
+    result = _result(
+        ("o", screen("Order history", "orders_screen", ["Coffee beans", "Tea set"])),
+        ("p", screen("Payment methods", "payments_screen", ["Visa", "Mastercard"])),
+    )
+    assert _page_names(result) == ["OrderHistory", "PaymentMethods"]
+
+
+def test_a_control_whose_id_ends_like_a_root_is_not_the_screen_root():
+    android = [
+        _el("Orders", bounds=(0, 100, 1080, 200)),
+        _el("Order A", rid="com.x:id/row", bounds=(0, 300, 1080, 400)),
+        _tap("com.x:id/btn_next_page", "Next", (0, 1800, 1080, 1900)),
+    ]
+    assert _screen_title(android) == "Orders"
+    ios = [
+        _el("Payment sent", cls="XCUIElementTypeStaticText", bounds=(0, 100, 390, 150)),
+        _el(
+            rid="goToHomeScreen", desc="Back to home", clk=True, cls="XCUIElementTypeButton", bounds=(20, 700, 370, 750)
+        ),
+    ]
+    assert _screen_title(ios) == "Payment sent"
+
+
+def test_a_full_screen_clickable_does_not_make_headings_controls():
+    # Compose ``Modifier.clickable { clearFocus() }`` on the body: every heading lies inside a
+    # clickable, yet "Home" the heading is still not the "Home" tab every screen shows.
+    tabs = [
+        _tap(f"com.x:id/tab_{n.lower()}", n, bounds=(i * 360, 2200, i * 360 + 360, 2300))
+        for i, n in enumerate(["Home", "Cards", "Profile"])
+    ]
+
+    def screen(name, body):
+        return [
+            _el(cls="android.view.View", clk=True, bounds=(0, 0, 1080, 2150)),
+            _el(name, bounds=(0, 100, 1080, 200)),
+            _tap(f"com.x:id/{body}", body.replace("_", " ").capitalize(), bounds=(0, 500, 1080, 600)),
+        ] + tabs
+
+    result = _result(
+        ("h", screen("Home", "send_money")),
+        ("c", screen("Cards", "freeze_card")),
+        ("p", screen("Profile", "edit_details")),
+        taps=[("h", tabs[1], "c"), ("h", tabs[2], "p")],
+    )
+    assert _page_names(result) == ["Home", "Cards", "Profile"]
+    names = _case_names(result)  # test names come from the same title as the page classes
+    assert {"tapping_cards_opens_cards", "tapping_profile_opens_profile"} <= set(names), names
+
+
+def test_chrome_inside_every_full_window_root_is_still_chrome():
+    def screen(root, heading, btn):
+        return [
+            _el(rid=root, cls="android.view.View", bounds=(0, 0, 1080, 2400)),
+            _el("Home", bounds=(55, 121, 561, 219)),
+            _el(heading, bounds=(0, 300, 1080, 400)),
+            _tap(btn, btn.split(".")[-1], bounds=(0, 1000, 1080, 1100)),
+        ]
+
+    result = _result(
+        ("a", screen("home.root", "Total balance", "home.seeAll")),
+        ("b", screen("notifications.root", "Notifications", "n.markRead")),
+        ("c", screen("transactions.root", "Transactions", "t.filter")),
+        ("d", screen("cards.root", "Cards", "c.freeze")),
+    )
+    assert _page_names(result) == ["TotalBalance", "Notifications", "Transactions", "Cards"]
+
+
+def test_keypad_digits_sharing_one_id_keep_their_digit_keys():
+    keys = [_tap("com.x:id/key", d, bounds=(i * 100, 1500, i * 100 + 90, 1600)) for i, d in enumerate("1234567890")]
+    result = _result(("pad", [_el("Enter passcode", bounds=(0, 100, 1080, 200))] + keys))
+    page = build_framework_model(result, build_test_model(result, "com.x"), "com.x").pages[0]
+    assert [e.key for e in page.elements if e.role == "tap"] == [f"e_{d}" for d in "1234567890"]
+
+
+def test_wizard_step_titles_name_their_screens():
+    def step(n):
+        return [
+            _el(f"Step {n} of 3", bounds=(0, 100, 1080, 200)),
+            _edit(f"com.x:id/field{n}", (0, 400, 1080, 500)),
+            _tap("com.x:id/cont", "Continue", (0, 900, 1080, 1000)),
+        ]
+
+    assert _page_names(_result(("a", step(1)), ("b", step(2)))) == ["Step1Of3", "Step2Of3"]
+
+
+def test_a_load_more_button_or_list_row_root_does_not_scope_the_title():
+    heading = _el("Transactions", rid="com.x:id/toolbar_title", bounds=(0, 100, 1080, 200))
+    row = _el("Coffee shop", rid="com.x:id/merchant", bounds=(0, 300, 1080, 400))
+    more = _tap("com.x:id/next_page", "Load more", bounds=(0, 1800, 1080, 1900))
+    assert _screen_title([heading, row, more]) == "Transactions"
+    listing = [heading]
+    for i, name in enumerate(["Coffee shop", "Bookstore", "Grocer"]):
+        y = 300 + i * 100
+        listing.append(
+            _el(rid="com.x:id/item_root", clk=True, bounds=(0, y, 1080, y + 100), cls="android.widget.LinearLayout")
+        )
+        listing.append(_el(name, rid="com.x:id/merchant", bounds=(10, y + 10, 1000, y + 90)))
+    assert _screen_title(listing) == "Transactions"
+
+
+def test_a_tab_bar_root_after_the_screen_root_does_not_name_the_screen():
+    def tab_bar():
+        bar = [_el(rid="tabBar.root", bounds=(0, 2000, 1080, 2200), cls="android.view.ViewGroup")]
+        for i, n in enumerate(["Home", "Cards", "Profile"]):
+            bar.append(_tap(f"tab.{n.lower()}", "", (i * 360, 2000, i * 360 + 360, 2200)))
+            bar.append(_el(n, bounds=(i * 360 + 10, 2100, i * 360 + 350, 2190)))
+        return bar
+
+    def screen(root, heading, rid, label):
+        return [
+            _el(rid=root, bounds=(0, 0, 1080, 2000), cls="android.view.ViewGroup"),
+            _el(heading, bounds=(0, 100, 1080, 200)),
+            _tap(rid, label, (0, 500, 1080, 600)),
+        ] + tab_bar()
+
+    home = screen("home.root", "Total balance", "home.send", "Send money")
+    cards = screen("cards.root", "My cards", "cards.add", "Add card")
+    assert _page_names(_result(("home", home), ("cards", cards), taps=[("home", home[5], "cards")])) == [
+        "TotalBalance",
+        "MyCards",
+    ]
+
+
+def test_the_screen_overlays_sit_on_keeps_its_name():
+    # A dialog and a bottom sheet keep Settings in the tree: Settings' own heading is on 3 of 3
+    # screens, yet it is the Settings screen's name, not chrome.
+    def settings():
+        return [
+            _el("Settings", rid="com.x:id/title", bounds=(0, 100, 1080, 200)),
+            _tap("com.x:id/language", "Language", (0, 300, 1080, 400)),
+            _tap("com.x:id/delete_account", "Delete account", (0, 500, 1080, 600)),
+        ]
+
+    main = settings()
+    dialog = settings() + [
+        _el("Delete account?", rid="android:id/alertTitle", bounds=(100, 800, 980, 900)),
+        _tap("android:id/button1", "Delete", (600, 1000, 980, 1100)),
+    ]
+    sheet = settings() + [
+        _el("Choose language", rid="com.x:id/sheet_title", bounds=(0, 1200, 1080, 1300)),
+        _tap("com.x:id/lang_en", "English", (0, 1400, 1080, 1500)),
+    ]
+    result = _result(
+        ("settings", main),
+        ("dialog", dialog),
+        ("sheet", sheet),
+        taps=[("settings", main[2], "dialog"), ("settings", main[1], "sheet")],
+    )
+    assert _page_names(result)[0] == "Settings"
+    assert "settings_screen_shows_expected_controls" in _case_names(result)
+
+
+def test_a_keypad_key_is_keyed_by_its_digit_not_its_position():
+    keys = [_tap("com.x:id/keypad_key", d, (0, 1000 + i * 10, 100, 1010 + i * 10)) for i, d in enumerate("1234567890")]
+    assert [_element_key(k) for k in keys] == [f"e_{d}" for d in "1234567890"]
+
+
+@pytest.mark.parametrize("title", ["Step 1 of 3", "Level 2 verification", "Tier 1 account", "Section 5"])
+def test_a_title_with_a_number_in_it_is_still_a_name(title):
+    owned = [_el(title, bounds=(0, 100, 1080, 200)), _tap("com.x:id/continue_btn", "Continue", (0, 900, 1080, 1000))]
+    assert _screen_title(owned) == title
+    assert not _looks_like_data(title)
+
+
+@pytest.mark.parametrize(
+    "text, data",
+    [
+        ("iPhone 15", False),
+        ("Level 2", False),
+        ("2FA", False),
+        ("Web3", False),
+        ("€4.80", True),
+        ("4 transactions", True),
+        ("Today 19:40", True),
+        ("Tuesday 8 Jul", True),
+        ("May 2024", True),
+        ("12", True),
+    ],
+)
+def test_names_with_numbers_are_names_and_values_are_data(text, data):
+    assert _looks_like_data(text) is data
