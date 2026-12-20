@@ -27,7 +27,7 @@ class CaptureScreenshotAction : AnAction() {
         if (sessionId == null) {
             Notifier.info(
                 project,
-                "No Session",
+                "No device session",
                 "No active device session. Open the Mobiscout tool window → Screen tab → Start Session first.",
             )
             return
@@ -51,7 +51,12 @@ class CaptureScreenshotAction : AnAction() {
                     Base64.getDecoder().decode(base64Data)
                 } catch (ex: Exception) {
                     ApplicationManager.getApplication().invokeLater {
-                        Notifier.error(project, "Error", "Failed to capture screenshot: ${ex.message}")
+                        Notifier.error(
+                            project,
+                            "Screenshot",
+                            "Couldn't capture the screen: ${Notifier.userMessage(ex)}",
+                            Notifier.showEngineLogAction(project),
+                        )
                     }
                     return
                 }
@@ -74,7 +79,7 @@ class CaptureScreenshotAction : AnAction() {
         val fileWrapper = saveDialog.save(null as VirtualFile?, "screenshot.png") ?: return
         val file = fileWrapper.file
         file.writeBytes(imageBytes)
-        Notifier.info(project, "Success", "Screenshot saved to ${file.absolutePath}")
+        Notifier.info(project, "Screenshot saved", file.absolutePath)
     }
 
     override fun getActionUpdateThread() = ActionUpdateThread.BGT

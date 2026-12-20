@@ -82,7 +82,7 @@ class InspectorPanel(
     }
 
     private inner class CopyLocatorAction :
-        AnAction("Copy locator", "Copy the most stable locator for the selected element", AllIcons.Actions.Copy) {
+        AnAction("Copy Locator", "Copy the most stable locator for the selected element", AllIcons.Actions.Copy) {
         override fun getActionUpdateThread() = ActionUpdateThread.EDT
         override fun update(e: AnActionEvent) {
             e.presentation.isEnabled = elementList.selectedValue != null
@@ -92,7 +92,7 @@ class InspectorPanel(
     }
 
     private inner class GenerateSelectorAction :
-        AnAction("Generate selector", "Generate a ranked self-healing selector", AllIcons.Actions.IntentionBulb) {
+        AnAction("Generate Selector", "Generate a ranked self-healing selector", AllIcons.Actions.IntentionBulb) {
         override fun getActionUpdateThread() = ActionUpdateThread.EDT
         override fun update(e: AnActionEvent) {
             e.presentation.isEnabled = elementList.selectedValue != null
@@ -124,7 +124,7 @@ class InspectorPanel(
                 } catch (e: Exception) {
                     // The daemon returns actionable errors here — keep the text instead of a
                     // generic "failed" that hides the real cause.
-                    error = e.message ?: e.toString()
+                    error = Notifier.userMessage(e)
                     null
                 }
 
@@ -187,7 +187,7 @@ class InspectorPanel(
                         ?.call("selector/generate", mapOf("platform" to currentPlatform, "element" to elementParams(e)))
                         ?.getResultOrThrow()
                 } catch (ex: Exception) {
-                    error = ex.message ?: ex.toString()
+                    error = Notifier.userMessage(ex)
                     null
                 }
 

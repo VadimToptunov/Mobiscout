@@ -225,6 +225,8 @@ class CoverageReport:
 
     screens: List[ScreenCoverage] = field(default_factory=list)
     cases: int = 0
+    # Why the crawl stopped (CrawlResult.stop_reason); None when no crawl produced the result.
+    stop_reason: Optional[str] = None
 
     # ---- headline aggregates ------------------------------------------------
     @property
@@ -300,6 +302,7 @@ class CoverageReport:
     def to_dict(self) -> Dict[str, object]:
         """Serialize the whole report (headline aggregates + per-screen list) to a dict."""
         return {
+            "stop_reason": self.stop_reason,
             "cases": self.cases,
             "screens_total": self.screens_total,
             "screens_reachable": self.screens_reachable,
@@ -323,6 +326,8 @@ class CoverageReport:
     def to_markdown(self, app_package: str = "", advice: str = "") -> str:
         """The report as human-readable Markdown: headline, gaps, and a per-screen table."""
         head = f"# Crawl coverage{f' — {app_package}' if app_package else ''}\n\n"
+        if self.stop_reason:
+            head += f"**{describe_stop_reason(self.stop_reason, self.screens_total)}**\n\n"
         summary = (
             f"- Screens: **{self.screens_tested}/{self.screens_reachable}** reachable screens tested "
             f"(**{self.screen_coverage_pct()}%**){_of_total(self.screens_total, self.screens_reachable)}\n"
@@ -403,6 +408,36 @@ class CoverageReport:
         return "\n".join(rows) + "\n"
 
 
+# What each CrawlResult.stop_reason means for the kit, as the coverage report and the kit's
+# README say it. ``{screens}`` is how many screens the crawl mapped.
+_STOP_REASON_TEXT = {
+    "explored": "The crawl explored everything it could reach ({screens} screens).",
+    "step_budget": (
+        "The crawl stopped at its step budget after {screens} screens: more of the app is likely "
+        "unexplored. Crawl again with a larger step budget (max_steps)."
+    ),
+    "time_budget": (
+        "The crawl stopped at its time budget after {screens} screens: more of the app is likely "
+        "unexplored. Crawl again with a longer time budget (max_seconds)."
+    ),
+    "novelty_plateau": (
+        "The crawl stopped after {screens} screens because many steps in a row found no new screen: "
+        "what it could reach from here looks mapped, but a screen behind an input it can't fill may remain."
+    ),
+    "device_error": (
+        "The crawl stopped on a device error after {screens} screens: this kit is partial, "
+        "built from as far as it got."
+    ),
+    "cancelled": "The crawl was cancelled after {screens} screens: this kit is partial, built from as far as it got.",
+}
+
+
+def describe_stop_reason(reason: str, screens: int) -> str:
+    """One sentence on why the crawl stopped and what that means for the kit."""
+    text = _STOP_REASON_TEXT.get(reason, f"The crawl stopped ({reason}) after {{screens}} screens.")
+    return text.format(screens=screens)
+
+
 def _of_total(total: int, reachable: int) -> str:
     """A trailing clause noting screens discovered but unreachable, or '' when none."""
     extra = total - reachable
@@ -445,4 +480,4 @@ def build_coverage(result: CrawlResult, graph: InteractionGraph, model: TestMode
                 edge_case=node.edge_case if node else None,
             )
         )
-    return CoverageReport(screens=screens, cases=len(model.cases))
+    return CoverageReport(screens=screens, cases=len(model.cases), stop_reason=getattr(result, "stop_reason", None))

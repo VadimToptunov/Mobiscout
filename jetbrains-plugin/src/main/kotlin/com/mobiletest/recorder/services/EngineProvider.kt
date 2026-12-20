@@ -40,9 +40,16 @@ object EngineProvider {
         ensureEngineBinary()?.let { return listOf(it.absolutePath) } // frozen entry runs the daemon directly
         findMobiscoutOnPath()?.let { return listOf(it, "daemon", "--stdio") }
         throw IllegalStateException(
-            "No engine available: couldn't download the standalone engine and no 'mobiscout' CLI is on PATH.",
+            "No engine available: ${lastDownloadFailure ?: "couldn't get the standalone engine"}, " +
+                "and no 'mobiscout' CLI is on PATH.",
         )
     }
+
+    /** Why the last [ensureEngineBinary] returned null, in words the start error can show —
+     *  a missing release (HTTP 404) is not "check your internet". Null after a success. */
+    @Volatile
+    internal var lastDownloadFailure: String? = null
+        private set
 
     private fun cacheDir(): File =
         File(System.getProperty("user.home"), ".mobiscout/engine/$ENGINE_VERSION").apply { mkdirs() }
@@ -62,7 +69,11 @@ object EngineProvider {
         fetch: (String) -> InputStream = ::openRelease,
         publishedDigest: (String) -> String? = ::publishedChecksum,
     ): File? {
-        if (asset == null) return null
+        lastDownloadFailure = null
+        if (asset == null) {
+            lastDownloadFailure = "there is no standalone engine for this OS (${System.getProperty("os.name")})"
+            return null
+        }
         val target = File(dir, asset)
         val localDigest = File(dir, "$asset.sha256")
 
@@ -93,6 +104,7 @@ object EngineProvider {
             val digest = sha256Hex(scratch)
             if (scratch.length() == 0L || digest != publishedDigest(asset)) {
                 scratch.delete()
+                lastDownloadFailure = "the downloaded engine $ENGINE_VERSION failed its checksum check, so it was not run"
                 return null
             }
             publish(scratch, target)
@@ -101,8 +113,19 @@ object EngineProvider {
             target
         } catch (e: Exception) {
             part?.delete() // don't leave a half-written binary behind
+            lastDownloadFailure = downloadFailure(e)
             null
         }
+    }
+
+    /** A download exception in plain words. URLConnection reports an HTTP 404 as a bare
+     *  FileNotFoundException carrying only the URL — that means the release isn't published. */
+    private fun downloadFailure(e: Exception): String = when (e) {
+        is java.io.FileNotFoundException ->
+            "the engine $ENGINE_VERSION isn't published for download yet (HTTP 404)"
+        is java.net.UnknownHostException, is java.net.ConnectException, is java.net.SocketTimeoutException ->
+            "couldn't reach GitHub to download the engine $ENGINE_VERSION (${e.javaClass.simpleName}) — check the connection or proxy"
+        else -> "couldn't download the engine $ENGINE_VERSION (${e.message ?: e.javaClass.simpleName})"
     }
 
     /** Move a verified download onto the cached path, atomically where the filesystem allows

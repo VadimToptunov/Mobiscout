@@ -18,9 +18,10 @@ What's inside — every target is its own runnable project:
 
 | Path | What it is |
 |---|---|
+| [`README.md`](shop_demo/README.md) | The kit explains itself: what the crawl found, the exact commands to run each target (with and without its defect tests), and the interaction graph |
 | [`inventory.md`](shop_demo/inventory.md) / [`.json`](shop_demo/inventory.json) | Per-screen element inventory: semantic type + ranked locator per element, the flow map, the interaction-graph summary, and an accessibility section |
 | [`graph.mmd`](shop_demo/graph.mmd) / [`.dot`](shop_demo/graph.dot) / [`.json`](shop_demo/graph.json) | Interaction graph — Mermaid (renders on GitHub), Graphviz and JSON (nodes, edges, metrics, dead-ends, hubs) |
-| [`coverage.md`](shop_demo/coverage.md), [`defects.md`](shop_demo/defects.md), [`generation-report.md`](shop_demo/generation-report.md) | What the crawl reached vs what the kit tests, defects the crawl ran into, and anything that could not be generated |
+| [`coverage.md`](shop_demo/coverage.md), [`defects.md`](shop_demo/defects.md) / [`.json`](shop_demo/defects.json), [`generation-report.md`](shop_demo/generation-report.md) | What the crawl reached vs what the kit tests, defects the crawl ran into (the JSON names the test reproducing each), and anything that could not be generated |
 | **[`python_pytest/`](shop_demo/python_pytest)** | **Python + pytest**: `pages/` (Page Objects), `conftest.py` (Appium fixture), `tests/test_<screen>.py`, `requirements.txt` |
 | **[`python_pytest_bdd/`](shop_demo/python_pytest_bdd)**, **[`python_behave/`](shop_demo/python_behave)** | **BDD in Python**: `features/*.feature` + step modules over the same page objects |
 | [`java_testng/`](shop_demo/java_testng) | Java + TestNG Maven project (`pom.xml`, page objects, base test, tests) |

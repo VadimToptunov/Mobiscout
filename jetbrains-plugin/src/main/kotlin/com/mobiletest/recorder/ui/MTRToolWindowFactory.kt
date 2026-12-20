@@ -9,7 +9,7 @@ import com.intellij.ui.content.ContentFactory
 /**
  * Factory for the Mobiscout tool window. There is no setup step — the engine starts
  * itself when the window opens (see [MTRToolWindow]), and the crawl config is filled
- * from the project via "Detect from project…" in Generate Test Kit. One flow, no wizard.
+ * from the open project when Generate Test Kit opens. One flow, no wizard.
  */
 class MTRToolWindowFactory : ToolWindowFactory {
 

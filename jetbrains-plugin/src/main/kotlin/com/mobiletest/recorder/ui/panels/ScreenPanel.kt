@@ -20,6 +20,8 @@ import com.mobiletest.recorder.ui.DeviceList
 import com.mobiletest.recorder.ui.MtrColors
 import com.mobiletest.recorder.ui.Notifier
 import java.awt.*
+import java.awt.event.ComponentAdapter
+import java.awt.event.ComponentEvent
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import java.awt.image.BufferedImage
@@ -46,9 +48,12 @@ class ScreenPanel(
     private var capturing = false
 
     // The engine stopping/crashing invalidates any live session — clear it so the mirror
-    // and the Live toggle don't keep firing against a dead session. Removed in dispose().
+    // and the Live toggle don't keep firing against a dead session. The engine coming up fills
+    // the device list, which was empty when loaded before then. Removed in dispose().
     private val engineStateListener: (Boolean) -> Unit = { running ->
-        if (!running) {
+        if (running) {
+            javax.swing.SwingUtilities.invokeLater { loadDevices() }
+        } else {
             javax.swing.SwingUtilities.invokeLater {
                 currentSessionId = null
                 currentImage = null
@@ -164,6 +169,14 @@ class ScreenPanel(
 
         panel.add(toolbar, BorderLayout.NORTH)
         panel.add(scrollPane, BorderLayout.CENTER)
+
+        // Opening the Screen tab loads the devices when the list is still empty — the engine may
+        // already be running (no start event to catch), and the ⟳ was the only other way.
+        panel.addComponentListener(object : ComponentAdapter() {
+            override fun componentShown(e: ComponentEvent) {
+                if (deviceCombo.itemCount == 0) loadDevices()
+            }
+        })
     }
 
     private inner class LoadDevicesAction :
@@ -297,7 +310,7 @@ class ScreenPanel(
                     val response = client?.call("session/start", params)
                     return response?.getResultOrThrow()?.get("session_id")?.asString
                 } catch (e: Exception) {
-                    lastStartError = e.message ?: e.toString()
+                    lastStartError = Notifier.userMessage(e)
                     return null
                 }
             }
@@ -361,7 +374,7 @@ class ScreenPanel(
                     val imageBytes = Base64.getDecoder().decode(base64Data)
                     ImageIO.read(ByteArrayInputStream(imageBytes))
                 } catch (e: Exception) {
-                    error = e.message ?: e.toString()
+                    error = Notifier.userMessage(e)
                     null
                 }
             }
@@ -399,7 +412,7 @@ class ScreenPanel(
                     Thread.sleep(POST_TAP_SETTLE_MS)
                     null
                 } catch (e: Exception) {
-                    e.message ?: e.toString()
+                    Notifier.userMessage(e)
                 }
             }
 

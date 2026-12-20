@@ -3,12 +3,14 @@ package com.mobiletest.recorder.ui.panels
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.intellij.icons.AllIcons
+import com.intellij.notification.NotificationAction
 import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.ActionPlaces
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.DefaultActionGroup
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.fileChooser.FileChooser
 import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
 import com.intellij.openapi.project.Project
@@ -31,10 +33,7 @@ class DevicesPanel(
     private val daemonService: MTRDaemonService
 ) {
     private val panel = JPanel(BorderLayout())
-    private val tableModel = DefaultTableModel(
-        arrayOf("ID", "Name", "Platform", "Status"),
-        0
-    )
+    private val tableModel = ReadOnlyTableModel(arrayOf("ID", "Name", "Platform", "Status"))
     private val table = JBTable(tableModel)
     
     init {
@@ -111,7 +110,7 @@ class DevicesPanel(
     }
 
     private inner class ShutdownAction :
-        AnAction("Shutdown", "Shut down the selected device", AllIcons.Actions.Suspend) {
+        AnAction("Shut Down", "Shut down the selected device", AllIcons.Actions.Suspend) {
         override fun getActionUpdateThread() = ActionUpdateThread.EDT
         override fun update(e: AnActionEvent) {
             e.presentation.isEnabled = table.selectedRow >= 0
@@ -132,24 +131,60 @@ class DevicesPanel(
 
     fun refreshDevices() {
         (object : SwingWorker<JsonObject?, Void>() {
+            private var error: Exception? = null
+
             override fun doInBackground(): JsonObject? {
                 return try {
                     daemonService.listDevices("all")
                 } catch (e: Exception) {
+                    error = e
                     null
                 }
             }
             
             override fun done() {
                 val result = get()
-                if (result != null) {
-                    updateTable(result)
-                } else {
-                    Notifier.error(project, "Devices", "Failed to list devices. Is the engine running?")
+                val failure = error
+                when {
+                    result != null -> updateTable(result)
+                    // null with no error: the engine isn't up — offer to start it right here.
+                    failure == null -> Notifier.error(
+                        project,
+                        "Devices",
+                        "The Mobiscout engine isn't running, so devices can't be listed.",
+                        startEngineAction(),
+                    )
+                    else -> Notifier.error(
+                        project,
+                        "Devices",
+                        "Couldn't list devices: ${Notifier.userMessage(failure)}",
+                        Notifier.showEngineLogAction(project),
+                    )
                 }
             }
         }).execute()
     }
+
+    /** Start the engine off the EDT, then list devices; a failed start says why. The tool
+     *  window's status dot follows via the service's state listener. */
+    private fun startEngineAction(): AnAction =
+        NotificationAction.createSimpleExpiring("Start engine") {
+            ApplicationManager.getApplication().executeOnPooledThread {
+                val started = daemonService.start()
+                ApplicationManager.getApplication().invokeLater {
+                    if (started) {
+                        refreshDevices()
+                    } else {
+                        Notifier.error(
+                            project,
+                            "Couldn't start the engine",
+                            daemonService.lastStartError ?: "The engine didn't start.",
+                            Notifier.showEngineLogAction(project),
+                        )
+                    }
+                }
+            }
+        }
     
     private fun updateTable(result: JsonObject) {
         tableModel.rowCount = 0
@@ -198,7 +233,7 @@ class DevicesPanel(
     private fun installBuild() {
         val row = table.selectedRow
         if (row < 0) {
-            Notifier.warn(project, "Install Build", "Select a device first.")
+            Notifier.warn(project, "Install build", "Select a device first.")
             return
         }
         val deviceId = tableModel.getValueAt(row, 0)?.toString().orEmpty()
@@ -217,7 +252,7 @@ class DevicesPanel(
                 } catch (e: Exception) {
                     JsonObject().apply {
                         addProperty("ok", false)
-                        addProperty("detail", e.message ?: e.toString())
+                        addProperty("detail", Notifier.userMessage(e))
                     }
                 }
             }
@@ -227,9 +262,9 @@ class DevicesPanel(
                 val ok = result?.get("ok")?.asBoolean ?: false
                 val detail = result?.get("detail")?.asString ?: "No response from the engine."
                 if (ok) {
-                    Notifier.info(project, "Install Build", "Installed on $deviceId.")
+                    Notifier.info(project, "Install build", "Installed on $deviceId.")
                 } else {
-                    Notifier.error(project, "Install Build", "Install failed: $detail")
+                    Notifier.error(project, "Install build", "Install failed: $detail")
                 }
             }
         }).execute()
@@ -273,7 +308,7 @@ class DevicesPanel(
                 if (labels.isEmpty()) {
                     Notifier.info(
                         project,
-                        "Boot Device",
+                        "Boot device",
                         "No bootable AVDs or shut-down simulators found. Is the engine running?",
                     )
                     return
@@ -299,19 +334,21 @@ class DevicesPanel(
 
     private fun startBoot(platform: String, target: String, label: String) {
         (object : SwingWorker<JsonObject?, Void>() {
+            private var error: String? = null
+
             override fun doInBackground(): JsonObject? =
-                try { daemonService.startDevice(platform, target) } catch (e: Exception) { null }
+                try { daemonService.startDevice(platform, target) } catch (e: Exception) { error = Notifier.userMessage(e); null }
 
             override fun done() {
                 val started = get()?.get("started")?.asBoolean ?: false
                 if (started) {
                     Notifier.info(
-                        project, "Boot Device", "Booting $label — it'll appear here once ready (hit Refresh)."
+                        project, "Boot device", "Booting $label — it'll appear here once ready (hit Refresh)."
                     )
                     refreshDevices()
                 } else {
-                    val err = get()?.get("error")?.asString ?: "no response from the engine"
-                    Notifier.error(project, "Boot Device", "Couldn't boot $label: $err")
+                    val err = get()?.get("error")?.asString ?: error ?: "no response from the engine"
+                    Notifier.error(project, "Boot device", "Couldn't boot $label: $err")
                 }
             }
         }).execute()
@@ -321,26 +358,34 @@ class DevicesPanel(
     private fun shutdownDevice() {
         val row = table.selectedRow
         if (row < 0) {
-            Notifier.warn(project, "Shutdown", "Select a running device first.")
+            Notifier.warn(project, "Shut down device", "Select a running device first.")
             return
         }
         val deviceId = tableModel.getValueAt(row, 0)?.toString().orEmpty()
         val platform = tableModel.getValueAt(row, 2)?.toString().orEmpty().ifEmpty { "android" }
         (object : SwingWorker<JsonObject?, Void>() {
+            private var error: String? = null
+
             override fun doInBackground(): JsonObject? =
-                try { daemonService.stopDevice(platform, deviceId) } catch (e: Exception) { null }
+                try { daemonService.stopDevice(platform, deviceId) } catch (e: Exception) { error = Notifier.userMessage(e); null }
 
             override fun done() {
                 val stopped = get()?.get("stopped")?.asBoolean ?: false
                 if (stopped) refreshDevices()
                 else Notifier.error(
-                    project, "Shutdown", "Couldn't shut down $deviceId: ${get()?.get("error")?.asString ?: "no response"}"
+                    project, "Shut down device", "Couldn't shut down $deviceId: ${get()?.get("error")?.asString ?: error ?: "no response"}"
                 )
             }
         }).execute()
     }
 
     fun getPanel(): JComponent = panel
+
+    /** The device list is a read-only view: an editable cell let a double-click rewrite a
+     *  device id, which Install / Shut Down then read back and sent to the engine. */
+    internal class ReadOnlyTableModel(columns: Array<String>) : DefaultTableModel(columns, 0) {
+        override fun isCellEditable(row: Int, column: Int): Boolean = false
+    }
 
     private companion object {
         /** The statuses the engine reports for a device that can be crawled right now:
