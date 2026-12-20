@@ -309,16 +309,24 @@ class AndroidAppiumDriver:
             pass
         self._settle_wait()
 
-    def hide_keyboard(self) -> None:
+    def is_keyboard_shown(self) -> bool:
+        try:
+            return bool(self._driver.is_keyboard_shown())
+        except Exception:
+            return False
+
+    def hide_keyboard(self) -> bool:
         # Dismiss the soft keyboard after form-filling so it doesn't cover the control
         # the crawler taps next — submit sits under the IME on most forms, and the
-        # crawler taps it at coordinates read before the keyboard came up. Best-effort:
-        # the driver raises when no keyboard is showing.
+        # crawler taps it at coordinates read before the keyboard came up. The driver
+        # raises when no keyboard is showing, so the call is best-effort; whether the
+        # keyboard is actually gone is checked afterwards and returned.
         try:
             self._driver.hide_keyboard()
         except Exception:
             pass
         self._settle_wait()
+        return not self.is_keyboard_shown()
 
     def scroll(self, direction: str = "down") -> None:
         # Reveal off-screen content so the crawl reaches below-the-fold rows/links.

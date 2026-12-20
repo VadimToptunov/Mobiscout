@@ -189,3 +189,14 @@ def test_wedge_short_circuits_further_dumps():
     with pytest.raises(CrawlerDriverError):
         d._native_source()
     assert d._driver.dumps == 0, "a wedged session must fail instantly without another dump thread"
+
+
+def test_hide_keyboard_reports_whether_the_keyboard_is_gone():
+    # The hide call is best-effort (it raises with no keyboard up), so whether the IME
+    # actually went away is checked afterwards rather than assumed.
+    d = _driver()
+    d._driver.hide_keyboard = lambda: None
+    d._driver.is_keyboard_shown = lambda: True
+    assert d.hide_keyboard() is False
+    d._driver.is_keyboard_shown = lambda: False
+    assert d.hide_keyboard() is True

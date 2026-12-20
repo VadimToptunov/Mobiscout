@@ -43,6 +43,7 @@ class IOSCrawlerDriver:
         from appium.options.ios import XCUITestOptions
 
         self.bundle_id = bundle_id
+        self._process_args = list(process_args or [])
         self._settle_max = settle
         self._cache: Optional[Tuple[float, str]] = None  # (monotonic ts, source)
         self._web: Optional[dict] = None  # active WebView snapshot (Mode 2), or None
@@ -193,16 +194,56 @@ class IOSCrawlerDriver:
             pass
         self._settle_wait()
 
-    def hide_keyboard(self) -> None:
-        # Dismiss the keyboard after form-filling so it doesn't cover the control the
-        # crawler taps next — submit sits under the keyboard on most forms, and the
-        # crawler taps it at coordinates read before the keyboard came up. Best-effort:
-        # XCUITest raises when it can't find a dismissal key (no keyboard showing).
+    def is_keyboard_shown(self) -> bool:
+        """Whether a software keyboard is up. Asks XCUITest; if that call fails, looks
+        for the keyboard element in the source instead."""
+        try:
+            return bool(self._driver.is_keyboard_shown())
+        except Exception:
+            try:
+                return "XCUIElementTypeKeyboard" in self._driver.page_source
+            except Exception:
+                return False
+
+    def hide_keyboard(self) -> bool:
+        """Dismiss the keyboard after form-filling so it doesn't cover the control the
+        crawler taps next — submit sits under the keyboard on most forms, and the tab
+        bar always does. Returns whether the keyboard is gone.
+
+        `mobile: hideKeyboard` taps a Return/Done key, and a number pad has none: it
+        returns without error and the pad stays up. So the result is checked, and the
+        other standard dismissals are tried in turn: the keyboard toolbar's Done, then
+        a tap on the navigation bar's title area (a non-input area)."""
         try:
             self._driver.hide_keyboard()
         except Exception:
             pass
         self._settle_wait()
+        for dismiss in (self._tap_keyboard_done, self._tap_title_area):
+            if not self.is_keyboard_shown():
+                return True
+            try:
+                dismiss()
+            except Exception:
+                pass  # no such control on this screen
+            self._settle_wait()
+        return not self.is_keyboard_shown()
+
+    def _tap_keyboard_done(self) -> None:
+        # Only a toolbar's Done (the keyboard accessory bar): a navigation bar's Done
+        # commits or closes the screen.
+        from appium.webdriver.common.appiumby import AppiumBy
+
+        chain = '**/XCUIElementTypeToolbar/**/XCUIElementTypeButton[`name == "Done"`]'
+        self._driver.find_element(AppiumBy.IOS_CLASS_CHAIN, chain).click()
+
+    def _tap_title_area(self) -> None:
+        # The middle of the navigation bar is its title; its buttons sit at the edges.
+        from appium.webdriver.common.appiumby import AppiumBy
+
+        rect = self._driver.find_element(AppiumBy.IOS_CLASS_CHAIN, "**/XCUIElementTypeNavigationBar").rect
+        x, y = int(rect["x"] + rect["width"] / 2), int(rect["y"] + rect["height"] / 2)
+        self._driver.execute_script("mobile: tap", {"x": x, "y": y})
 
     def back(self) -> None:
         # iOS has no hardware Back; the near-universal gesture is an edge swipe
@@ -276,6 +317,26 @@ class IOSCrawlerDriver:
                 return True
             time.sleep(0.3)  # let a launch animation / splash settle
         return self.current_package() == bundle
+
+    def restart_app(self) -> bool:
+        """Terminate the app under test and launch it again with the crawl's launch args.
+
+        Only for a state the crawl cannot leave any other way: a keyboard that nothing
+        dismisses, covering the tab bar. Kept apart from a ``relaunch`` on purpose, so it
+        never turns on the crawler's relaunch-on-start for iOS. Returns whether the app
+        came back to the foreground."""
+        try:
+            self._driver.execute_script("mobile: terminateApp", {"bundleId": self.bundle_id})
+        except Exception:
+            pass  # not running: the launch below starts it either way
+        try:
+            self._driver.execute_script(
+                "mobile: launchApp", {"bundleId": self.bundle_id, "arguments": list(self._process_args)}
+            )
+        except Exception:
+            return False
+        self._cache = None  # the cached source is from before the restart
+        return self.launch()
 
     def open_url(self, uri: str, package: Optional[str] = None, tries: int = 6) -> bool:
         """Open a deeplink URI in the app under test so a seed crawl starts on the
