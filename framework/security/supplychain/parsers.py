@@ -7,7 +7,7 @@ import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from framework.security.supplychain.base import (
     DependencyType,
@@ -241,17 +241,49 @@ _GRADLE_DECLARATION = re.compile(
     r"""(?P<ref>"[^"\n]*"|'[^'\n]*'|\w+\.find(?:Library|Bundle)\(\s*"[^"]+"\s*\)|\w+(?:\.\w+)+)"""
 )
 
+_GRADLE_STRING = r"""(?:"[^"\n]*"|'[^'\n]*')"""
+
+# Map notation (``implementation group: 'g', name: 'a', version: 'v'``) and the Kotlin DSL
+# named arguments (``implementation(group = "g", name = "a", version = "v")``).
+_GRADLE_MAP_DECLARATION = re.compile(
+    r"""(?<![\w.])["']?(?P<config>[A-Za-z]\w*)["']?(?:[ \t]*\(\s*|[ \t]+)"""
+    rf"""(?P<args>\w+\s*[:=]\s*(?:{_GRADLE_STRING}|[\w.]+)(?:\s*,\s*\w+\s*[:=]\s*(?:{_GRADLE_STRING}|[\w.]+))+)"""
+)
+_GRADLE_MAP_ARG = re.compile(rf"""(\w+)\s*[:=]\s*({_GRADLE_STRING}|[\w.]+)""")
+
+# The rich-version block after a versionless notation: ``("g:a") { version { strictly("v") } }``.
+_GRADLE_RICH_VERSION = re.compile(
+    r"""\s*\)?\s*\{[^{}]*\bversion\s*\{[^{}]*?\b(?:strictly|require|prefer)\s*\(?\s*["']([^"'\n]+)["']"""
+)
+
+# Comments, matched together with string literals so ``"https://..."`` and ``"**/*.jar"`` stay strings.
+_GRADLE_COMMENT_OR_STRING = re.compile(rf"""{_GRADLE_STRING}|//[^\n]*|/\*.*?\*/""", re.DOTALL)
+
 # ``name = "value"`` / ``ext.name = '...'`` / ``val name = "..."`` - the variables a
 # ``"g:a:$name"`` literal may interpolate.
 _GRADLE_VARIABLE = re.compile(
     r"""^[ \t]*(?:ext\.|def[ \t]+|(?:const[ \t]+)?val[ \t]+|var[ \t]+)?(\w+)[ \t]*=[ \t]*["']([^"'$\n]*)["']""",
     re.MULTILINE,
 )
+# A Groovy map variable (root ``ext { deps = [okhttp: "g:a:v"] }``), read as ``deps.okhttp``.
+_GRADLE_MAP_VARIABLE = re.compile(r"""^[ \t]*(?:ext\.|def[ \t]+)?(\w+)[ \t]*=[ \t]*\[""", re.MULTILINE)
+_GRADLE_MAP_TOKEN = re.compile(rf"""(\w+|{_GRADLE_STRING})\s*:\s*(?:({_GRADLE_STRING})|(\[))|(\])""")
+# Constants in buildSrc / build-logic sources: ``object Deps { const val okhttp = "g:a:v" }`` -> Deps.okhttp.
+_GRADLE_SCOPED_CONSTANT = re.compile(
+    r"""\b(?:object|class|interface)\s+(?P<scope>\w+)[^{};\n]*\{"""
+    r"""|\b(?:(?:const|static|final|private|internal|public)\s+)*(?:val|var|def|String)\s+(?P<name>\w+)"""
+    rf"""\s*(?::\s*String\s*)?=\s*(?P<value>{_GRADLE_STRING})"""
+    rf"""|{_GRADLE_STRING}|(?P<brace>[{{}}])"""
+)
 _GRADLE_INTERPOLATION = re.compile(r"\$\{([\w.]+)\}|\$(\w+)")
 _GRADLE_COORDINATE = re.compile(r"[\w.\-]+")
+_GRADLE_CALL = re.compile(r"\s*\(")
+# ``rootProject.ext.deps.x`` and ``deps.x`` name the same root ``ext`` property.
+_GRADLE_PROPERTY_PREFIX = re.compile(r"^(?:(?:rootProject|project|ext)\.)+")
 
-# Directories that hold build outputs or vendored code, never the project's own build files.
-_GRADLE_SKIP_DIRS = {"build", ".gradle", ".git", "node_modules", ".idea"}
+# Directories that hold build outputs, never the project's own build files. node_modules is
+# read: a React Native library's android/build.gradle declares native deps that go into the APK.
+_GRADLE_SKIP_DIRS = {"build", ".gradle", ".git", ".idea"}
 # Convention plugins (buildSrc / build-logic) declare dependencies in plain Kotlin/Groovy
 # sources, e.g. ``"implementation"(libs.findLibrary("hilt.android").get())``.
 _GRADLE_CONVENTION_DIRS = {"buildSrc", "build-logic"}
@@ -260,6 +292,52 @@ _GRADLE_CONVENTION_DIRS = {"buildSrc", "build-logic"}
 def _catalog_key(alias: str) -> str:
     """Gradle maps ``-``, ``_`` and ``.`` in a catalog alias to the same accessor separator."""
     return re.sub(r"[-_.]", ".", alias).lower()
+
+
+def _strip_comments(text: str) -> str:
+    """Blank out ``//`` and ``/* */`` comments (a commented-out dependency is not declared), keeping line breaks."""
+    return _GRADLE_COMMENT_OR_STRING.sub(
+        lambda m: m.group(0) if m.group(0)[0] in "\"'" else "\n" * m.group(0).count("\n"), text
+    )
+
+
+def _unquote(value: str) -> str:
+    return value[1:-1] if value[:1] in "\"'" else value
+
+
+def _map_variables(text: str) -> Dict[str, str]:
+    """String entries of Groovy map variables, nested maps included: ``deps = [a: [b: "x"]]`` -> deps.a.b."""
+    found: Dict[str, str] = {}
+    for start in _GRADLE_MAP_VARIABLE.finditer(text):
+        path = [start.group(1)]
+        for token in _GRADLE_MAP_TOKEN.finditer(text, start.end()):
+            key, value, opens, closes = token.groups()
+            if closes:
+                path.pop()
+                if not path:
+                    break
+            elif opens:
+                path.append(_unquote(key))
+            else:
+                found[".".join([*path, _unquote(key)])] = _unquote(value)
+    return found
+
+
+def _scoped_constants(text: str) -> Dict[str, str]:
+    """String constants of buildSrc / build-logic sources, named as referenced: ``Deps.okhttp``, ``Deps.Test.junit``."""
+    found: Dict[str, str] = {}
+    scopes: List[Optional[str]] = []  # None for a block that is not an object/class body
+    for token in _GRADLE_SCOPED_CONSTANT.finditer(text):
+        if token.group("scope"):
+            scopes.append(token.group("scope"))
+        elif token.group("brace") == "{":
+            scopes.append(None)
+        elif token.group("brace") == "}":
+            if scopes:
+                scopes.pop()
+        elif token.group("name") and (not scopes or scopes[-1] is not None):  # a member, not a local
+            found[".".join([*(s for s in scopes if s), token.group("name")])] = _unquote(token.group("value"))
+    return found
 
 
 @dataclass
@@ -362,10 +440,13 @@ class GradleDependencyParser:
             return scan
         catalog_cache: Dict[Path, Dict[str, GradleCatalog]] = {}
         variable_cache: Dict[Path, Dict[str, str]] = {}
+        # buildSrc / build-logic constants are on every build script's classpath.
+        constants = self._convention_constants(root, files)
         merged: Dict[Tuple[str, str, bool], Dependency] = {}
         for path in files:
             catalogs = self._catalogs_for(path.parent, catalog_cache, scan.files_read)
-            deps, unresolved = self._parse_file(path, catalogs, self._variables_for(path, root, variable_cache))
+            variables = {**constants, **self._variables_for(path, root, variable_cache)}
+            deps, unresolved = self._parse_file(path, catalogs, variables)
             scan.files_read.append(path)
             scan.unresolved.extend(f"{path.relative_to(root)}: {ref}" for ref in unresolved)
             for dep in deps:
@@ -405,23 +486,38 @@ class GradleDependencyParser:
         return {}
 
     @staticmethod
-    def _variables_for(path: Path, root: Path, cache: Dict[Path, Dict[str, str]]) -> Dict[str, str]:
-        """Simple string variables of this file, falling back to the build scripts above it (root ``ext``)."""
+    def _convention_constants(root: Path, files: List[Path]) -> Dict[str, str]:
+        """``Deps.okhttp``-style constants declared in the buildSrc / build-logic sources among ``files``."""
+        constants: Dict[str, str] = {}
+        for path in files:
+            if _GRADLE_CONVENTION_DIRS.intersection(path.relative_to(root).parts):
+                try:
+                    constants.update(_scoped_constants(_strip_comments(path.read_text(encoding="utf-8"))))
+                except (OSError, UnicodeDecodeError):
+                    continue
+        return constants
+
+    @staticmethod
+    def _file_variables(path: Path) -> Dict[str, str]:
+        """String variables and map entries (``deps.okhttp``) a build file defines; {} if unreadable."""
+        try:
+            text = _strip_comments(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            return {}
+        return {**dict(_GRADLE_VARIABLE.findall(text)), **_map_variables(text)}
+
+    @classmethod
+    def _variables_for(cls, path: Path, root: Path, cache: Dict[Path, Dict[str, str]]) -> Dict[str, str]:
+        """Variables of this file, falling back to the build scripts above it (root ``ext``)."""
         variables: Dict[str, str] = {}
         ancestors = [d for d in (path.parent, *path.parent.parents) if d == root or root in d.parents]
         for directory in reversed(ancestors):
             if directory not in cache:
                 cache[directory] = {}
                 for name in ("build.gradle", "build.gradle.kts"):
-                    try:
-                        cache[directory].update(_GRADLE_VARIABLE.findall((directory / name).read_text("utf-8")))
-                    except (OSError, UnicodeDecodeError):
-                        continue
+                    cache[directory].update(cls._file_variables(directory / name))
             variables.update(cache[directory])
-        try:
-            variables.update(_GRADLE_VARIABLE.findall(path.read_text(encoding="utf-8")))
-        except (OSError, UnicodeDecodeError):
-            pass
+        variables.update(cls._file_variables(path))
         return variables
 
     def _parse_file(
@@ -436,30 +532,64 @@ class GradleDependencyParser:
             logger.debug("supply-chain: could not read %s: %s", gradle_path, e)
             return dependencies, unresolved
 
-        # Drop whole-line // comments (a commented-out dependency is not declared).
-        content = "\n".join("" if line.lstrip().startswith("//") else line for line in content.splitlines())
-        for match in _GRADLE_DECLARATION.finditer(content):
-            config = match.group("added") or match.group("config")
-            if not _GRADLE_CONFIGURATION.fullmatch(config):
-                continue
-            dev = config.startswith("test") or "Test" in config
-            bom = match.group("platform") is not None
-            ref = match.group("ref")
-            if ref[0] in "\"'":
-                coordinates = self._literal(ref[1:-1], variables, unresolved)
-            else:
-                coordinates = self._catalog_entries(ref, catalogs, unresolved)
+        content = _strip_comments(content)
+        for config, bom, coordinates in self._declarations(content, catalogs, variables, unresolved):
             for name, version in coordinates:
                 dependencies.append(
                     Dependency(
                         name=name,
                         version=version,
                         dep_type=DependencyType.GRADLE,
-                        dev_dependency=dev,
+                        dev_dependency=config.startswith("test") or "Test" in config,
                         bom=bom,
                     )
                 )
         return dependencies, unresolved
+
+    def _declarations(
+        self, content: str, catalogs: Dict[str, GradleCatalog], variables: Dict[str, str], unresolved: List[str]
+    ) -> Iterator[Tuple[str, bool, List[Tuple[str, str]]]]:
+        """(configuration, is BOM, [(group:name, version)]) for every declaration in ``content``."""
+        for match in _GRADLE_DECLARATION.finditer(content):
+            config = match.group("added") or match.group("config")
+            if not _GRADLE_CONFIGURATION.fullmatch(config):
+                continue
+            ref = match.group("ref")
+            if ref[0] in "\"'":
+                notation = ref[1:-1]
+                rich = _GRADLE_RICH_VERSION.match(content, match.end())
+                if rich and notation.count(":") == 1 and "@" not in notation:
+                    notation += ":" + rich.group(1)  # ("g:a") { version { strictly("v") } }
+                coordinates = self._literal(notation, variables, unresolved)
+            elif ref.partition(".")[0] in catalogs or ref.startswith("libs."):
+                coordinates = self._catalog_entries(ref, catalogs, unresolved)
+            elif ref.startswith("projects.") or _GRADLE_CALL.match(content, match.end()):
+                continue  # a project accessor or a method call (rootProject.files(...)), not a module
+            else:
+                coordinates = self._symbol_entries(ref, variables, unresolved)
+            yield config, match.group("platform") is not None, coordinates
+        for match in _GRADLE_MAP_DECLARATION.finditer(content):
+            args = {key: value for key, value in _GRADLE_MAP_ARG.findall(match.group("args"))}
+            if not _GRADLE_CONFIGURATION.fullmatch(match.group("config")) or not {"group", "name"} <= args.keys():
+                continue  # exclude group: ..., module: ...; a flatDir name: ..., ext: ...
+            # An unquoted value is a variable: hand it to the literal as "${variable}".
+            parts = [v[1:-1] if v[0] in "\"'" else f"${{{v}}}" for v in (args["group"], args["name"])]
+            if "version" in args:
+                version = args["version"]
+                parts.append(version[1:-1] if version[0] in "\"'" else f"${{{version}}}")
+            coordinates = self._literal(":".join(parts), variables, unresolved)
+            if not coordinates:
+                unresolved.append(" ".join(match.group("args").split()))
+            yield match.group("config"), False, coordinates
+
+    @classmethod
+    def _symbol_entries(cls, ref: str, variables: Dict[str, str], unresolved: List[str]) -> List[Tuple[str, str]]:
+        """``deps.okhttp`` (root ``ext`` map) / ``Deps.okhttp`` (buildSrc constant) -> its coordinate."""
+        value = variables.get(_GRADLE_PROPERTY_PREFIX.sub("", ref))
+        entries = cls._literal(value, variables, unresolved) if value else []
+        if not entries:
+            unresolved.append(ref)
+        return entries
 
     @staticmethod
     def _literal(notation: str, variables: Dict[str, str], unresolved: List[str]) -> List[Tuple[str, str]]:
@@ -469,9 +599,13 @@ class GradleDependencyParser:
             return []
         name = f"{parts[0]}:{parts[1]}"
         raw_version = parts[2] if len(parts) > 2 else ""
-        version = _GRADLE_INTERPOLATION.sub(
-            lambda m: variables.get((m.group(1) or m.group(2)).split(".")[-1], m.group(0)), raw_version
-        )
+
+        def value_of(m: "re.Match[str]") -> str:
+            ref = m.group(1) or m.group(2)
+            key = _GRADLE_PROPERTY_PREFIX.sub("", ref)
+            return variables.get(key, variables.get(ref.split(".")[-1], m.group(0)))
+
+        version = _GRADLE_INTERPOLATION.sub(value_of, raw_version)
         if "$" in version:
             # An unresolved "$var" is not a version: keep the module, leave the version unknown.
             unresolved.append(f"version {raw_version} of {name}")
@@ -482,8 +616,6 @@ class GradleDependencyParser:
     def _catalog_entries(ref: str, catalogs: Dict[str, GradleCatalog], unresolved: List[str]) -> List[Tuple[str, str]]:
         """Resolve ``libs.a.b`` / ``libs.bundles.x`` / ``libs.findLibrary("a-b")`` to catalog modules."""
         catalog_name, _, path = ref.partition(".")
-        if catalog_name not in catalogs and catalog_name != "libs":
-            return []  # projects.core.data, rootProject.ext.x, ...: not a catalog reference
         found = re.fullmatch(r'find(Library|Bundle)\(\s*"([^"]+)"\s*\)', path)
         if found:
             is_bundle, key = found.group(1) == "Bundle", _catalog_key(found.group(2))

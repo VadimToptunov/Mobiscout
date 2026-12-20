@@ -255,7 +255,11 @@ def test_unknown_alias_and_missing_catalog_are_reported_unresolved(tmp_path):
     )
     scan = GradleDependencyParser().scan_project(tmp_path)
     assert scan.dependencies == []
-    assert scan.unresolved == [str(Path("app/build.gradle.kts")) + ": libs.not.in.catalog"]
+    # deps.retrofit is no catalog and nothing defines it: listed, never dropped silently.
+    assert scan.unresolved == [
+        str(Path("app/build.gradle.kts")) + ": libs.not.in.catalog",
+        str(Path("other/build.gradle.kts")) + ": deps.retrofit",
+    ]
 
 
 def test_catalog_reference_without_a_catalog_is_reported_unresolved(tmp_path):
@@ -336,3 +340,223 @@ def test_cli_supply_chain_reports_catalog_dependencies(runner, tmp_path):
     assert "1 BOM(s) (platform): androidx.compose:compose-bom@2024.09.00" in result.output
     assert "3 module(s) declare no version" in result.output
     assert json.loads((tmp_path / "sc.json").read_text(encoding="utf-8"))["total_dependencies"] == 10
+
+
+# --------------------------------------------------------------------------- #
+# Review round 2 (PR #678): forms that were dropped silently or misread
+# --------------------------------------------------------------------------- #
+OKHTTP_CVE = ("com.squareup.okhttp3:okhttp", "3.12.0", "CVE-2021-0341")
+
+
+def _vulns(root: Path):
+    return {
+        (v.package_name, v.installed_version, v.cve_id) for v in SupplyChainAnalyzer().analyze(root).vulnerabilities
+    }
+
+
+def test_react_native_library_gradle_files_under_node_modules_are_read(tmp_path):
+    # SC-1: a React Native library's native Gradle deps are compiled into the APK, and
+    # package.json names only the JS package, so its android/build.gradle must be read.
+    project = _write(
+        tmp_path,
+        {
+            "package.json": '{"dependencies": {"react-native": "0.72.0", "react-native-foo": "1.0.0"}}',
+            "node_modules/react-native-foo/android/build.gradle": (
+                "dependencies {\n    implementation 'com.squareup.okhttp3:okhttp:3.12.0'\n}\n"
+            ),
+            "android/app/build.gradle": 'dependencies {\n    implementation("com.facebook.react:react-android")\n}\n',
+        },
+    )
+
+    assert OKHTTP_CVE in _vulns(project)
+
+
+def test_dependencies_in_comments_are_not_declared(tmp_path):
+    # SC-2: a dependency inside a /* */ block comment, or after a trailing //, is not declared;
+    # string literals holding "//" or "/*" (URLs, globs) are not comments.
+    project = _write(
+        tmp_path,
+        {
+            "app/build.gradle.kts": """
+dependencies {
+    implementation("androidx.core:core-ktx:1.12.0")
+    /*
+    implementation("org.apache.logging.log4j:log4j-core:2.14.1")
+    */
+    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("**/*.jar"))))
+    implementation("com.google.code.gson:gson:2.10.1") // was: implementation("com.google.code.gson:gson:2.8.5")
+    implementation("com.squareup.okhttp3:okhttp:3.12.0") /* inline */
+}
+""",
+            "legacy/build.gradle": "repositories { maven { url 'https://jitpack.io' } }\n"
+            "dependencies { /* implementation 'org.apache.logging.log4j:log4j-core:2.14.1' */ }\n",
+        },
+    )
+
+    deps = _deps(GradleDependencyParser().scan_project(project))
+
+    assert set(deps) == {
+        ("androidx.core:core-ktx", "1.12.0"),
+        ("com.google.code.gson:gson", "2.10.1"),
+        ("com.squareup.okhttp3:okhttp", "3.12.0"),
+    }
+    assert {cve for _, _, cve in _vulns(project)} == {"CVE-2021-0341"}  # no Log4Shell
+
+
+def test_map_notation_and_kotlin_named_arguments(tmp_path):
+    # SC-3 (a), (b): Gradle docs' "group: name: version:" map form and the Kotlin DSL named arguments.
+    project = _write(
+        tmp_path,
+        {
+            "app/build.gradle": """
+ext.log4jVersion = '2.14.1'
+dependencies {
+    implementation 'androidx.core:core-ktx:1.12.0'
+    implementation group: 'org.apache.logging.log4j', name: 'log4j-core', version: log4jVersion
+    implementation(group: 'com.google.code.gson', name: 'gson', version: '2.8.5')
+    implementation group: 'com.example', name: 'managed'
+    implementation('com.example:lib:1.0') { exclude group: 'com.example', module: 'transitive' }
+}
+""",
+            "kts/build.gradle.kts": 'dependencies {\n    implementation(group = "com.squareup.okhttp3", '
+            'name = "okhttp", version = "3.12.0")\n}\n',
+        },
+    )
+
+    deps = _deps(GradleDependencyParser().scan_project(project))
+
+    assert set(deps) == {
+        ("androidx.core:core-ktx", "1.12.0"),
+        ("org.apache.logging.log4j:log4j-core", "2.14.1"),
+        ("com.google.code.gson:gson", "2.8.5"),
+        ("com.example:managed", ""),
+        ("com.example:lib", "1.0"),
+        ("com.squareup.okhttp3:okhttp", "3.12.0"),
+    }
+    assert {cve for _, _, cve in _vulns(project)} == {"CVE-2021-0341", "CVE-2021-44228", "CVE-2022-25647"}
+
+
+def test_buildsrc_constant_objects_resolve(tmp_path):
+    # SC-3 (c): implementation(Deps.okhttp) with object Deps { const val okhttp = "g:a:${Versions.okhttp}" }.
+    project = _write(
+        tmp_path,
+        {
+            "buildSrc/src/main/kotlin/Deps.kt": """
+object Versions {
+    const val okhttp = "3.12.0"
+}
+
+object Deps {
+    const val coreKtx = "androidx.core:core-ktx:1.12.0"
+    const val okhttp = "com.squareup.okhttp3:okhttp:${Versions.okhttp}"
+
+    object Test {
+        const val junit = "junit:junit:4.13.2"
+    }
+}
+""",
+            "app/build.gradle.kts": """
+dependencies {
+    implementation("androidx.annotation:annotation:1.7.0")
+    implementation(Deps.coreKtx)
+    implementation(Deps.okhttp)
+    testImplementation(Deps.Test.junit)
+    implementation(Deps.missing)
+    implementation(projects.core.model)
+}
+""",
+        },
+    )
+
+    scan = GradleDependencyParser().scan_project(project)
+
+    assert set(_deps(scan)) == {
+        ("androidx.annotation:annotation", "1.7.0"),
+        ("androidx.core:core-ktx", "1.12.0"),
+        ("com.squareup.okhttp3:okhttp", "3.12.0"),
+        ("junit:junit", "4.13.2"),
+    }
+    assert scan.unresolved == [str(Path("app/build.gradle.kts")) + ": Deps.missing"]
+    assert OKHTTP_CVE in _vulns(project)
+
+
+def test_root_ext_map_references_resolve(tmp_path):
+    # SC-3 (d): ext { deps = [okhttp: "g:a:v"] } in the root script, "implementation deps.okhttp" in a module.
+    project = _write(
+        tmp_path,
+        {
+            "build.gradle": """
+ext {
+    versions = [okhttp: '3.12.0']
+    deps = [
+        okhttp: "com.squareup.okhttp3:okhttp:3.12.0",
+        gson  : 'com.google.code.gson:gson:2.8.5',
+        androidx: [core: 'androidx.core:core-ktx:1.12.0'],
+    ]
+}
+""",
+            "app/build.gradle": """
+dependencies {
+    implementation deps.okhttp
+    implementation rootProject.ext.deps.gson
+    implementation deps.androidx.core
+    implementation "com.squareup.okhttp3:logging-interceptor:${versions.okhttp}"
+}
+""",
+        },
+    )
+
+    scan = GradleDependencyParser().scan_project(project)
+
+    assert set(_deps(scan)) == {
+        ("com.squareup.okhttp3:okhttp", "3.12.0"),
+        ("com.google.code.gson:gson", "2.8.5"),
+        ("androidx.core:core-ktx", "1.12.0"),
+        ("com.squareup.okhttp3:logging-interceptor", "3.12.0"),
+    }
+    assert scan.unresolved == []
+    assert {cve for _, _, cve in _vulns(project)} == {"CVE-2021-0341", "CVE-2022-25647"}
+
+
+def test_rich_version_block_sets_the_version(tmp_path):
+    # SC-4: implementation("g:a") { version { strictly("v") } } declares v; it is not BOM-managed.
+    project = _write(
+        tmp_path,
+        {
+            "app/build.gradle.kts": """
+dependencies {
+    implementation("androidx.core:core-ktx:1.12.0")
+    implementation("com.squareup.okhttp3:okhttp") { version { strictly("3.12.0") } }
+    implementation("com.google.code.gson:gson") {
+        because("pinned")
+        version {
+            require("2.8.5")
+        }
+    }
+}
+""",
+            "legacy/build.gradle": "dependencies {\n    implementation('org.apache.logging.log4j:log4j-core') "
+            "{ version { prefer '2.14.1' } }\n}\n",
+        },
+    )
+
+    deps = _deps(GradleDependencyParser().scan_project(project))
+
+    assert set(deps) == {
+        ("androidx.core:core-ktx", "1.12.0"),
+        ("com.squareup.okhttp3:okhttp", "3.12.0"),
+        ("com.google.code.gson:gson", "2.8.5"),
+        ("org.apache.logging.log4j:log4j-core", "2.14.1"),
+    }
+    assert {cve for _, _, cve in _vulns(project)} == {"CVE-2021-0341", "CVE-2021-44228", "CVE-2022-25647"}
+
+
+def test_cli_does_not_blame_a_bom_when_the_project_has_none(runner, tmp_path):
+    # SC-4: "set by a BOM/platform at build time" was printed for a project with no BOM.
+    project = _write(tmp_path / "p", {"app/build.gradle.kts": 'dependencies {\n    implementation("g.x:a")\n}\n'})
+
+    result = runner.invoke(security, ["supply-chain", str(project), "-o", str(tmp_path / "sc.json"), "-f", "json"])
+
+    assert result.exit_code == 0, result.output
+    assert "1 module(s) declare no version" in result.output
+    assert "BOM" not in result.output

@@ -41,9 +41,9 @@ def _print_inventory_notes(result: SupplyChainResult, check_vulns: bool) -> None
         )
     if versionless:
         unchecked = "; not checked against the advisory list" if check_vulns else ""
-        console.print(
-            f"[dim]{len(versionless)} module(s) declare no version (set by a BOM/platform at build time){unchecked}[/dim]"
-        )
+        # Only name a BOM when the project declares one; otherwise a plugin or resolution rule sets it.
+        source = "set by a BOM/platform at build time" if boms else "set outside the build files read"
+        console.print(f"[dim]{len(versionless)} module(s) declare no version ({source}){unchecked}[/dim]")
     if result.unresolved:
         shown = ", ".join(result.unresolved[:3]) + (", ..." if len(result.unresolved) > 3 else "")
         console.print(f"[yellow]{len(result.unresolved)} build-file reference(s) not resolved:[/yellow] {shown}")
