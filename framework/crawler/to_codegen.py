@@ -311,8 +311,11 @@ def selector_for(
     still reachable.
     """
     own = _selector_for(element, platform)
-    if own is not None and siblings and _shares_resource_id(element, siblings):
-        return _exact_among_siblings(element, own, siblings, platform)
+    # Uniqueness is judged against everything the driver searches: the screen's hidden
+    # nodes too (see Owned), or a locator "unique" on screen finds a covered duplicate first.
+    searched = [*siblings, *siblings.hidden] if isinstance(siblings, Owned) and siblings.hidden else siblings
+    if own is not None and searched and _shares_resource_id(element, searched):
+        return _exact_among_siblings(element, own, searched, platform)
     if own is not None or not element.clickable or not siblings:
         return own
     best: Optional[Selector] = None
@@ -384,8 +387,18 @@ def _exact_among_siblings(
     return primary
 
 
-def _owned(screen: CrawlScreen, app_package: str) -> List[CrawlElement]:
-    return [e for e in screen.elements if e.package in ("", app_package)]
+class Owned(List[CrawlElement]):
+    """A screen's app-owned elements, carrying its app-owned ``hidden`` nodes (see
+    ``CrawlScreen.hidden``) alongside: never page elements, but :func:`selector_for` checks a
+    locator's uniqueness against them too, since the driver searches them."""
+
+    hidden: List[CrawlElement]
+
+
+def _owned(screen: CrawlScreen, app_package: str) -> Owned:
+    owned = Owned(e for e in screen.elements if e.package in ("", app_package))
+    owned.hidden = [e for e in screen.hidden if e.package in ("", app_package)]
+    return owned
 
 
 # Semantic types worth asserting on a screen — the things a user acts on. Static
