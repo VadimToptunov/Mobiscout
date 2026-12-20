@@ -352,6 +352,12 @@ def test_js_cucumber_steps_receive_the_exact_value(tmp_path):
     assert json.loads(out) == _STEP_VALUES * 2
 
 
+def _utf16_units(text):
+    """The UTF-16 code units of ``text`` — what Java's ``charAt`` and ``\\u`` escapes see."""
+    raw = text.encode("utf-16-le")
+    return [int.from_bytes(raw[i : i + 2], "little") for i in range(0, len(raw), 2)]
+
+
 def test_java_cucumber_steps_receive_the_exact_value(tmp_path):
     import json
     import shutil
@@ -377,7 +383,10 @@ def test_java_cucumber_steps_receive_the_exact_value(tmp_path):
         + "".join(f"        System.out.println(cps(text({java_str(v)})));\n" for v in given)
         + "    }\n}\n"
     )
-    (tmp_path / "Unescape.java").write_text(source, encoding="utf-8")
+    # The single-file launcher reads the source in the platform charset (cp1252 on Windows), so
+    # write it as ASCII: every non-ASCII char as a \\uXXXX escape, which javac decodes first.
+    ascii_source = "".join(c if ord(c) < 128 else "".join(f"\\u{u:04x}" for u in _utf16_units(c)) for c in source)
+    (tmp_path / "Unescape.java").write_text(ascii_source, encoding="ascii")
     run = subprocess.run(
         ["java", str(tmp_path / "Unescape.java")],
         capture_output=True,
@@ -388,8 +397,7 @@ def test_java_cucumber_steps_receive_the_exact_value(tmp_path):
     printed = run.stdout.splitlines()
 
     def cps(value):  # UTF-16 code units, as Java's charAt sees them
-        raw = value.encode("utf-16-le")
-        return " ".join(str(int.from_bytes(raw[i : i + 2], "little")) for i in range(0, len(raw), 2))
+        return " ".join(str(u) for u in _utf16_units(value))
 
     assert printed == [cps(v) for v in _STEP_VALUES * 2], json.dumps(given)
 
