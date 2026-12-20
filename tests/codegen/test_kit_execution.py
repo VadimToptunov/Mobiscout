@@ -625,6 +625,16 @@ def test_bdd_kit_reaches_a_below_fold_element_like_the_pytest_kit(tmp_path):
     assert bdd.returncode == 0, f"BDD kit did not scroll to the below-fold element:\n{bdd.stdout}\n{bdd.stderr}"
 
 
+def test_flat_bdd_kit_runs_its_empty_input_scenario(tmp_path):
+    # The flat kit's "I enter" step needed a character between the quotes, so the empty-fields
+    # row (`I enter "" into "Email"`) had no step definition: red on a healthy app.
+    pytest.importorskip("pytest_bdd")
+    result = _shop()
+    proc = _run_pytest(_emit_bdd_kit(result, tmp_path), _fake_app(result, "com.x"), verbose=True)
+    assert proc.returncode == 0, f"flat BDD kit failed on a healthy app:\n{proc.stdout}\n{proc.stderr}"
+    assert re.search(r"empty_fields_is_rejected\S* PASSED", proc.stdout), proc.stdout
+
+
 def _emit_python_bdd_kit(result: CrawlResult, tmp: Path, flavour: str) -> Path:
     """A Page-Object BDD suite (pytest-bdd or Behave), run device-free: the fake app is
     prepended to the pytest-bdd conftest, and installed in-process ahead of Behave."""
@@ -809,12 +819,6 @@ def test_a_stale_tap_or_type_is_retried_on_its_own(tmp_path, kit, action):
     app["stale_once"] = [[by, value, action] for by, value in _element_chain(result, screen, index)]
     proc, fired = _run_python_kit(result, tmp_path, kit, app)
     assert fired.startswith(action), f"the {action} never met the stale reference: {fired!r}\n{proc.stdout}"
-    if kit == "flat_bdd" and action == "send_keys":
-        # The flat pytest-bdd kit has no step for typing an EMPTY value (`I enter "" into`), so
-        # its empty-input scenario fails on a healthy app too — judge the scenario that types.
-        assert "StaleElementReference" not in proc.stdout, proc.stdout
-        assert re.search(r"invalid_data_is_rejected\S* PASSED", proc.stdout), proc.stdout
-        return
     assert proc.returncode == 0, f"{kit} kit failed on a stale {action}:\n{proc.stdout}\n{proc.stderr}"
 
 

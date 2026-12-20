@@ -151,7 +151,17 @@ def _launch(driver):
     driver.activate_app(APP_PACKAGE)
 
 
-@when(parsers.parse('I enter "{text}" into "{target}"'))
+def _text(value):
+    """A typed value as the feature quotes it, read the way Cucumber's {string} reads it: it
+    may be empty (parse's default needs a character, so the empty-input row had no step),
+    and an escaped double quote in it is a plain one."""
+    return value.replace('\\"', '"')
+
+
+_text.pattern = r'(?:[^"\\]|\\.)*'
+
+
+@when(parsers.parse('I enter "{text:Text}" into "{target}"', extra_types={"Text": _text}))
 def _enter(driver, text, target):
     _on_element(driver, target, lambda e: e.send_keys(text))
     _settle(driver)
