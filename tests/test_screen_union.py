@@ -124,7 +124,8 @@ def test_digits_symbols_and_names_are_not_data(text):
     [
         ("transactions.row.t01", "transactions.row.*"),
         ("notifications.row.n1", "notifications.row.*"),
-        ("com.x:id/42", "com.x:id/*"),
+        ("com.x:id/btn1", "com.x:id/btn1"),  # the stem would be the package alone
+        ("com.x:id/42", "com.x:id/42"),
         ("feed.item.deadbeef01", "feed.item.*"),
         ("order/123e4567-e89b-12d3-a456-426614174000", "order/*"),
         ("home.account.EUR", "home.account.EUR"),  # a semantic suffix is a name
@@ -226,6 +227,41 @@ def test_wizard_steps_sharing_a_progress_indicator_stay_apart():
     assert [g.members for g in analysis.groups] == [["home"], ["one"], ["two"], ["three"]]
 
 
+def test_wizard_steps_of_choices_sharing_a_root_and_heading_stay_apart():
+    # No text field on any step, so their fields match (none); Continue, Skip and the progress
+    # line reach the jaccard guard. The swapped choices still tell the steps apart.
+    def radio(name, y):
+        return _el(name.title(), rid=f"onboarding.{name}", clk=True, bounds=(0, y, 1080, y + 100), cls="RadioButton")
+
+    def step(n, *choices):
+        return [
+            _root("onboarding.root"),
+            _el("Personalize your account", bounds=(0, 150, 1080, 250)),
+            _el(f"Step {n} of 3", rid="onboarding.progress", bounds=(0, 280, 1080, 330)),
+            *[radio(name, 400 + i * 120) for i, name in enumerate(choices)],
+            _btn("onboarding.next", "Continue", (0, 1800, 1080, 1900)),
+            _btn("onboarding.skip", "Skip", (0, 1950, 1080, 2050)),
+        ]
+
+    welcome = [_root("welcome.root"), _el("Welcome"), _btn("welcome.start", "Get started")]
+    steps = [
+        step(1, "employed", "student", "retired"),
+        step(2, "save", "invest", "budget"),
+        step(3, "weekly", "monthly", "never"),
+    ]
+    result = _result(
+        ("welcome", welcome),
+        ("one", steps[0]),
+        ("two", steps[1]),
+        ("three", steps[2]),
+        edges=[("welcome", welcome[2], "one"), ("one", steps[0][-2], "two"), ("two", steps[1][-2], "three")],
+        back=[("two", "one"), ("three", "two")],
+    )
+    analysis = analyze(result, PKG)
+    assert [g.members for g in analysis.groups] == [["welcome"], ["one"], ["two"], ["three"]]
+    assert not any(line.startswith("joined") for line in analysis.report)
+
+
 def test_detail_screens_with_one_layout_but_different_titles_stay_apart():
     def detail(title):
         return [
@@ -277,6 +313,24 @@ def test_a_login_before_and_after_a_failed_submit_is_one_screen():
     assert analysis.groups[0].anchor is None
 
 
+def test_screens_with_numbered_android_ids_do_not_share_a_shape():
+    # et1/btn1 name a view, not an instance: read as instances, every screen of the app is
+    # {com.x:id/*} and any tap reads as a state change.
+    def form(*fields, button):
+        inputs = [_field(f"com.x:id/et{i}", hint, (0, 400 + i * 150, 1080, 500 + i * 150)) for i, hint in fields]
+        return [_el("MyBank", bounds=(0, 60, 1080, 160)), *inputs, *button]
+
+    login = form((1, "Email"), (2, "Password"), button=[_btn("com.x:id/btn1", "Log in"), _btn("com.x:id/btn2", "Join")])
+    register = form((1, "Email"), (2, "Password"), (3, "Confirm password"), button=[_btn("com.x:id/btn1", "Sign up")])
+    result = _result(
+        ("login", login), ("register", register), edges=[("login", login[-1], "register")], back=[("register", "login")]
+    )
+    assert _state(result.screens["login"], PKG, frozenset()).shape == {
+        f"com.x:id/{n}" for n in ("et1", "et2", "btn1", "btn2")
+    }
+    assert len(analyze(result, PKG).groups) == 2
+
+
 def test_a_lazily_loaded_control_joins_through_a_tap():
     plain = [_el("Profile"), _btn("profile.edit", "Edit"), _btn("profile.more", "More", (0, 1200, 1080, 1300))]
     expanded = plain + [_btn("profile.delete", "Delete account", (0, 1400, 1080, 1500))]
@@ -320,6 +374,16 @@ def test_a_detail_page_pushed_over_a_list_it_keeps_in_its_tree_is_not_a_state_of
     ]
     result = _result(
         ("list", listing), ("detail", detail), edges=[("list", listing[4], "detail")], back=[("detail", "list")]
+    )
+    assert len(analyze(result, PKG).groups) == 2
+    # A short detail page covers little of the screen, but its heading sits over the list's.
+    short = listing + [
+        _el("Order details", rid="com.x:id/detail_title", bounds=(0, 50, 1080, 150)),
+        _el("Shipped", rid="com.x:id/status", bounds=(0, 200, 1080, 300)),
+        _btn("com.x:id/track", "Track", (0, 350, 1080, 450)),
+    ]
+    result = _result(
+        ("list", listing), ("detail", short), edges=[("list", listing[4], "detail")], back=[("detail", "list")]
     )
     assert len(analyze(result, PKG).groups) == 2
     # The same list with a dialog over its middle is one screen in two states.

@@ -27,6 +27,7 @@ from framework.crawler.to_codegen import (
     _ASSERTABLE_SCORE,
     _SCREEN_ROOT,
     _VALUE,
+    _area,
     Chrome,
     _chrome,
     _chrome_key,
@@ -87,6 +88,8 @@ _PLURAL_COUNT = re.compile(r"^\d[\d,]*\s+[a-z]+s$")  # "16 transactions", not "3
 # Must-link rules, in the order their candidate pairs are tried.
 _M1, _M2, _M3 = "M1", "M2", "M3"
 _RULE_ORDER = {_M1: 0, _M2: 1, _M3: 2}
+# What a form step asks for: a text field or a choice. Two steps of a wizard swap these.
+_FIELDS = ("input", "checkbox", "radio", "switch")
 
 
 def _data_value(text: str) -> bool:
@@ -102,13 +105,16 @@ def _data_value(text: str) -> bool:
 
 def _normalize(rid: str) -> str:
     """An id with an opaque instance suffix rewritten to ``stem*``: ``transactions.row.t01`` ->
-    ``transactions.row.*``, so two states showing different rows of one list share a shape."""
-    uuid = _UUID_TAIL.search(rid)
-    if uuid is not None and uuid.start() > 0 and rid[uuid.start() - 1] in _SEPARATORS:
-        return rid[: uuid.start()] + "*"
-    cut = max(rid.rfind(sep) for sep in _SEPARATORS)
-    if cut >= 0 and _OPAQUE_SEGMENT.match(rid[cut + 1 :]):
-        return rid[: cut + 1] + "*"
+    ``transactions.row.*``, so two states showing different rows of one list share a shape. The
+    stem is part of the id's own name: an Android id's ``package:id/`` prefix is not one, else
+    ``com.x:id/btn1`` and ``com.x:id/et2`` would both read ``com.x:id/*``."""
+    head, sep, name = rid.rpartition(":id/")
+    uuid = _UUID_TAIL.search(name)
+    if uuid is not None and uuid.start() > 1 and name[uuid.start() - 1] in _SEPARATORS:
+        return head + sep + name[: uuid.start()] + "*"
+    cut = max(name.rfind(s) for s in _SEPARATORS)
+    if cut > 0 and _OPAQUE_SEGMENT.match(name[cut + 1 :]):
+        return head + sep + name[: cut + 1] + "*"
     return rid
 
 
@@ -122,7 +128,7 @@ class _State:
     anchor: Optional[str]  # the screen's own tag root id (A)
     title: str  # the screen's own title (T), '' when none or a value
     labels: FrozenSet[Tuple[str, object]]  # label shape, for id-less screens only (M3)
-    inputs: FrozenSet[object]  # its fields: their normalized ids, or on an id-less screen their ordinals
+    inputs: FrozenSet[object]  # its fields and choices: normalized ids, or on an id-less screen field ordinals
 
 
 def _label_shape(own: List[CrawlElement]) -> FrozenSet[Tuple[str, object]]:
@@ -160,7 +166,7 @@ def _state(screen: CrawlScreen, app_package: str, chrome: Chrome) -> _State:
     shape = frozenset(_normalize(rid) for rid in ids if rid == root_id or (_SCREEN_ROOT, rid) not in chrome)
     title = _screen_title(owned, chrome)
     labels = frozenset() if shape else _label_shape(own)
-    fields = {_normalize(e.resource_id) for e in own if e.resource_id and classify(e)[0] == "input"}
+    fields = {_normalize(e.resource_id) for e in own if e.resource_id and classify(e)[0] in _FIELDS}
     return _State(
         owned=tuple(owned),
         own=tuple(own),
@@ -181,12 +187,24 @@ def _over_part(a: _State, b: _State) -> bool:
     """Whether the ids one state adds to the other cover part of the screen — an error, a dialog,
     a sheet, a control loaded late — and not most of it: a page pushed over another that keeps
     the one beneath in its tree adds a whole page of ids, and with no root tag nothing else tells
-    the two apart (its first heading is still the one beneath). A root container spans the window
-    whatever it holds, so what it covers is not counted."""
+    the two apart (its first heading is still the one beneath). A short page pushed over it covers
+    little, but puts its own heading over the title of the one beneath, which a dialog, an error or
+    a sheet leaves in view. A root container spans the window whatever it holds, so what it covers
+    is not counted."""
     small, large = sorted((a, b), key=lambda s: len(s.shape))
     extra = large.shape - small.shape
     added = [e for e in large.own if e.resource_id and _normalize(e.resource_id) in extra and not _root_like(e)]
-    return _screen_area(added) * 2 < _screen_area(list(large.owned))
+    if _screen_area(added) * 2 >= _screen_area(list(large.owned)):
+        return False
+    titles = [e for e in large.owned if small.title and (e.text or "").strip() == small.title and e not in added]
+    return not any(_covers(e, title) for e in added for title in titles)
+
+
+def _covers(over: CrawlElement, under: CrawlElement) -> bool:
+    """Whether ``over`` overlaps half or more of ``under``."""
+    width = min(over.bounds[2], under.bounds[2]) - max(over.bounds[0], under.bounds[0])
+    height = min(over.bounds[3], under.bounds[3]) - max(over.bounds[1], under.bounds[1])
+    return width > 0 and height > 0 and width * height * 2 >= _area(under)
 
 
 def _is_navigation(element: CrawlElement, src: _State, dst: _State, chrome: Chrome) -> bool:
@@ -207,8 +225,8 @@ def _links(result: CrawlResult, states: Dict[str, _State], chrome: Chrome) -> Li
     same way.
 
     * M1 anchor: one tag root (``transactions.root``), their other ids overlap (jaccard
-      >= 0.3) and they show the same fields — a list full, empty and searched, never two steps
-      of a wizard that reuse one root and swap their fields.
+      >= 0.3) and they show the same fields and choices (radios, checkboxes, switches) — a list
+      full, empty and searched, never two steps of a wizard that reuse one root and swap them.
     * M2 edge + variant: a direct probe, tap or back edge, and one shape is the other plus a few
       ids (``_variants``) over part of the screen (:func:`_over_part`) — a root-less form and its
       error state, a lazily loaded control, a dialog. A tap counts only if it is not navigation
