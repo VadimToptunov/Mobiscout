@@ -82,9 +82,31 @@ def _labelled_descendant(node: ET.Element) -> "Optional[ET.Element]":
     return None
 
 
-def _parse_android(root: ET.Element) -> List[CrawlElement]:
+def _android_element(node: ET.Element, bounds: Tuple[int, int, int, int], parent: int = -1) -> CrawlElement:
+    """Build a CrawlElement for one uiautomator node."""
+    return CrawlElement(
+        resource_id=node.get("resource-id", ""),
+        text=node.get("text", ""),
+        content_desc=node.get("content-desc", ""),
+        class_name=node.get("class", node.tag),
+        clickable=node.get("clickable") == "true",
+        bounds=bounds,
+        package=node.get("package", ""),
+        scrollable=node.get("scrollable") == "true",
+        focusable=node.get("focusable") == "true",
+        checkable=node.get("checkable") == "true",
+        password=node.get("password") == "true",
+        enabled=node.get("enabled") != "false",
+        parent=parent,
+    )
+
+
+def _parse_android(root: ET.Element) -> Tuple[List[CrawlElement], List[CrawlElement]]:
+    """The on-screen elements, and the zero-size nodes the dump also carries (see
+    ``CrawlScreen.hidden``)."""
     by_node: Dict[int, CrawlElement] = {}
     elements: List[CrawlElement] = []
+    hidden: List[CrawlElement] = []
     # Each node's parent, and each kept node's index in ``elements`` — so an element can
     # name its nearest kept ancestor (a node without bounds is skipped over).
     parent_of = {id(child): node for node in root.iter() for child in node}
@@ -92,25 +114,17 @@ def _parse_android(root: ET.Element) -> List[CrawlElement]:
     for node in root.iter():
         bounds = _parse_bounds(node.get("bounds", ""))
         if bounds is None:
+            # A zero-size node is not on screen, but it is in the source the driver searches:
+            # a locator that also matches it is not unique.
+            raw = _BOUNDS_RE.search(node.get("bounds") or "")
+            if raw is not None:
+                x1, y1, x2, y2 = (int(g) for g in raw.groups())
+                hidden.append(_android_element(node, (x1, y1, x2, y2)))
             continue
         ancestor = parent_of.get(id(node))
         while ancestor is not None and id(ancestor) not in index_of:
             ancestor = parent_of.get(id(ancestor))
-        element = CrawlElement(
-            resource_id=node.get("resource-id", ""),
-            text=node.get("text", ""),
-            content_desc=node.get("content-desc", ""),
-            class_name=node.get("class", node.tag),
-            clickable=node.get("clickable") == "true",
-            bounds=bounds,
-            package=node.get("package", ""),
-            scrollable=node.get("scrollable") == "true",
-            focusable=node.get("focusable") == "true",
-            checkable=node.get("checkable") == "true",
-            password=node.get("password") == "true",
-            enabled=node.get("enabled") != "false",
-            parent=index_of[id(ancestor)] if ancestor is not None else -1,
-        )
+        element = _android_element(node, bounds, index_of[id(ancestor)] if ancestor is not None else -1)
         by_node[id(node)] = element
         index_of[id(node)] = len(elements)
         elements.append(element)
@@ -132,7 +146,7 @@ def _parse_android(root: ET.Element) -> List[CrawlElement]:
         if target is not None:
             target.clickable = True  # the caption is the handle; its bounds are inside ours
             wrapper.clickable = False  # ...and this anonymous wrapper is no longer a duplicate
-    return elements
+    return elements, hidden
 
 
 # iOS applications that own system UI (permission alerts, the springboard / home
@@ -143,21 +157,25 @@ def _parse_android(root: ET.Element) -> List[CrawlElement]:
 _IOS_SYSTEM_APPS = {"springboard"}
 
 
+def _ios_on_screen(node: ET.Element, element: CrawlElement) -> bool:
+    """Whether an XCUITest node is actually on screen: it has a size, and is not reported
+    visible="false".
+
+    XCUITest reports off-screen / covered elements (e.g. everything behind a modal auth
+    gate) with visible="false". Including them floods the inventory with phantom elements
+    and makes the crawler waste steps tapping controls that aren't hittable — so only what
+    is on screen becomes an element; the rest is kept as ``CrawlScreen.hidden``."""
+    x1, y1, x2, y2 = element.bounds
+    return x2 > x1 and y2 > y1 and node.get("visible") != "false"
+
+
 def _ios_element(node: ET.Element, package: str) -> Optional[CrawlElement]:
     """Build a CrawlElement for one XCUITest node (owned by ``package``), or None
-    if it isn't a real, on-screen, positioned element."""
+    if it isn't positioned (see :func:`_ios_on_screen` for whether it is on screen)."""
     try:
         x, y = int(float(node.get("x", ""))), int(float(node.get("y", "")))
         w, h = int(float(node.get("width", ""))), int(float(node.get("height", "")))
     except (TypeError, ValueError):
-        return None
-    if w <= 0 or h <= 0:
-        return None
-    # XCUITest reports off-screen / covered elements (e.g. everything behind a
-    # modal auth gate) with visible="false". Including them floods the inventory
-    # with phantom elements and makes the crawler waste steps tapping controls that
-    # aren't hittable — keep only what's actually on screen.
-    if node.get("visible") == "false":
         return None
     itype = (node.get("type") or node.tag).replace("XCUIElementType", "")
     # XCUITest has no scrollable/checkable/focusable attributes, so infer them from
@@ -201,8 +219,11 @@ def _primary_app(root: ET.Element) -> Optional[str]:
     return names[0] if names else None
 
 
-def _parse_ios(root: ET.Element) -> List[CrawlElement]:
+def _parse_ios(root: ET.Element) -> Tuple[List[CrawlElement], List[CrawlElement]]:
+    """The on-screen elements, and the positioned nodes that are not on screen (see
+    ``CrawlScreen.hidden``)."""
     elements: List[CrawlElement] = []
+    hidden: List[CrawlElement] = []
     # The app under test's subtree carries package="" (owned). Any *other*
     # application (SpringBoard, a system permission alert) tags its subtree with that
     # app's name, so _own excludes it — giving iOS the foreign-app guard Android has
@@ -216,16 +237,18 @@ def _parse_ios(root: ET.Element) -> List[CrawlElement]:
             is_own = name == primary and name.lower() not in _IOS_SYSTEM_APPS
             package = "" if is_own else (name or "system")
         element = _ios_element(node, package)
-        if element is not None:
+        if element is not None and _ios_on_screen(node, element):
             element.parent = parent
             parent = len(elements)
             elements.append(element)
+        elif element is not None:
+            hidden.append(element)
         # A dropped node (invisible, unpositioned) passes its kept ancestor on to its children.
         for child in node:
             _walk(child, package, parent)
 
     _walk(root, "", -1)
-    return elements
+    return elements, hidden
 
 
 def _fp_token(e: CrawlElement) -> str:
@@ -265,7 +288,7 @@ def parse_screen(xml: str) -> CrawlScreen:
         return CrawlScreen(fingerprint="", elements=[])
 
     is_ios = root.tag.startswith("XCUIElementType") or root.tag == "AppiumAUT"
-    elements = _parse_ios(root) if is_ios else _parse_android(root)
+    elements, hidden = _parse_ios(root) if is_ios else _parse_android(root)
 
     # Detect the UI toolkit so callers know how to test the app.
     classes = " ".join(e.class_name for e in elements)
@@ -287,4 +310,5 @@ def parse_screen(xml: str) -> CrawlScreen:
         elements=elements,
         platform="ios" if is_ios else "android",
         toolkit=toolkit,
+        hidden=hidden,
     )

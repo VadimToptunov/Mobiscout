@@ -92,6 +92,10 @@ class CrawlScreen:
     toolkit: str = "native"  # native | flutter | hybrid (webview)
     # Further snapshots of this screen beyond ``elements`` (see ExtraState), in capture order.
     extra_states: List[ExtraState] = field(default_factory=list)
+    # Nodes the page source carries that are not on screen (iOS visible="false", a covered
+    # screen under a sheet; zero-size nodes). Never elements of the screen — but the driver
+    # searches them too, so a locator that also matches one is not unique.
+    hidden: List[CrawlElement] = field(default_factory=list)
 
     @property
     def hybrid(self) -> bool:

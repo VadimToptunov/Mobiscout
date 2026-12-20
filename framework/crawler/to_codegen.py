@@ -27,7 +27,7 @@ from framework.codegen.ir import (
     TestModel,
 )
 from framework.crawler.app_crawler import CrawlElement, CrawlResult, CrawlScreen
-from framework.crawler.locator_check import resolves_to
+from framework.crawler.locator_check import resolve, resolves_to
 from framework.crawler.models import is_generic_error
 
 
@@ -309,10 +309,26 @@ def selector_for(
     (inside the clickable) triggers the same action. If even that finds nothing
     (a truly label-less icon), fall back to a positional locator so the control is
     still reachable.
+
+    A locator that also matches one of the screen's hidden nodes (see :class:`Owned`) scores
+    below :data:`_ASSERTABLE_SCORE`: the driver may return that node, which is never
+    displayed, so no assertion may rest on it (it stays the element's locator for a tap).
     """
+    sel = _selector_among(element, siblings, platform)
+    hidden = getattr(siblings, "hidden", None)
+    if sel is not None and hidden and resolve(sel, hidden, platform):
+        return replace(sel, score=min(sel.score, _FINDS_HIDDEN_SCORE))
+    return sel
+
+
+def _selector_among(element: CrawlElement, siblings: Optional[List[CrawlElement]], platform: str) -> Optional[Selector]:
+    """:func:`selector_for` before the hidden-node score cap."""
     own = _selector_for(element, platform)
-    if own is not None and siblings and _shares_resource_id(element, siblings):
-        return _exact_among_siblings(element, own, siblings, platform)
+    # Uniqueness is judged against everything the driver searches: the screen's hidden
+    # nodes too (see Owned), or a locator "unique" on screen finds a covered duplicate first.
+    searched = [*siblings, *siblings.hidden] if isinstance(siblings, Owned) and siblings.hidden else siblings
+    if own is not None and searched and _shares_resource_id(element, searched):
+        return _exact_among_siblings(element, own, searched, platform)
     if own is not None or not element.clickable or not siblings:
         return own
     best: Optional[Selector] = None
@@ -384,8 +400,18 @@ def _exact_among_siblings(
     return primary
 
 
-def _owned(screen: CrawlScreen, app_package: str) -> List[CrawlElement]:
-    return [e for e in screen.elements if e.package in ("", app_package)]
+class Owned(List[CrawlElement]):
+    """A screen's app-owned elements, carrying its app-owned ``hidden`` nodes (see
+    ``CrawlScreen.hidden``) alongside: never page elements, but :func:`selector_for` checks a
+    locator's uniqueness against them too, since the driver searches them."""
+
+    hidden: List[CrawlElement]
+
+
+def _owned(screen: CrawlScreen, app_package: str) -> Owned:
+    owned = Owned(e for e in screen.elements if e.package in ("", app_package))
+    owned.hidden = [e for e in screen.hidden if e.package in ("", app_package)]
+    return owned
 
 
 # Semantic types worth asserting on a screen — the things a user acts on. Static
@@ -397,6 +423,8 @@ _MAX_SCREEN_ELEMENTS = 8
 # for an unlabelled control, which matches "the Nth View" on *any* screen. Asserting
 # through one proves nothing, so every assertion path shares this bar.
 _ASSERTABLE_SCORE = 0.5
+# The score of a locator that also finds a hidden node (see selector_for): below the bar.
+_FINDS_HIDDEN_SCORE = 0.3
 
 
 def _slug(text: str, max_len: int = 32) -> str:

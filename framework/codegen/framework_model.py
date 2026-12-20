@@ -285,7 +285,9 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
     # just as well. Its fallbacks that resolve elsewhere are dropped, so self-healing cannot
     # bind it to a look-alike on another screen — the guarantee graph._non_advance_anchor
     # gives a "the form did not advance" check. Prefer the page title; never rest on a
-    # positional/fragile locator.
+    # positional/fragile locator, nor on one that also finds a hidden node (a covered screen
+    # under a sheet): the driver may return that one, and it is never displayed — selector_for
+    # scores such a locator below the assertion bar.
     values = {p.name: {s.value for e in p.elements for s in [e.selector, *e.selector.fallbacks]} for p in pages}
     for page in pages:
         elsewhere: Set[str] = set().union(*(values[p.name] for p in pages if p is not page))

@@ -118,7 +118,8 @@ def resolves_to(
 def ambiguous_locators(result: "CrawlResult", app_package: str = "") -> List[str]:
     """Every generated locator tier (primary and fallbacks) that matches more than one
     element in the recorded state it was generated for — the locators that would tap or
-    assert a different element than the one the crawl recorded. Unchecked forms are skipped."""
+    assert a different element than the one the crawl recorded. The state's hidden nodes
+    count (``CrawlScreen.hidden``): the driver searches them too. Unchecked forms are skipped."""
     # Imported here: to_codegen imports this module to pick exact locators.
     from framework.crawler.to_codegen import _owned, selector_for
 
@@ -128,9 +129,11 @@ def ambiguous_locators(result: "CrawlResult", app_package: str = "") -> List[str
         for element in owned:
             sel = selector_for(element, owned, screen.platform)
             for tier in [sel, *sel.fallbacks] if sel is not None else []:
-                hits = resolve(tier, owned, screen.platform)
+                hits = resolve(tier, [*owned, *owned.hidden], screen.platform)
                 if hits is not None and len(hits) > 1:
+                    hidden = sum(1 for h in hits if any(h is n for n in owned.hidden))
                     findings.append(
                         f"{fp}: {tier.strategy.value} {tier.value!r} for {element.label!r} matches {len(hits)} elements"
+                        + (f" ({hidden} not on screen)" if hidden else "")
                     )
     return findings
