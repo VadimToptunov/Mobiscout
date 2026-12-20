@@ -120,6 +120,18 @@ def source_smoke_inputs(source_path: str) -> Tuple[AppModel, NavigationPaths]:
     return analysis_to_app_model(result, platform=platform), navigation_paths(result)
 
 
+def source_toolkit(app_model: AppModel, paths: "NavigationPaths") -> str:
+    """``compose`` when an Android source locates a control by its ``Modifier.testTag`` — the only
+    thing this module writes as an Android ``id:`` locator (:func:`_element_selector`,
+    :func:`_trigger_element`) — else ``native``. A testTag names a Compose node, not an ``R.id``,
+    so a target that needs View ids (Espresso) must know the app is Compose."""
+    if app_model.meta.platform is Platform.IOS:
+        return "native"
+    elements = [e for screen in app_model.screens.values() for e in screen.elements]
+    elements += [e for taps in paths.taps.values() for e in taps]
+    return "compose" if any((e.selector.android or "").startswith("id:") for e in elements) else "native"
+
+
 @dataclass
 class NavigationPaths:
     """How each screen is reached from the one the app opens on."""

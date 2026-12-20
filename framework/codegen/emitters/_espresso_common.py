@@ -10,6 +10,9 @@ surface here, and some IR concepts have no Espresso equivalent:
                   emitter can skip/annotate it.
   * fallbacks  -> Espresso resolves a single matcher; the primary is used and
                   fallbacks are not expressed at runtime.
+  * a Jetpack Compose testTag (a bare id that is no R.id name, or any bare id
+                  in a Compose app) -> refused: it names a Compose node, which no
+                  View matcher reaches.
 
 This is the honest "separate model" the Espresso flavour requires.
 """
@@ -28,9 +31,28 @@ def resource_id_segment(value: str) -> str:
     return value.split("/")[-1].split(":")[-1]
 
 
-def matcher_expr(sel: Optional[Selector]) -> Optional[str]:
+def unsupported_compose_tag(tag: str) -> ValueError:
+    """Why the Espresso kit refuses an app located by a Jetpack Compose testTag.
+
+    A testTag exposed with ``testTagsAsResourceId`` reaches the crawl as a bare resource-id
+    (``home.currencySegment.EUR``, ``loginButton``): no ``<package>:id/`` prefix. It names a
+    Compose semantics node, not a View, so ``withId(R.id.home.currencySegment.EUR)`` would not
+    compile, nor would ``withId(R.id.loginButton)`` in an app with no such R.id, and no View
+    matcher would find the node if it did."""
+    return ValueError(
+        f"The Espresso kit refuses this app: {tag!r} is a Jetpack Compose testTag, not an Android "
+        f"View id, and Espresso's View matchers (withId(R.id...)) can neither name nor find a Compose "
+        f"node, so the tests would not compile. Generate an Appium kit instead (python_pytest, "
+        f"java_testng, kotlin_appium, ...): it locates testTags exposed with testTagsAsResourceId. "
+        f"Mobiscout has no Compose test target (createComposeRule / onNodeWithTag) yet."
+    )
+
+
+def matcher_expr(sel: Optional[Selector], toolkit: str = "native") -> Optional[str]:
     """Render a Hamcrest ViewMatcher for one selector, or None if the strategy
-    has no Espresso equivalent (XPath) or there is no selector."""
+    has no Espresso equivalent (XPath) or there is no selector. Raises for a
+    locator Espresso cannot express at all: a Flutter finder or a Compose testTag.
+    ``toolkit`` is the model's (:attr:`TestModel.toolkit`): in a Compose app a bare id is a testTag."""
     if sel is None:
         return None
     s = sel.strategy
@@ -39,6 +61,13 @@ def matcher_expr(sel: Optional[Selector]) -> Optional[str]:
         # see widgets inside the Flutter canvas at all.
         raise unsupported_flutter("The Espresso kit")
     if s is SelectorStrategy.ID:
+        # A View id: crawled ``<package>:id/<name>``, an ``id/<name>`` reference, or a bare R.id name.
+        # In a Compose app a bare name is a testTag even when it looks like an R.id name
+        # (``loginButton``): uiautomator reports every View id with its ``<package>:id/`` prefix,
+        # and the source path locates by id only a ``Modifier.testTag``.
+        bare_view_id = sel.value.isidentifier() and toolkit != "compose"
+        if not (":id/" in sel.value or sel.value.startswith("id/") or bare_view_id):
+            raise unsupported_compose_tag(sel.value)
         return f"withId(R.id.{resource_id_segment(sel.value)})"
     if s is SelectorStrategy.ACCESSIBILITY_ID:
         return f"withContentDescription({kotlin_str(sel.value)})"

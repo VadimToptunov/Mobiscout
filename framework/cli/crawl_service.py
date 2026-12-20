@@ -584,6 +584,8 @@ def write_kit(
                 # A framework kit is already a runnable project (its own build file).
                 wrote = True
                 continue
+            if target in errors:
+                continue  # no tests to run: a shell would point at files that were never written
             files = scaffold_files(model, target, server=server)
             if not files:
                 continue

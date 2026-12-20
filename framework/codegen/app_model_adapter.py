@@ -126,6 +126,7 @@ def build_smoke_model(
     suite_name: str = "SmokeFlow",
     app_activity: Optional[str] = None,
     paths: Optional[Any] = None,
+    toolkit: str = "native",
 ) -> TestModel:
     """Build a smoke TestModel from a recorded AppModel: one TestCase per screen that
     reaches the screen and asserts each locatable element is visible.
@@ -133,7 +134,10 @@ def build_smoke_model(
     ``paths`` (:class:`framework.codegen.source_app_model.NavigationPaths`) says how each
     screen is reached from the entry screen: its case taps that way first, so the checks run
     ON that screen. A screen with no known path keeps launch-only, and its launch step says
-    so — the checks then assume the screen is what the app opens on."""
+    so — the checks then assume the screen is what the app opens on.
+
+    ``toolkit`` is the app's UI toolkit (:attr:`TestModel.toolkit`), e.g. ``compose`` for a source
+    that locates controls by ``Modifier.testTag`` (see :func:`~framework.codegen.source_app_model.source_toolkit`)."""
     cases: List[TestCase] = []
     used_names: set = set()
     for screen in app_model.screens.values():
@@ -168,6 +172,7 @@ def build_smoke_model(
         app_activity=app_activity,
         cases=cases,
         description="Auto-generated smoke suite from the recorded app model.",
+        toolkit=toolkit,
     )
 
 
