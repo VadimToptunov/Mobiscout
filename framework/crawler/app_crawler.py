@@ -894,6 +894,31 @@ class AppCrawler:
         except Exception:
             return False
 
+    def _bar_clear(self, result: CrawlResult, tab: CrawlElement) -> bool:
+        """Whether the tab bar can be tapped: no keyboard is stuck over it, or the app was
+        restarted to get rid of one. The restart is the driver's ``restart_app`` (the app
+        relaunched with the crawl's launch args), used only here; a driver without it leaves
+        the bar covered and the caller gives the tab up as lost."""
+        if not self._keyboard_stuck():
+            return True
+        restart = getattr(self.driver, "restart_app", None)
+        if not callable(restart):
+            return False
+        logger.info("a keyboard over the tab bar could not be dismissed; restarting the app")
+        try:
+            back = restart()
+        except Exception:
+            return False
+        result.steps += 1
+        result.restarts.append(
+            f"restarted the app before tapping {_control_name(tab)}: a keyboard over the tab bar "
+            "could not be dismissed"
+        )
+        if not back or not self._on_app():
+            return False
+        self._settled_screen()  # let the first screen settle before the tab is tapped
+        return not self._keyboard_stuck()
+
     def _reanchor(self, tab: CrawlElement, target_fp: str, result: CrawlResult, tries: int = 3) -> bool:
         """Return to a tab's root screen by tapping its (persistent) bar entry.
 
@@ -901,8 +926,8 @@ class AppCrawler:
         screen or modal where the bar is hidden, so we Back out and retry until the
         tap lands us back on the section root (or we give up)."""
         for _ in range(tries):
-            if self._keyboard_stuck():
-                return False  # it covers the bar: the tap would land on its keys, not on the tab
+            if not self._bar_clear(result, tab):
+                return False  # a keyboard covers the bar: the tap would land on its keys, not on the tab
             self.driver.tap(*tab.center)
             result.steps += 1
             if not self._on_app():
@@ -932,7 +957,7 @@ class AppCrawler:
                 break
             if self._note_blocked(result, tab, home.fingerprint, money):
                 continue
-            if self._keyboard_stuck():
+            if not self._bar_clear(result, tab):
                 # A section's form left up a keyboard nothing dismisses, over the bar.
                 for untapped in nav[index:]:
                     result.note_gap("lost_navigation", _control_name(untapped), home.fingerprint)

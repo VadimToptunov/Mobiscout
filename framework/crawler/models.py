@@ -278,6 +278,10 @@ class CrawlResult:
     # sheet). Not a Back test codegen can pin, but a way back the user has, which the
     # structural invariants must count before calling a screen one-way.
     returns_by_dismiss: List[Tuple[str, str]] = field(default_factory=list)
+    # Each time the crawl restarted the app to go on, and why — a keyboard nothing dismissed
+    # covering the tab bar. What it reached afterwards is mapped as usual, but the walk was not
+    # one unbroken session, so the kit says so.
+    restarts: List[str] = field(default_factory=list)
 
     def note_gap(self, reason: str, what: str = "", where: str = "", count: int = 1, leads_to: str = "") -> None:
         """Add to the "not reached" ledger: ``count`` controls left on screen ``where`` ("" for

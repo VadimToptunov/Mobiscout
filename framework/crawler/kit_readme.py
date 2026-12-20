@@ -376,6 +376,8 @@ def kit_readme(
         found.append(describe_stop_reason(stop, len(result.screens)))
     if getattr(result, "ended_early", None):
         found.append(f"Ended early: {result.ended_early}.")
+    for note in getattr(result, "restarts", []):
+        found.append(f"The crawl {note}.")
     found.append(f"**{len(result.screens)}** screen(s) and **{len(result.transitions)}** transition(s) mapped.")
     found.append(_tests_line(coverage.cases, targets))
     found.append(_defects_line(len(defects)))

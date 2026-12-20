@@ -43,6 +43,7 @@ class IOSCrawlerDriver:
         from appium.options.ios import XCUITestOptions
 
         self.bundle_id = bundle_id
+        self._process_args = list(process_args or [])
         self._settle_max = settle
         self._cache: Optional[Tuple[float, str]] = None  # (monotonic ts, source)
         self._web: Optional[dict] = None  # active WebView snapshot (Mode 2), or None
@@ -316,6 +317,26 @@ class IOSCrawlerDriver:
                 return True
             time.sleep(0.3)  # let a launch animation / splash settle
         return self.current_package() == bundle
+
+    def restart_app(self) -> bool:
+        """Terminate the app under test and launch it again with the crawl's launch args.
+
+        Only for a state the crawl cannot leave any other way: a keyboard that nothing
+        dismisses, covering the tab bar. Kept apart from a ``relaunch`` on purpose, so it
+        never turns on the crawler's relaunch-on-start for iOS. Returns whether the app
+        came back to the foreground."""
+        try:
+            self._driver.execute_script("mobile: terminateApp", {"bundleId": self.bundle_id})
+        except Exception:
+            pass  # not running: the launch below starts it either way
+        try:
+            self._driver.execute_script(
+                "mobile: launchApp", {"bundleId": self.bundle_id, "arguments": list(self._process_args)}
+            )
+        except Exception:
+            return False
+        self._cache = None  # the cached source is from before the restart
+        return self.launch()
 
     def open_url(self, uri: str, package: Optional[str] = None, tries: int = 6) -> bool:
         """Open a deeplink URI in the app under test so a seed crawl starts on the

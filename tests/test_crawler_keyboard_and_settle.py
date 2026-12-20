@@ -129,3 +129,61 @@ def test_a_section_root_is_recorded_once_settled(monkeypatch):
     result = AppCrawler(driver, _BUNDLE, max_steps=60, max_depth=8).crawl()
     assert "Markets" not in _gaps(result, "lost_navigation")
     assert "eur_detail" in driver.visited  # re-anchored on Markets and explored inside it
+
+
+class RestartingPadDriver(NumberPadDriver):
+    """The stuck number pad, on a driver that can restart the app: the app comes back on
+    Home with no keyboard, as a fresh launch does."""
+
+    def __init__(self):
+        super().__init__(dismissable=False)
+        self.restarts = 0
+
+    def restart_app(self):
+        assert self.keyboard, "restarted with no keyboard stuck"  # so: at most once per stuck pad
+        self.restarts += 1
+        self.keyboard, self.current = False, "home"
+        self._pushed = self._modal = self._scrolled = False
+        return True
+
+
+def test_a_stuck_keyboard_is_cleared_by_restarting_the_app():
+    driver = RestartingPadDriver()
+    result = AppCrawler(driver, _BUNDLE, max_steps=80, max_depth=8).crawl()
+    assert driver.restarts >= 1
+    assert driver.taps_on_keyboard == 0
+    # Every section is explored after the restart, so none is reported lost.
+    assert {"home", "markets", "portfolio", "card", "eur_detail"} <= driver.visited
+    assert not _gaps(result, "lost_navigation")
+    # ...and the kit says the app was restarted, and why.
+    assert len(result.restarts) == driver.restarts
+    assert "keyboard" in result.restarts[0]
+
+
+def test_without_a_restart_the_stuck_keyboard_still_loses_the_sections():
+    driver = NumberPadDriver(dismissable=False)
+    assert not hasattr(driver, "restart_app")
+    result = AppCrawler(driver, _BUNDLE, max_steps=60, max_depth=8).crawl()
+    assert not result.restarts
+    assert {"Home", "Markets"} <= _gaps(result, "lost_navigation")
+
+
+def test_the_kit_readme_says_the_app_was_restarted(tmp_path, monkeypatch):
+    from framework.cli.crawl_service import write_kit
+
+    monkeypatch.setenv("MOBISCOUT_ML_AUTOTRAIN", "0")
+    monkeypatch.setenv("MOBISCOUT_ML_MODEL", "/nonexistent.pkl")
+    result = AppCrawler(RestartingPadDriver(), _BUNDLE, max_steps=80, max_depth=8).crawl()
+    write_kit(
+        result=result,
+        output=str(tmp_path),
+        package=_BUNDLE,
+        targets="python_pytest",
+        style="pom",
+        scaffold=False,
+        server="http://localhost:4723",
+        app_activity=None,
+        launch_args=(),
+    )
+    readme = (tmp_path / "README.md").read_text(encoding="utf-8")
+    assert "restarted the app before tapping Home: a keyboard over the tab bar could not be dismissed" in readme

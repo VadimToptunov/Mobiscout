@@ -139,3 +139,21 @@ def test_is_keyboard_shown_falls_back_to_the_source(driver):
     driver._driver.is_keyboard_shown.side_effect = Exception("unsupported")
     driver._driver.page_source = '<XCUIElementTypeKeyboard type="XCUIElementTypeKeyboard"/>'
     assert driver.is_keyboard_shown() is True
+
+
+def test_restart_app_relaunches_with_the_crawl_launch_args(monkeypatch):
+    # The app must come back the way the crawl started it (-SkipAuth and the like), or a
+    # restart lands on the gate the launch args were there to skip.
+    with mock.patch("appium.webdriver.Remote") as remote:
+        d = IOSCrawlerDriver(bundle_id=_BID, process_args=["-StartUnlocked", "1"])
+    d._driver = remote.return_value
+    monkeypatch.setattr(d, "_settle_wait", lambda: None)
+    d._driver.execute_script.side_effect = lambda name, *a: (
+        {"bundleId": _BID} if name == "mobile: activeAppInfo" else None
+    )
+    assert d.restart_app() is True
+    scripts = [s for s in _scripts(d) if s[0] != "mobile: activeAppInfo"]
+    assert scripts[-2:] == [
+        ("mobile: terminateApp", {"bundleId": _BID}),
+        ("mobile: launchApp", {"bundleId": _BID, "arguments": ["-StartUnlocked", "1"]}),
+    ]
