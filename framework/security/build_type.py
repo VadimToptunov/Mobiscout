@@ -69,13 +69,28 @@ def apk_debug_signed(apk: Path) -> Optional[bool]:
     return any(_DEBUG_CERT_SUBJECT in s for s in signatures)
 
 
-def manifest_debug_reason(manifest: str, path: Optional[Path] = None) -> Optional[str]:
+def _variant_folders(path: Path, root: Optional[Path]) -> "tuple[str, ...]":
+    """The folders of ``path`` that can name its build variant: only those below the scan ``root``
+    (the folders above it are not the project's), and in a source set only its name, so the
+    ``src/main`` shared by every variant is never a debug one."""
+    try:
+        folders = path.relative_to(root).parts[:-1] if root is not None else path.parts[:-1]
+    except ValueError:
+        folders = path.parts[:-1]
+    if "src" in folders:
+        source_set = len(folders) - folders[::-1].index("src")
+        return folders[source_set : source_set + 1]
+    return folders
+
+
+def manifest_debug_reason(manifest: str, path: Optional[Path] = None, root: Optional[Path] = None) -> Optional[str]:
     """Why a manifest belongs to a debug build — its package ends in ``.debug`` (the usual
-    ``applicationIdSuffix``), or it sits in a debug source set / variant directory — else None."""
+    ``applicationIdSuffix``), or it sits in a debug source set / variant directory below the scan
+    ``root`` — else None."""
     package = _PACKAGE.search(manifest)
     if package and (package.group(1).endswith(".debug") or ".debug." in package.group(1)):
         return f"its package {package.group(1)} is a debug application id"
-    for part in path.parts[:-1] if path else ():
+    for part in _variant_folders(path, root) if path else ():
         if _DEBUG_DIR.match(part):
             return f"it is in the debug source set or variant directory '{part}'"
     return None

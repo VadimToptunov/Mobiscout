@@ -135,14 +135,22 @@ def _assigned_value(lines: List[str], line_number: int, before_call: str, name: 
 
 
 def _constant_command(rule: str, lines: List[str], line_number: int) -> Optional[str]:
-    """Why the command run on ``line_number`` cannot be injected, or None when it might be:
-    "constant" when only string literals make it up, "fixed program" when a literal names a
+    """Why the commands run on ``line_number`` cannot be injected, or None when one might be:
+    "constant" when only string literals make them up, "fixed program" when a literal names a
     program that is not a shell and Runtime.exec / ProcessBuilder runs it with no shell (so
-    the dynamic part can only add arguments)."""
-    line = lines[line_number - 1]
-    call = _COMMAND_CALLS[rule].search(line)
-    if not call:
+    the dynamic part can only add arguments). The line is graded by its worst call: one finding
+    stands for every call on it."""
+    grades = [
+        _call_grade(rule, lines, line_number, call) for call in _COMMAND_CALLS[rule].finditer(lines[line_number - 1])
+    ]
+    if not grades or None in grades:
         return None
+    return "fixed program" if "fixed program" in grades else "constant"
+
+
+def _call_grade(rule: str, lines: List[str], line_number: int, call: "re.Match[str]") -> Optional[str]:
+    """:func:`_constant_command` for the one command ``call`` on ``line_number``."""
+    line = lines[line_number - 1]
     # The call's arguments, read across the lines after it (a call split over several lines).
     args = _body("\n".join(lines[line_number - 1 : line_number + 9]), call.end() - 1, "()")
     if args is None:

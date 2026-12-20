@@ -2,7 +2,7 @@
 
 import logging
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 import xml.etree.ElementTree as ET
 from xml.parsers import expat
 
@@ -83,8 +83,9 @@ class AndroidManifestAnalyzer:
     Analyzes AndroidManifest.xml for security issues.
     """
 
-    def analyze(self, manifest_path: Path) -> List[SASTFinding]:
-        """Analyze AndroidManifest.xml"""
+    def analyze(self, manifest_path: Path, scan_root: Optional[Path] = None) -> List[SASTFinding]:
+        """Analyze AndroidManifest.xml (``scan_root``: the scanned directory, whose own path says
+        nothing about the build variant)."""
         findings = []
 
         try:
@@ -97,7 +98,7 @@ class AndroidManifestAnalyzer:
                 # Debuggable: expected in a debug build's manifest (AGP sets it), high otherwise.
                 debuggable = app.get("{http://schemas.android.com/apk/res/android}debuggable")
                 if debuggable == "true":
-                    debug = build_type.manifest_debug_reason("\n".join(source), manifest_path)
+                    debug = build_type.manifest_debug_reason("\n".join(source), manifest_path, scan_root)
                     findings.append(
                         SASTFinding(
                             vulnerability_type=VulnerabilityType.DEBUGGABLE,

@@ -623,3 +623,77 @@ def test_pins_passcodes_signatures_otps_sessions_and_key_derivation_are_security
 def test_des_in_ecb_mode_on_one_line_is_two_findings(tmp_path):
     java = _write(tmp_path / "Cipherz.java", 'class C { Cipher a = Cipher.getInstance("DES/ECB/PKCS5Padding"); }\n')
     assert _weak(_sast_file(java)) == [(1, "DES", Severity.HIGH), (1, "ECB", Severity.HIGH)]
+
+
+# --------------------------------------------------------------------------- merge follow-ups
+
+
+def test_a_checkout_folder_named_like_a_debug_variant_does_not_hide_debuggable(tmp_path):
+    # Folders above the scanned project are not its build variants, and src/main is every
+    # variant's source set: android:debuggable there is the true positive (lint HardcodedDebugMode).
+    for checkout in (tmp_path / "myapp-debug", tmp_path / "debug" / "myapp"):
+        manifest = _write(checkout / "app" / "src" / "main" / "AndroidManifest.xml", _manifest())
+        for findings in (
+            _sast_file(manifest),
+            SASTAnalyzer().analyze(checkout).findings,
+            SASTAnalyzer().analyze(checkout / "app").findings,
+        ):
+            [finding] = _by_type(findings, VT.DEBUGGABLE)
+            assert (finding.severity, finding.title) == (Severity.HIGH, "Application is debuggable")
+        # An Eclipse-layout project keeps its manifest at the top: no source set to go by.
+        eclipse = checkout / "legacy"
+        _write(eclipse / "AndroidManifest.xml", _manifest())
+        [finding] = _by_type(SASTAnalyzer().analyze(eclipse).findings, VT.DEBUGGABLE)
+        assert finding.severity == Severity.HIGH
+
+
+def test_a_debug_variant_below_the_scanned_folder_is_still_a_debug_build(tmp_path):
+    root = tmp_path / "myapp"
+    _write(root / "app" / "src" / "debug" / "AndroidManifest.xml", _manifest())
+    _write(root / "app" / "src" / "demoDebug" / "AndroidManifest.xml", _manifest())
+    _write(root / "decoded" / "app-debug" / "AndroidManifest.xml", _manifest())  # apktool output of app-debug.apk
+    findings = _by_type(SASTAnalyzer().analyze(root).findings, VT.DEBUGGABLE)
+    assert [(f.severity, f.title) for f in findings] == [(Severity.INFO, build_type.DEBUG_BUILD_TITLE)] * 3
+
+
+def test_a_line_with_a_constant_and_an_injectable_command_is_high(tmp_path):
+    java = _write(
+        tmp_path / "E.java",
+        """
+        class E {
+            void run(String userCmd) throws Exception {
+                Runtime.getRuntime().exec("id"); Runtime.getRuntime().exec(userCmd);
+                Runtime.getRuntime().exec("id"); Runtime.getRuntime().exec("logcat -d -f " + userCmd);
+                Runtime.getRuntime().exec("id"); Runtime.getRuntime().exec("ls");
+            }
+        }
+        """,
+    )
+    assert _commands(java) == [(3, Severity.HIGH), (4, Severity.MEDIUM), (5, Severity.LOW)]
+    py = _write(tmp_path / "run.py", 'import os\ndef run(cmd):\n    os.system("clear"); os.system(cmd)\n')
+    assert _commands(py) == [(3, Severity.HIGH)]
+
+
+def test_two_identical_findings_on_one_line_are_one(tmp_path):
+    py = _write(tmp_path / "load.py", "import pickle\nd = input()\npickle.loads(d); pickle.loads(d)\n")
+    findings = [f for f in _sast_file(py) if f.vulnerability_type == VT.UNSAFE_DESERIALIZATION]
+    assert [(f.line_number, f.title) for f in findings] == [(3, "Tainted data flow to unsafe_deserialization")]
+
+
+def test_a_key_in_test_code_is_judged_below_the_scanned_folder(tmp_path):
+    # The checkout sits in a folder named "tests": that does not make its app code test code,
+    # and a fixture under src/test is test code although its file name does not say so.
+    root = tmp_path / "tests" / "myapp"
+    key = 'class Fixture { static final String AES_KEY = "q8Zk3VbX9mT2pL7wR4nY6cH1"; }\n'
+    _write(root / "app" / "src" / "test" / "java" / "Fixture.java", key)
+    _write(root / "app" / "src" / "main" / "java" / "Fixture.java", key)
+    keys = _by_type(SASTAnalyzer().analyze(root).findings, VT.HARDCODED_KEY)
+    assert sorted((f.file_path.split("/src/")[1].split("/")[0], f.severity) for f in keys) == [
+        ("main", Severity.CRITICAL),
+        ("test", Severity.LOW),
+    ]
+
+
+def test_dart_hmac_md5_is_low(tmp_path):
+    dart = _write(tmp_path / "lib" / "mac.dart", "final mac = Hmac(md5, secretBytes);\n")
+    assert _weak(_sast_file(dart)) == [(1, "HmacMD5", Severity.LOW)]

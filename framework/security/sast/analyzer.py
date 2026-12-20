@@ -236,10 +236,11 @@ class SASTAnalyzer:
         findings.extend(self.api_analyzer.analyze(file_path))
         return _one_per_location(findings, self._config_findings(file_path))
 
-    def _config_findings(self, file_path: Path) -> List[SASTFinding]:
-        """The Android manifest / iOS Info.plist analyzer's findings for ``file_path``."""
+    def _config_findings(self, file_path: Path, root: Optional[Path] = None) -> List[SASTFinding]:
+        """The Android manifest / iOS Info.plist analyzer's findings for ``file_path`` (scanned
+        from ``root``)."""
         if file_path.name == "AndroidManifest.xml":
-            return self.android_analyzer.analyze(file_path)
+            return self.android_analyzer.analyze(file_path, root)
         if file_path.name == "Info.plist":
             return self.ios_analyzer.analyze(file_path)
         return []
@@ -314,7 +315,7 @@ class SASTAnalyzer:
                 file_findings.extend(self.control_flow_analyzer.analyze_python(path))
             file_findings.extend(crypto_by.get(str(path), []))
             file_findings.extend(api_by.get(str(path), []))
-            file_findings = _one_per_location(file_findings, self._config_findings(path))
+            file_findings = _one_per_location(file_findings, self._config_findings(path, root))
             tooling = mobile and _is_build_tooling(path, root)
             findings.extend(_as_build_tooling(file_findings) if tooling else file_findings)
         return findings
