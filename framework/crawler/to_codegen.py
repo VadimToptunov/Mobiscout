@@ -310,8 +310,8 @@ def _exact_among_siblings(
     element: CrawlElement, own: Selector, siblings: List[CrawlElement], platform: str
 ) -> Selector:
     """A locator chain for a shared-id sibling whose every tier resolves to exactly this
-    element in the recorded state: the label tier first (when that label is unique — it is
-    the one Maestro/Espresso can render), then id + label (Android
+    element in the recorded state: the label tier first (when that label is unique and
+    assertable — it is the one Maestro/Espresso can render), then id + label (Android
     ``//*[@resource-id=.. and @text=..]``, iOS ``//*[@name=.. and @label=..]``). The bare
     shared id is dropped — as a fallback it would self-heal onto the first sibling.
 
@@ -340,6 +340,9 @@ def _exact_among_siblings(
     ]
     if not exact:
         return own
+    # A label too short to trust ("5" on a keypad) scores below the assert bar; callers that
+    # gate on the primary would then drop the element, so an assertable tier leads instead.
+    exact.sort(key=lambda s: s.score < _ASSERTABLE_SCORE)
     primary, *rest = exact
     primary.fallbacks = rest
     return primary

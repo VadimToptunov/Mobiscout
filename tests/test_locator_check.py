@@ -10,7 +10,8 @@ import pytest
 from framework.codegen.ir import Selector, SelectorStrategy
 from framework.crawler.app_crawler import CrawlElement, CrawlResult, CrawlScreen
 from framework.crawler.locator_check import ambiguous_locators, resolve, resolves_to
-from framework.crawler.to_codegen import selector_for
+from framework.crawler.page_kit import build_framework_kit
+from framework.crawler.to_codegen import _ASSERTABLE_SCORE, build_test_model, selector_for
 
 _KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]
 
@@ -72,21 +73,21 @@ def test_shared_id_siblings_get_pairwise_distinct_exact_locators(fixture, platfo
     assert ambiguous_locators(_result(elements, platform), "" if platform == "ios" else "com.x") == []
 
 
-def test_android_key_is_located_by_its_label_first_then_id_and_label():
-    elements = _keypad("android")
-    sel = selector_for(elements[5], elements, "android")  # the "5" key
-    assert (sel.strategy, sel.value) == (SelectorStrategy.TEXT, "5")
+def test_android_segment_is_located_by_its_label_first_then_id_and_label():
+    elements = _segmented("android")
+    sel = selector_for(elements[1], elements, "android")  # the "USD" segment
+    assert (sel.strategy, sel.value) == (SelectorStrategy.TEXT, "USD")
     assert [(f.strategy, f.value) for f in sel.fallbacks] == [
-        (SelectorStrategy.XPATH, '//*[@resource-id="com.x:id/key" and @text="5"]')
+        (SelectorStrategy.XPATH, '//*[@resource-id="com.x:id/segment" and @text="USD"]')
     ]
 
 
-def test_ios_key_is_located_by_its_label_first_then_name_and_label():
-    elements = _keypad("ios")
-    sel = selector_for(elements[5], elements, "ios")
-    assert (sel.strategy, sel.value) == (SelectorStrategy.XPATH, '//*[@label="5" or @name="5"]')
+def test_ios_segment_is_located_by_its_label_first_then_name_and_label():
+    elements = _segmented("ios")
+    sel = selector_for(elements[1], elements, "ios")
+    assert (sel.strategy, sel.value) == (SelectorStrategy.XPATH, '//*[@label="USD" or @name="USD"]')
     assert [(f.strategy, f.value) for f in sel.fallbacks] == [
-        (SelectorStrategy.XPATH, '//*[@name="key" and @label="5"]')
+        (SelectorStrategy.XPATH, '//*[@name="segment" and @label="USD"]')
     ]
 
 
@@ -162,3 +163,54 @@ def test_ambiguous_locators_reports_a_shared_bare_id():
     elements = [_android(rid="row"), _android(rid="row", x=60)]
     findings = ambiguous_locators(_result(elements, "android"), "com.x")
     assert findings and "com.x:id/row" in findings[0] and "matches 2 elements" in findings[0]
+
+
+# --- a keypad-only screen keeps its assertions -----------------------------------------
+
+
+def _passcode_crawl(platform):
+    """start -[Unlock]-> a keypad screen with nothing but the shared-id keys (Android), or
+    the keys plus a StaticText title (iOS)."""
+    if platform == "ios":
+        unlock = _ios("Unlock", ident="unlock")
+        pad = _keypad("ios")
+    else:
+        unlock = _android("Unlock", rid="unlock")
+        pad = _keypad("android")[1:]  # keys only: no title to fall back on
+    return CrawlResult(
+        screens={
+            "start": CrawlScreen("start", [unlock], platform=platform),
+            "pad": CrawlScreen("pad", pad, platform=platform),
+        },
+        transitions=[("start", unlock, "pad")],
+    )
+
+
+@pytest.mark.parametrize("platform", ["android", "ios"])
+def test_a_one_character_key_is_located_by_id_and_label_first(platform):
+    # A one-character label scores below the assert bar (short text reads as dynamic); the
+    # exact id + label tier scores as the id does, so it leads and keeps the key assertable.
+    elements = _keypad(platform)
+    sel = selector_for(elements[5], elements, platform)
+    id_attr = "name" if platform == "ios" else "resource-id"
+    rid = "key" if platform == "ios" else "com.x:id/key"
+    attr = "label" if platform == "ios" else "text"
+    assert (sel.strategy, sel.value) == (SelectorStrategy.XPATH, f'//*[@{id_attr}="{rid}" and @{attr}="5"]')
+    assert sel.score >= _ASSERTABLE_SCORE
+    assert all(resolves_to(t, elements[5], elements, platform) for t in [sel, *sel.fallbacks])
+
+
+@pytest.mark.parametrize("platform", ["android", "ios"])
+def test_a_keypad_screen_keeps_its_state_case(platform):
+    model = build_test_model(_passcode_crawl(platform), "" if platform == "ios" else "com.x")
+    pad_cases = [c for c in model.cases if "pad" in c.name and "shows_expected_controls" in c.name]
+    assert pad_cases, [c.name for c in model.cases]
+
+
+def test_a_keypad_screen_keeps_a_pom_test_that_proves_arrival():
+    # The keys are the screen's only identity: dropping them skipped "Unlock opens" outright.
+    result = _passcode_crawl("android")
+    kit = build_framework_kit(result, build_test_model(result, "com.x"), "com.x")
+    pad_tests = kit["tests/test_screen2.py"]
+    assert "pytest.mark.skip" not in pad_tests
+    assert "screen2_page = unlock_page.tap_unlock()\n    assert screen2_page.is_displayed()" in pad_tests
