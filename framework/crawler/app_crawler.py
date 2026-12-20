@@ -550,11 +550,15 @@ class AppCrawler:
 
         These are the highest-leverage things to tap: each opens a whole section
         of the app, and (unlike a pushed screen) the bar is *persistent*, so it is
-        reachable from anywhere without relying on Back. Detected by explicit type,
-        or by being one of a *row* of controls in the bottom strip — a lone bottom
-        button (a form's "Continue", a detail's "Buy") is not navigation.
+        reachable from anywhere without relying on Back. Detected by explicit type, by
+        sitting inside an iOS tab bar, or by being one of a *row* of controls in the
+        bottom strip — a lone bottom button (a form's "Continue", a detail's "Buy") is
+        not navigation.
+
+        The iOS tab bar itself is never an entry: it is the container, and its Buttons
+        are the tabs (see ``_IOS_INTERACTIVE``).
         """
-        if element.class_name in ("Tab", "TabBar", "SegmentedControl"):
+        if element.class_name in ("Tab", "SegmentedControl") or self._in_tab_bar(element, screen):
             return True
         # Learned from the entry screen: the controls that make up the app's persistent
         # bottom bar (see _learn_nav_bar). Identity, not class name — the old check compared
@@ -563,6 +567,19 @@ class AppCrawler:
         # equal, so on Android this returned False for every element and the tab-driven
         # crawl never ran at all.
         return self._element_key(element) in self._nav_keys
+
+    @staticmethod
+    def _in_tab_bar(element: CrawlElement, screen: CrawlScreen) -> bool:
+        """Whether an XCUIElementTypeTabBar is among the element's ancestors — i.e. it
+        is one of the bar's tab buttons. Parents always precede their children in
+        ``screen.elements``, so the walk ends at the root."""
+        index = element.parent
+        while 0 <= index < len(screen.elements):
+            ancestor = screen.elements[index]
+            if ancestor.class_name == "TabBar":
+                return True
+            index = ancestor.parent
+        return False
 
     # A bottom row of this many labelled controls reads as primary navigation. Two is
     # deliberate: real apps ship two-tab bars (Sunflower's "My garden" / "Plant list"), and
