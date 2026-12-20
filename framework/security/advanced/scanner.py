@@ -99,10 +99,13 @@ class AdvancedSecurityScanner:
         has_source = any(next(project_dir.rglob(ext), None) is not None for ext in exts)
         no_source = f"no {'/'.join(e[1:] for e in exts)} files under {project_dir}"
 
-        # 1. Hardcoded secrets scan
-        logger.info("Scanning for hardcoded secrets...")
-        self.all_vulnerabilities.extend(self.secrets_scanner.scan_directory(project_dir))
-        self.checks_run.append("Hardcoded secrets")
+        # 1. Hardcoded secrets scan (a check that read no file found nothing because it read nothing)
+        if self.secrets_scanner.reads_any(project_dir):
+            logger.info("Scanning for hardcoded secrets...")
+            self.all_vulnerabilities.extend(self.secrets_scanner.scan_directory(project_dir))
+            self.checks_run.append("Hardcoded secrets")
+        else:
+            self.not_analysed.append(("Hardcoded secrets", f"no source or config file it reads under {project_dir}"))
 
         # 2. Certificate pinning analysis (claims "missing" on no match, so it needs source)
         if has_source:
@@ -116,10 +119,13 @@ class AdvancedSecurityScanner:
             self.not_analysed.append(("Certificate pinning", no_source))
 
         # 3. Privacy compliance
-        logger.info("Checking privacy compliance...")
-        self.all_vulnerabilities.extend(self.privacy_checker.check_pii_logging(project_dir))
-        self.all_vulnerabilities.extend(self.privacy_checker.check_tracking_sdks(project_dir))
-        self.checks_run.append("Privacy compliance")
+        if self.privacy_checker.reads_any(project_dir):
+            logger.info("Checking privacy compliance...")
+            self.all_vulnerabilities.extend(self.privacy_checker.check_pii_logging(project_dir))
+            self.all_vulnerabilities.extend(self.privacy_checker.check_tracking_sdks(project_dir))
+            self.checks_run.append("Privacy compliance")
+        else:
+            self.not_analysed.append(("Privacy compliance", f"no source, Gradle file or Podfile under {project_dir}"))
 
         # 4. Root/Jailbreak detection (claims "missing" on no match, so it needs source)
         if has_source:
@@ -130,9 +136,12 @@ class AdvancedSecurityScanner:
             self.not_analysed.append(("Root/jailbreak detection", no_source))
 
         # 5. Secure coding practices
-        logger.info("Analyzing secure coding practices...")
-        self.all_vulnerabilities.extend(self.code_analyzer.analyze(project_dir))
-        self.checks_run.append("Secure coding")
+        if self.code_analyzer.reads_any(project_dir):
+            logger.info("Analyzing secure coding practices...")
+            self.all_vulnerabilities.extend(self.code_analyzer.analyze(project_dir))
+            self.checks_run.append("Secure coding")
+        else:
+            self.not_analysed.append(("Secure coding", f"no source file under {project_dir}"))
 
         # 6./7. Binary analysis of any APK and native library in the project
         self._binary_checks(list(project_dir.rglob("*.apk")), list(project_dir.rglob("*.so")))
@@ -289,6 +298,21 @@ class AdvancedSecurityScanner:
                         }
                     },
                     "results": [],
+                    # The checks that did not run, as tool notifications: an empty "results" alone
+                    # reads as zero alerts, i.e. clean, in a code-scanning UI.
+                    "invocations": [
+                        {
+                            "executionSuccessful": bool(self.checks_run),
+                            "toolExecutionNotifications": [
+                                {"level": "warning", "message": {"text": f"Not analysed: {name}: {reason}"}}
+                                for name, reason in self.not_analysed
+                            ],
+                        }
+                    ],
+                    "properties": {
+                        "checksRun": list(self.checks_run),
+                        "notAnalysed": [{"check": name, "reason": reason} for name, reason in self.not_analysed],
+                    },
                 }
             ],
         }

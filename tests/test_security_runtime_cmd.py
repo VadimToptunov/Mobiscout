@@ -122,3 +122,35 @@ def test_protections_missing_file_exits_one(runner, tmp_path):
     _no_crash(result)
     assert result.exit_code == 1
     assert "not found" in result.output.lower()
+
+
+# A directory with no file the platform analyzer reads was scored like unprotected source:
+# every protection "Missing", "Protection Score: 0% - WEAK", bypass claims, and
+# "Protection Coverage: 0/6 / Application lacks basic protections!" for code never read.
+@pytest.mark.parametrize("files", [{}, {"README.md": "docs only\n"}])
+def test_runtime_dir_without_source_is_not_analysed(runner, tmp_path, files):
+    for name, content in files.items():
+        (tmp_path / name).write_text(content, encoding="utf-8")
+    result = runner.invoke(security, ["runtime", str(tmp_path), "-p", "android"])
+    _no_crash(result)
+    assert result.exit_code == 1
+    assert "Protection Score: Not analysed: no android source files" in _text(result)
+    assert "Missing" not in result.output and "WEAK" not in result.output
+    assert "Bypass" not in result.output
+
+
+def test_runtime_dir_with_the_other_platforms_source_is_not_analysed(runner, tmp_path):
+    (tmp_path / "Guard.kt").write_text("fun f() = RootBeer(ctx).isRooted\n", encoding="utf-8")
+    result = runner.invoke(security, ["runtime", str(tmp_path), "-p", "ios"])
+    _no_crash(result)
+    assert result.exit_code == 1
+    assert "Not analysed: no ios source files" in _text(result)
+    assert "WEAK" not in result.output
+
+
+def test_protections_dir_without_source_is_not_analysed(runner, tmp_path):
+    result = runner.invoke(security, ["protections", str(tmp_path), "-p", "android"])
+    _no_crash(result)
+    assert result.exit_code == 1
+    assert "Not analysed: no android source files" in _text(result)
+    assert "Protection Coverage" not in result.output and "lacks basic protections" not in result.output

@@ -28,6 +28,8 @@ def stub_analyzers(monkeypatch, tmp_path):
     decompile_result = SimpleNamespace(
         output_dir=str(decompiled_dir),
         security_findings=[1, 2, 3],
+        not_analysed=[],
+        nothing_read=False,
         to_dict=lambda: {"kind": "decompile"},
     )
     sast_result = SimpleNamespace(
@@ -54,6 +56,7 @@ def stub_analyzers(monkeypatch, tmp_path):
     )
     dast_result = SimpleNamespace(
         findings=[_sev("high")],
+        not_analysed=None,
         to_dict=lambda: {"kind": "dast"},
     )
 
@@ -68,7 +71,14 @@ def stub_analyzers(monkeypatch, tmp_path):
     monkeypatch.setattr(svc, "RuntimeProtectionAnalyzer", lambda: SimpleNamespace(analyze=_runtime_analyze))
     monkeypatch.setattr(svc, "SupplyChainAnalyzer", lambda: SimpleNamespace(analyze=lambda p: supply_result))
     monkeypatch.setattr(svc, "DASTAnalyzer", lambda: SimpleNamespace(analyze=lambda h: dast_result))
-    return SimpleNamespace(sast=sast_result, runtime=runtime_result, supply=supply_result, runtime_calls=runtime_calls)
+    return SimpleNamespace(
+        decompile=decompile_result,
+        sast=sast_result,
+        runtime=runtime_result,
+        supply=supply_result,
+        dast=dast_result,
+        runtime_calls=runtime_calls,
+    )
 
 
 def test_full_scan_tallies_severities_and_scores_runtime(stub_analyzers, tmp_path):
@@ -218,3 +228,36 @@ def test_reasonable_posture_only_when_every_analysis_ran(stub_analyzers, tmp_pat
     full = run_comprehensive_scan(tmp_path / "app.apk", "android", source_path=src, target_host="api.example.com")
     assert full.total_high == 1 and full.verdict[0] == "ok"  # the stub DAST high
     assert full.verdict[1].startswith("Application has reasonable security posture.")
+
+
+def test_decompile_row_is_partial_when_part_of_the_binary_was_not_read(stub_analyzers, tmp_path):
+    # An APK whose manifest could not be read but whose code was: not "Complete", and the
+    # gap's own "… Not Analysed" finding is not counted as an issue.
+    stub_analyzers.decompile.not_analysed = ["AndroidManifest.xml is binary AXML; install apktool to decode it"]
+    stub_analyzers.decompile.security_findings = [
+        SimpleNamespace(title="Manifest Not Analysed"),
+        SimpleNamespace(title="Missing Protection: Root Detection"),
+    ]
+    out = tmp_path / "reports"
+    out.mkdir()
+    scan = run_comprehensive_scan(tmp_path / "app.apk", "android")
+    save_reports(scan, out, "MyApp", "android")
+
+    status, detail = {name: (status, detail) for name, status, detail in scan.analyses}["Binary Decompilation"]
+    assert status == svc.PARTIAL
+    assert (
+        detail
+        == "1 issues in the parts read; not analysed: AndroidManifest.xml is binary AXML; install apktool to decode it"
+    )
+    summary = json.loads((out / "MyApp_summary.json").read_text(encoding="utf-8"))
+    assert "Binary Decompilation" in summary["analyses_partial"]
+    assert "Binary Decompilation" not in summary["analyses_completed"]
+
+
+def test_unreachable_dast_is_not_analysed_and_not_in_the_verdict(stub_analyzers, tmp_path):
+    stub_analyzers.dast.not_analysed = "no TLS connection to api.example.com:443 (refused) — nothing was tested"
+    scan = run_comprehensive_scan(tmp_path / "app.apk", "android", target_host="api.example.com")
+    assert scan.dast_result is None
+    assert dict(scan.not_analysed)["DAST"].startswith("no TLS connection to api.example.com:443")
+    assert "DAST" not in scan.verdict_basis
+    assert scan.total_high == 1  # SAST's only; the DAST stub's high was never tested

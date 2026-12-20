@@ -56,6 +56,11 @@ def dast(target: str, port: int, output: Optional[Path], format: str) -> None:
     console.print()
     console.print(Panel.fit("DAST Analysis Results", style="bold green"))
 
+    if result.not_analysed:
+        # Nothing was tested, so this is no pass: exit 1 like any other check that could not run.
+        console.print(f"[yellow]Not analysed:[/yellow] {result.not_analysed}")
+        raise SystemExit(1)
+
     if not result.findings:
         console.print("[green]✓[/green] No vulnerabilities found!")
         raise SystemExit(0)
@@ -125,6 +130,11 @@ def ssl(host: str, port: int) -> None:
 
     with console.status("[cyan]Analyzing SSL/TLS configuration..."):
         result = analyzer.analyze_ssl(host, port)
+
+    if result.not_analysed:
+        # No protocol, cipher or certificate was read: that is not a secure configuration.
+        console.print(f"[yellow]Not analysed:[/yellow] {result.not_analysed}")
+        raise SystemExit(1)
 
     if not result.findings:
         console.print("[green]✓[/green] SSL/TLS configuration is secure!")

@@ -171,6 +171,40 @@ def test_ssl_with_findings_exits_one(runner, patch_analyzer):
     assert "SSL/TLS issue" in result.output
 
 
+# --------------------------------------------------------------- unreachable host
+# The real DASTAnalyzer with no TLS connection possible: every SSL/TLS check swallowed the
+# connection error, so `dast` printed "No vulnerabilities found!" and `ssl` printed
+# "SSL/TLS configuration is secure!" with empty protocol/cipher/certificate — exit 0.
+
+
+@pytest.fixture()
+def unreachable(monkeypatch):
+    import socket
+
+    def _refused(*args, **kwargs):
+        raise ConnectionRefusedError(61, "Connection refused")
+
+    monkeypatch.setattr(socket, "create_connection", _refused)
+
+
+def test_dast_unreachable_host_is_not_analysed(runner, unreachable):
+    result = runner.invoke(security, ["dast", "127.0.0.1"])
+    _no_crash(result)
+    text = " ".join(result.output.split())
+    assert "No vulnerabilities found" not in text
+    assert "Not analysed: no TLS connection to 127.0.0.1:443" in text
+    assert result.exit_code == 1
+
+
+def test_ssl_unreachable_host_is_not_analysed(runner, unreachable):
+    result = runner.invoke(security, ["ssl", "127.0.0.1"])
+    _no_crash(result)
+    text = " ".join(result.output.split())
+    assert "secure" not in text and "Protocol:" not in text
+    assert "Not analysed: no TLS connection to 127.0.0.1:443" in text
+    assert result.exit_code == 1
+
+
 # ---------------------------------------------------------------------------- api
 
 

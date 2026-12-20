@@ -101,3 +101,28 @@ def test_analyze_without_payload_yields_no_app_metadata(tmp_path):
     assert result.package_name is None
     assert result.strings == []
     assert result.native_libs == []
+
+
+def test_unread_parts_are_reported_and_make_no_missing_protection_claims(tmp_path):
+    # An IPA without Payload/*.app: no Info.plist and no binary were read. Its findings said
+    # "Missing Protection: … not detected in binary" about a binary that was never read.
+    from framework.security.decompile.orchestrator import Decompiler
+
+    ipa = tmp_path / "app.ipa"
+    with zipfile.ZipFile(ipa, "w") as zf:
+        zf.writestr("classes.dex", b"not an app bundle")
+    result = Decompiler().decompile(ipa, output_dir=tmp_path / "out")
+
+    assert result.not_analysed == ["no Payload/*.app bundle in app.ipa"]
+    assert result.nothing_read
+    titles = [f.title for f in result.security_findings]
+    assert not any(t.startswith("Missing Protection") for t in titles), titles
+    assert "Info.plist Not Analysed" in titles and "App Code Not Analysed" in titles
+
+
+def test_a_complete_ipa_has_no_unread_parts(ipa, tmp_path):
+    from framework.security.decompile.orchestrator import Decompiler
+
+    result = Decompiler().decompile(ipa, output_dir=tmp_path / "out")
+    assert result.not_analysed == [] and not result.nothing_read
+    assert any(f.title.startswith("Missing Protection") for f in result.security_findings)

@@ -20,6 +20,10 @@ from enum import Enum
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 
+# Title suffix of the findings that report a part of the binary that could not be read
+# ("Manifest Not Analysed"…): they are gaps, not issues found in the app.
+NOT_ANALYSED_SUFFIX = "Not Analysed"
+
 
 class ProtectionType(Enum):
     """Binary protection types"""
@@ -218,6 +222,32 @@ class DecompileResult:
 
         return infos
 
+    @property
+    def not_analysed(self) -> List[str]:
+        """Why each part of the binary that could not be read was skipped (empty when all was read).
+
+        The parts are the manifest (APK) or Info.plist (IPA), and the app code (DEX / Mach-O)
+        that the string and protection checks read. A skipped part yields the same empty lists
+        as one that declares nothing, so it is listed here instead of reading as clean.
+        """
+        meta = self.metadata
+        gaps = []
+        if meta.get("manifest_parsed") is False:
+            gaps.append(meta.get("manifest_error") or "AndroidManifest.xml could not be read")
+        if meta.get("info_plist_parsed") is False:
+            gaps.append(meta.get("info_plist_error") or "Info.plist could not be read")
+        if meta.get("binary_read") is False:
+            gaps.append(meta.get("binary_error") or "the app code could not be read")
+        return list(dict.fromkeys(gaps))  # an IPA without an .app bundle has one reason for both
+
+    @property
+    def nothing_read(self) -> bool:
+        """Whether neither the manifest / Info.plist nor the app code could be read."""
+        meta = self.metadata
+        return meta.get("binary_read") is False and (
+            meta.get("manifest_parsed") is False or meta.get("info_plist_parsed") is False
+        )
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "binary_type": self.binary_type.value,
@@ -244,4 +274,5 @@ class DecompileResult:
             "security_findings": [f.to_dict() for f in self.security_findings],
             "hashes": self.hashes,
             "metadata": self.metadata,
+            "not_analysed": self.not_analysed,
         }

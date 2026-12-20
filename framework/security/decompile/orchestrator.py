@@ -8,6 +8,7 @@ from typing import List, Optional
 
 from framework.security import patterns
 from framework.security.decompile.base import (
+    NOT_ANALYSED_SUFFIX,
     ProtectionType,
     StringFinding,
     SecurityFinding,
@@ -123,6 +124,29 @@ class Decompiler:
                 )
             )
 
+        # The same for an IPA's Info.plist and for app code (DEX / Mach-O) that was not read.
+        meta = result.metadata
+        if meta.get("info_plist_parsed") is False:
+            findings.append(
+                SecurityFinding(
+                    title=f"Info.plist {NOT_ANALYSED_SUFFIX}",
+                    description=meta.get("info_plist_error") or "Info.plist could not be read",
+                    severity="medium",
+                    location="Info.plist",
+                )
+            )
+        code_read = meta.get("binary_read") is not False
+        if not code_read:
+            findings.append(
+                SecurityFinding(
+                    title=f"App Code {NOT_ANALYSED_SUFFIX}",
+                    description=(meta.get("binary_error") or "the app code could not be read")
+                    + "; string and protection checks did not run",
+                    severity="medium",
+                    location="Binary analysis",
+                )
+            )
+
         # Check for dangerous permissions
         dangerous_permissions = {
             "android.permission.READ_SMS": ("SMS Access", "high"),
@@ -180,7 +204,8 @@ class Decompiler:
             ProtectionType.OBFUSCATION,
         ]
 
-        for prot in expected_protections:
+        # Only from code that was read: "not detected in binary" about unread code is no finding.
+        for prot in expected_protections if code_read else []:
             if prot not in result.protections:
                 findings.append(
                     SecurityFinding(

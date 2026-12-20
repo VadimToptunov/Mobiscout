@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, List, Optional, Tuple
 
 from framework.security.dast_analyzer import DASTAnalyzer
+from framework.security.decompile.base import NOT_ANALYSED_SUFFIX
 from framework.security.decompiler import Decompiler
 from framework.security.runtime_protection import RuntimeProtectionAnalyzer
 from framework.security.sast_analyzer import SASTAnalyzer
@@ -26,6 +27,8 @@ from framework.security.supply_chain import SupplyChainAnalyzer
 
 COMPLETE = "Complete"
 NOT_ANALYSED = "Not analysed"
+# Some of the input was read and some was not (only the decompilation row uses it).
+PARTIAL = "Partial"
 
 # The analyses whose results feed the risk verdict. Decompilation always runs, but its
 # findings are not tallied, so it cannot make a verdict on its own.
@@ -47,7 +50,8 @@ class ComprehensiveScan:
         runtime_score: Percentage of runtime protections detected (0–100), or None when the
             runtime analysis did not run — never 0, which would read as "unprotected".
         analyses: ``(name, status, detail)`` rows for the summary table. ``status`` is
-            :data:`COMPLETE` or :data:`NOT_ANALYSED`; for a not-analysed row ``detail`` is the reason.
+            :data:`COMPLETE`, :data:`PARTIAL` or :data:`NOT_ANALYSED`; for a partial or
+            not-analysed row ``detail`` gives the reason.
     """
 
     decompile_result: Any
@@ -69,6 +73,11 @@ class ComprehensiveScan:
     def not_analysed(self) -> List[Tuple[str, str]]:
         """``(name, reason)`` for every analysis that did not run."""
         return [(name, detail) for name, status, detail in self.analyses if status == NOT_ANALYSED]
+
+    @property
+    def partial(self) -> List[Tuple[str, str]]:
+        """``(name, detail)`` for every analysis that read only part of its input."""
+        return [(name, detail) for name, status, detail in self.analyses if status == PARTIAL]
 
     @property
     def verdict_basis(self) -> List[str]:
@@ -130,6 +139,23 @@ def _tally(items: Any, severity_of: Callable[[Any], str]) -> Tuple[int, int]:
     return critical, high
 
 
+def _decompile_row(decompile_result: Any) -> Tuple[str, str, str]:
+    """The summary-table row for the decompilation step.
+
+    A part of the binary that could not be read (the manifest / Info.plist, or the app code)
+    makes the row :data:`PARTIAL`, or :data:`NOT_ANALYSED` when nothing was read, so the
+    issue count is never presented as a completed analysis.
+    """
+    gaps = decompile_result.not_analysed
+    if not gaps:
+        return ("Binary Decompilation", COMPLETE, f"{len(decompile_result.security_findings)} issues")
+    if decompile_result.nothing_read:
+        return ("Binary Decompilation", NOT_ANALYSED, "; ".join(gaps))
+    reasons = "not analysed: " + "; ".join(gaps)
+    issues = [f for f in decompile_result.security_findings if not f.title.endswith(NOT_ANALYSED_SUFFIX)]
+    return ("Binary Decompilation", PARTIAL, f"{len(issues)} issues in the parts read; {reasons}")
+
+
 def run_comprehensive_scan(
     app_path: Path,
     platform: str,
@@ -142,8 +168,9 @@ def run_comprehensive_scan(
 
     Decompilation always runs; SAST runs against the given source (or the
     decompiled output); runtime protections are read from the source directory
-    (an app binary alone yields "Not analysed"); supply-chain runs only with a
-    source path, and DAST only with a target host. Every analysis that did not
+    (an app binary, or a directory without the platform's source, yields "Not
+    analysed"); supply-chain runs only with a source path, and DAST only with a
+    target host it can open a TLS connection to. Every analysis that did not
     run gets a ``Not analysed`` row with its reason and is left out of the
     tallies, the runtime score and the verdict.
 
@@ -172,7 +199,7 @@ def run_comprehensive_scan(
     # 1. Decompilation (always).
     step("[1/5] Decompiling binary...")
     decompile_result = Decompiler().decompile(app_path, extract_strings=True, analyze_native=True)
-    analyses.append(("Binary Decompilation", COMPLETE, f"{len(decompile_result.security_findings)} issues"))
+    analyses.append(_decompile_row(decompile_result))
 
     # 2. SAST — against provided source, else the decompiled output.
     step("[2/5] Running SAST analysis...")
@@ -198,7 +225,13 @@ def run_comprehensive_scan(
     step("[3/5] Analyzing runtime protections...")
     runtime_result = RuntimeProtectionAnalyzer().analyze(source_dir or app_path, platform)
     runtime_score: Optional[float] = None
-    if runtime_result.not_analysed:
+    if runtime_result.not_analysed and source_dir:
+        # A source directory without a file the platform analyzer reads: scoring it would
+        # report every protection missing in code that was never read.
+        analyses.append(
+            ("Runtime Protection", NOT_ANALYSED, runtime_result.not_analysed.removeprefix("Not analysed: "))
+        )
+    elif runtime_result.not_analysed:
         analyses.append(
             (
                 "Runtime Protection",
@@ -243,11 +276,16 @@ def run_comprehensive_scan(
     if not target_host:
         analyses.append(("DAST", NOT_ANALYSED, "no --target-host given"))
     else:
-        dast_result = DASTAnalyzer().analyze(target_host)
-        c, h = _tally(dast_result.findings, lambda f: f.severity.value)
-        total_critical += c
-        total_high += h
-        analyses.append(("DAST", COMPLETE, f"{len(dast_result.findings)} issues"))
+        dast_run = DASTAnalyzer().analyze(target_host)
+        if dast_run.not_analysed:
+            # No TLS connection was made, so nothing was tested — not "0 issues".
+            analyses.append(("DAST", NOT_ANALYSED, dast_run.not_analysed))
+        else:
+            dast_result = dast_run
+            c, h = _tally(dast_result.findings, lambda f: f.severity.value)
+            total_critical += c
+            total_high += h
+            analyses.append(("DAST", COMPLETE, f"{len(dast_result.findings)} issues"))
 
     return ComprehensiveScan(
         decompile_result=decompile_result,
@@ -301,6 +339,7 @@ def save_reports(scan: ComprehensiveScan, output: Path, app_name: str, platform:
         "total_high": scan.total_high,
         "runtime_score": scan.runtime_score,
         "analyses_completed": scan.completed,
+        "analyses_partial": {name: detail for name, detail in scan.partial},
         "analyses_not_analysed": {name: reason for name, reason in scan.not_analysed},
         "verdict": scan.verdict[1],
     }
