@@ -459,6 +459,21 @@ def _tricky_env() -> str:
     return content
 
 
+def test_the_env_file_holds_every_variable_even_when_two_values_are_the_same():
+    # demo/demo, or a password equal to the authenticator secret: each variable the tests read
+    # gets its line, not only the last one that shares the value.
+    from framework.crawler.credentials import kit_env
+
+    waypoints = [
+        {"action": "fill", "data": {"fields": {"user": "demo", "password": "demo"}, "submit": "Log in"}},
+        {"action": "totp", "data": {"secret": "demo", "submit": "Verify"}},
+    ]
+    names = ["MOBISCOUT_LOGIN_USER", "MOBISCOUT_LOGIN_PASSWORD", "MOBISCOUT_OTP_SECRET"]
+    content = kit_env(names, waypoints)
+    assert content is not None
+    assert [line for line in content.splitlines() if not line.startswith("#")] == [f"{n}='demo'" for n in names]
+
+
 def test_the_env_file_is_read_back_exactly_by_a_posix_shell(tmp_path):
     # The README's Maestro/Espresso commands load .env with `. ./.env`: the shell must read each
     # value as it was given, quotes, $ and backticks included.

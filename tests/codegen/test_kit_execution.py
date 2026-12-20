@@ -704,6 +704,23 @@ def test_a_gated_kit_signs_in_from_its_env_file_or_the_environment(tmp_path, mon
     assert "Set MOBISCOUT_LOGIN_PASSWORD in the kit's .env file or in the environment" in proc.stdout, proc.stdout
 
 
+def test_a_kit_whose_user_and_password_are_the_same_signs_in_from_its_env_file(tmp_path, monkeypatch):
+    # A test account like demo/demo: the .env holds both variables, not just the last one with
+    # that value, so the kit still runs with nothing set in the environment.
+    same = [
+        {"action": "fill", "data": {"fields": {"user": "same-value", "password": "same-value"}, "submit": "Sign in"}}
+    ]
+    result, model = _gated_shop(same)
+    kit = _emit_kit(result, tmp_path, waypoints=same)
+    _write_env(tmp_path, _LOGIN_VARS, same)
+    for name in _LOGIN_VARS:
+        monkeypatch.delenv(name, raising=False)
+
+    proc = _run_pytest(kit, model, verbose=True)
+    assert proc.returncode == 0, f"the kit did not sign in from its .env:\n{proc.stdout}\n{proc.stderr}"
+    assert re.search(r"catalog_screen_shows_\S* PASSED", proc.stdout), proc.stdout
+
+
 @pytest.mark.parametrize("kind", ["pytest", "bdd"])
 def test_a_kit_behind_a_one_time_code_computes_it_from_the_secret(tmp_path, monkeypatch, kind):
     # The crawl passed an authenticator gate: the kit names the secret's variable and computes

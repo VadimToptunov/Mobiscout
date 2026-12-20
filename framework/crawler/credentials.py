@@ -21,27 +21,32 @@ import re
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 from urllib.parse import quote, quote_plus
 
 from framework.crawler.models import CrawlElement, CrawlResult
 from framework.crawler.to_codegen import OTP_SECRET_ENV, credential_env
 
 
-def credential_values(waypoints: Optional[List[Any]]) -> Dict[str, str]:
+def _credentials(waypoints: Optional[List[Any]]) -> Iterator[Tuple[str, str]]:
     """Each secret the crawl's gate waypoints carry (a filled field's value, an authenticator
-    secret), mapped to the variable a kit reads it from. Waypoint dicts or objects."""
-    found: Dict[str, str] = {}
+    secret) with the variable a kit reads it from, as ``(value, variable)``. Waypoint dicts or
+    objects."""
     for wp in waypoints or []:
         action = wp.get("action") if isinstance(wp, dict) else getattr(wp, "action", None)
         data = (wp.get("data") if isinstance(wp, dict) else getattr(wp, "data", None)) or {}
         if action == "fill":
             for hint, value in (data.get("fields") or {}).items():
                 if value:
-                    found[str(value)] = credential_env(str(hint))
+                    yield str(value), credential_env(str(hint))
         elif action == "totp" and data.get("secret"):
-            found[str(data["secret"])] = OTP_SECRET_ENV
-    return found
+            yield str(data["secret"]), OTP_SECRET_ENV
+
+
+def credential_values(waypoints: Optional[List[Any]]) -> Dict[str, str]:
+    """Each secret the crawl's gate waypoints carry, mapped to the variable a kit reads it from
+    (for redaction: two variables with the same value share one entry)."""
+    return dict(_credentials(waypoints))
 
 
 # The file at a kit's root that holds the sign-in values its tests read (see kit_env).
@@ -63,7 +68,7 @@ def kit_env(names: Sequence[str], waypoints: Optional[List[Any]]) -> Optional[st
     """The kit's ``.env``: each of ``names`` — the variables its tests read — with the value the
     crawl signed in with (from its gate ``waypoints``), in that order. None when no name has a
     value (no sign-in, or tests that do not reproduce it): the kit then gets no ``.env``."""
-    values = {name: value for value, name in credential_values(waypoints).items()}
+    values = {name: value for value, name in _credentials(waypoints)}  # by variable: demo/demo keeps both
     lines = [f"{name}={_env_value(values[name])}" for name in names if name in values]
     if not lines:
         return None
