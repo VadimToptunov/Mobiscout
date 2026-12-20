@@ -14,9 +14,9 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStream
-import java.io.PipedInputStream
-import java.io.PipedOutputStream
 import java.io.PrintWriter
+import java.nio.channels.Channels
+import java.nio.channels.Pipe
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -30,11 +30,15 @@ private class FakeDaemon(
     private val respond: (JsonObject, PrintWriter) -> Unit,
 ) : Process() {
     private val gson = Gson()
-    private val clientToDaemon = PipedInputStream(1 shl 16)
-    private val daemonToClient = PipedOutputStream()
-    private val clientStdin = PipedOutputStream(clientToDaemon) // client writes requests here
-    private val clientStdout = PipedInputStream(daemonToClient, 1 shl 16) // client reads responses here
-    private val toClient = PrintWriter(daemonToClient, true)
+    // NIO pipes, not java.io.Piped*Stream: a PipedInputStream fails its reader with "Write end
+    // dead" once the thread that last wrote has exited — and here every request is written by a
+    // short-lived caller thread, so the fake daemon itself died mid-test (a flaky "call failed").
+    private val requestPipe = Pipe.open()
+    private val responsePipe = Pipe.open()
+    private val clientToDaemon = Channels.newInputStream(requestPipe.source())
+    private val clientStdin = Channels.newOutputStream(requestPipe.sink()) // client writes requests here
+    private val clientStdout = Channels.newInputStream(responsePipe.source()) // client reads responses here
+    private val toClient = PrintWriter(Channels.newOutputStream(responsePipe.sink()), true)
     @Volatile
     var running = true
     val requests = mutableListOf<JsonObject>()
@@ -62,7 +66,7 @@ private class FakeDaemon(
 
     override fun getOutputStream(): OutputStream = clientStdin
     override fun getInputStream(): InputStream = clientStdout
-    override fun getErrorStream(): InputStream = PipedInputStream()
+    override fun getErrorStream(): InputStream = ByteArrayInputStream(ByteArray(0))
     override fun waitFor(): Int = 0
     override fun waitFor(timeout: Long, unit: TimeUnit): Boolean = true
     override fun exitValue(): Int = 0
