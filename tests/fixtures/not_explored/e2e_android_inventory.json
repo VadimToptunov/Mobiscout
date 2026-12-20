@@ -1,0 +1,15 @@
+{
+  "app_package": "com.vadimtoptunov.chaosbank_android",
+  "screen_count": 1,
+  "screens": [
+    {
+      "index": 1,
+      "platform": "android",
+      "toolkit": "native",
+      "fingerprint": "a8b79c9927828925c0473428eced8dbe",
+      "element_count": 0,
+      "elements": []
+    }
+  ],
+  "flows": []
+}

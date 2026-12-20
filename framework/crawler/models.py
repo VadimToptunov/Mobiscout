@@ -139,21 +139,71 @@ def is_generic_error(text: str) -> bool:
     return any(k in lowered for k in GENERIC_ERROR_TEXTS)
 
 
-# Every value CrawlResult.stop_reason takes: the crawl ran out of things to try, hit its step
-# budget, its wall-clock budget, went too long without a new screen, lost the device, or was
-# cancelled.
-STOP_REASONS = ("explored", "step_budget", "time_budget", "novelty_plateau", "device_error", "cancelled")
+# Every value CrawlResult.stop_reason takes: the crawl ran out of things to try with nothing
+# left behind, ran out of things to try but left something behind (CrawlResult.not_explored),
+# hit its step budget, its wall-clock budget, went too long without a new screen, lost the
+# device, or was cancelled.
+STOP_REASONS = (
+    "explored",
+    "explored_with_gaps",
+    "step_budget",
+    "time_budget",
+    "novelty_plateau",
+    "device_error",
+    "cancelled",
+)
 
 # Which reason tells the story when several apply: a cancel, then a device error (each also
-# sets ended_early), then a budget, then "explored".
+# sets ended_early), then a budget, then "explored_with_gaps", then "explored".
 _STOP_RANK = {
     "explored": 0,
-    "step_budget": 1,
-    "time_budget": 1,
-    "novelty_plateau": 1,
-    "device_error": 2,
-    "cancelled": 3,
+    "explored_with_gaps": 1,
+    "step_budget": 2,
+    "time_budget": 2,
+    "novelty_plateau": 2,
+    "device_error": 3,
+    "cancelled": 4,
 }
+
+# Stop reasons that are a budget running out: what a budget left untried is recorded under
+# the budget's own name (see NotExplored).
+BUDGET_STOPS = ("step_budget", "time_budget", "novelty_plateau")
+
+# Why something is in CrawlResult.not_explored: a control the safety blocklist kept the crawl
+# from tapping (it may move money, it may delete data, it is on the caller's own blocklist), a
+# screen the crawl lost its way back to, a screen it could read nothing on, a control leading
+# past the depth limit, controls a budget left untried, or the rest of the app after the
+# device stopped answering.
+NOT_EXPLORED_REASONS = (
+    "moves_money",
+    "destructive",
+    "blocklisted",
+    "lost_navigation",
+    "empty_screen",
+    "depth_limit",
+    *BUDGET_STOPS,
+    "device_error",
+)
+
+
+@dataclass
+class NotExplored:
+    """One line of the crawl's "not reached, and why" ledger.
+
+    ``what``: the control's label (a blocked control, a tab, a control past the depth limit),
+    or "" when the line is about whole screens. ``where``: the fingerprint of each screen it was
+    on, in the order met, with how many controls it left there (those a budget left untried,
+    those on a screen the crawl lost its way back to; 1 for a single control).
+    """
+
+    reason: str  # one of NOT_EXPLORED_REASONS
+    what: str = ""
+    where: Dict[str, int] = field(default_factory=dict)
+
+    @property
+    def count(self) -> int:
+        """How many controls the line stands for, over all its screens."""
+        return sum(self.where.values())
 
 
 def outranks(reason: Optional[str], current: Optional[str]) -> bool:
@@ -202,8 +252,12 @@ class CrawlResult:
     ended_early: Optional[str] = None
     # Why the crawl stopped — one of STOP_REASONS — or None for a result no crawl produced
     # (a fixture, a source graph). "explored" is the only one that means the crawl ran out
-    # of things to try; every other one means more of the app is likely unexplored.
+    # of things to try and left nothing behind; every other one means part of the app is
+    # likely unexplored.
     stop_reason: Optional[str] = None
+    # What the crawl did not reach, and why (see NotExplored), in the order it met them. A
+    # crawl whose ledger is not empty never says "explored": it says "explored_with_gaps".
+    not_explored: List["NotExplored"] = field(default_factory=list)
     # Defects the crawl ran into (see Finding), in the order it met them.
     findings: List["Finding"] = field(default_factory=list)
     # (child_fp, parent_fp) pairs where a plain Back returned from the child to the parent —
@@ -215,3 +269,16 @@ class CrawlResult:
     # sheet). Not a Back test codegen can pin, but a way back the user has, which the
     # structural invariants must count before calling a screen one-way.
     returns_by_dismiss: List[Tuple[str, str]] = field(default_factory=list)
+
+    def note_gap(self, reason: str, what: str = "", where: str = "", count: int = 1) -> None:
+        """Add to the "not reached" ledger: ``count`` controls left on screen ``where`` ("" for
+        none in particular). One line per (reason, what): the same blocked control met on another
+        screen adds that screen to its line, and controls a budget left untried on several
+        screens add up on one line. A screen the line already names keeps its first count, so a
+        control met twice on one screen counts once."""
+        gap = next((g for g in self.not_explored if (g.reason, g.what) == (reason, what)), None)
+        if gap is None:
+            gap = NotExplored(reason, what)
+            self.not_explored.append(gap)
+        if where:
+            gap.where.setdefault(where, count)

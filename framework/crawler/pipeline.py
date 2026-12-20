@@ -36,7 +36,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from framework.codegen import available_targets
 from framework.crawler.app_crawler import AppCrawler, CrawlResult
 from framework.crawler.graph import build_graph, findings_markdown, to_dot, to_json, to_mermaid
-from framework.crawler.models import outranks
+from framework.crawler.models import BUDGET_STOPS, outranks
 from framework.crawler.report import inventory_json_str, inventory_markdown
 from framework.crawler.to_codegen import build_test_model
 
@@ -336,8 +336,8 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
         # kit built from a truncated map as partial — its screen/case counts are how far
         # we got, not the app's real shape.
         **({"ended_early": result.ended_early} if getattr(result, "ended_early", None) else {}),
-        # Why the crawl stopped (explored | step_budget | time_budget | novelty_plateau |
-        # device_error | cancelled); absent for a result no crawl produced.
+        # Why the crawl stopped (explored | explored_with_gaps | step_budget | time_budget |
+        # novelty_plateau | device_error | cancelled); absent for a result no crawl produced.
         **({"stop_reason": result.stop_reason} if getattr(result, "stop_reason", None) else {}),
     }
 
@@ -512,6 +512,16 @@ def _merge_results(into: CrawlResult, extra: CrawlResult) -> CrawlResult:
     for waypoint in extra.auth_sequence:
         if waypoint not in into.auth_sequence:
             into.auth_sequence.append(waypoint)
+    # What the seed did not reach is not reached by the kit either — except what its own budget
+    # left untried, for the same reason its budget stop is not the crawl's (see above).
+    for gap in extra.not_explored:
+        if gap.reason in BUDGET_STOPS:
+            continue
+        into.note_gap(gap.reason, gap.what)
+        for where, count in gap.where.items():
+            into.note_gap(gap.reason, gap.what, where, count)
+    if into.stop_reason == "explored" and into.not_explored:
+        into.stop_reason = "explored_with_gaps"
     return into
 
 
