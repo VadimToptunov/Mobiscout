@@ -37,7 +37,7 @@ from framework.crawler.form_values import (
     _label_has_token,
     _sample_value,
 )
-from framework.crawler.to_codegen import _ASSERTABLE_SCORE, _owned, selector_for
+from framework.crawler.to_codegen import _ASSERTABLE_SCORE, _is_universal_chrome, _owned, selector_for
 
 
 @dataclass
@@ -500,38 +500,16 @@ def multi_step_cases(
         from_fp, elem, to_fp = t  # Transition or the legacy (src, element, dst) tuple
         by_pair[(from_fp, to_fp)].append(elem)
 
-    def _landmark(screen: CrawlScreen, source: CrawlScreen) -> Optional[Selector]:
-        """A locator on ``screen`` proving the hop from ``source`` arrived. Prefer an element
-        whose identity isn't also on ``source``: shared chrome (a tab bar, a header, the iOS
-        application node that is always first) is on screen before the tap too, so asserting
-        it passes even when the tap never navigated — a false-green journey. Same ranking as
-        _navigation_cases; fall back to any locatable element when nothing is distinctive."""
-        owned = _owned(screen, app_package)
-        source_keys = {(e.content_desc or e.text or e.resource_id) for e in _owned(source, app_package)}
-
-        def _distinctive(e: CrawlElement) -> bool:
-            key = e.content_desc or e.text or e.resource_id
-            return bool(key) and key not in source_keys
-
-        ranked = sorted(owned, key=lambda e: 0 if _distinctive(e) else 1)
-        # And it must clear the assertion score bar: on a fully unlabelled destination the
-        # only locator left is the positional XPath, which matches "the Nth View of that
-        # class" on ``source`` too — the journey would pass without ever navigating.
-        return next(
-            (
-                s
-                for s in (selector_for(e, owned, screen.platform) for e in ranked)
-                if s and s.score >= _ASSERTABLE_SCORE
-            ),
-            None,
-        )
+    locator_values = _locator_values(result, app_package)
 
     # Keep only maximal walks (drop those that are a strict prefix of a longer one).
+    # A tap that stays on its screen (src == dst) is no hop of a journey: its "arrival" check
+    # passed before the tap too, so it is left out of the walk.
     # edge_coverage_paths() is computed once and reused (it was previously called
     # twice). Maximality is found in O(sum of path lengths) instead of O(n^2): a
     # path is non-maximal iff it is a proper prefix of another path, so we mark
     # every proper prefix that is itself a path and subtract that set.
-    all_walks = graph.edge_coverage_paths()
+    all_walks = [[e for e in w if e.src != e.dst] for w in graph.edge_coverage_paths()]
     raw_paths = [tuple([w[0].src] + [e.dst for e in w]) for w in all_walks if len(w) >= 2]
     path_set = set(raw_paths)
     non_maximal = set()
@@ -578,7 +556,9 @@ def multi_step_cases(
                 break
             from_screen = result.screens[from_fp]
             tap = selector_for(element, _owned(from_screen, app_package), from_screen.platform)
-            landmark = _landmark(result.screens[to_fp], from_screen)
+            # Arrival is proven by what only the destination shows (no fallback that heals
+            # onto another screen); a destination without one ends the journey unbuilt.
+            landmark = _unique_anchor(to_fp, result.screens[to_fp], app_package, locator_values)
             if tap is None or landmark is None:
                 ok = False
                 break
@@ -600,10 +580,7 @@ def multi_step_cases(
             )
         if not ok:
             continue
-        # Fill the terminal screen's form too.
-        terminal_forms = _form_steps(result.screens[fp_of[node_path[-1]]], app_package)
-        form_steps += len(terminal_forms)
-        steps.extend(terminal_forms)
+        # The terminal screen's form is not filled: nothing after it would check the input.
 
         seen_paths.add(node_path)
         # Describe the journey by the screens it crosses, the way a person would.
@@ -703,6 +680,8 @@ def _non_advance_anchor(
     owned = _owned(screen, app_package)
     elsewhere: set = set().union(*(v for fp, v in locator_values.items() if fp != screen_fp))
     for element in [submit] + [e for e in owned if e is not submit]:
+        if _is_universal_chrome(element):
+            continue
         sel = selector_for(element, owned, screen.platform)
         if sel is None or sel.score < _ASSERTABLE_SCORE or sel.value in elsewhere:
             continue
@@ -1036,14 +1015,16 @@ def _unique_anchor(
     fp: str, screen: CrawlScreen, app_package: str, locator_values: Dict[str, set]
 ) -> Optional[Selector]:
     """A locator that resolves on this screen and on no other the crawl saw (fallbacks
-    stripped), preferring a title — proof of which screen is on display. None if none."""
+    stripped), preferring a title — proof of which screen is on display. None if none. Never
+    what every screen shows (:func:`_is_universal_chrome`): a Back control or a build badge
+    the crawl met on one screen only is still on the next screen the app opens."""
     from framework.crawler.to_codegen import _title_element
 
     owned = _owned(screen, app_package)
     title = _title_element(owned)
     elsewhere: set = set().union(*(v for other, v in locator_values.items() if other != fp))
     for element in ([title] if title is not None else []) + [e for e in owned if e is not title]:
-        if is_generic_error(f"{element.text} {element.content_desc}"):
+        if is_generic_error(f"{element.text} {element.content_desc}") or _is_universal_chrome(element):
             continue
         sel = selector_for(element, owned, screen.platform)
         if sel is None or sel.score < _ASSERTABLE_SCORE or sel.value in elsewhere:

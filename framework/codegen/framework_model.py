@@ -28,6 +28,7 @@ from framework.crawler.models import CrawlElement, CrawlResult, is_generic_error
 from framework.crawler.to_codegen import (
     _ASSERTABLE_SCORE,
     Chrome,
+    _assertable,
     _chrome,
     _looks_like_data,
     _looks_verbose,
@@ -58,6 +59,9 @@ class ElementDef:
     # Cross-platform kit: the locator on each platform ("android"/"ios") that has the element.
     # Empty in a single-platform model, where ``selector`` is the only one.
     selectors: Dict[str, Selector] = field(default_factory=dict)
+    # False for what another screen shows just the same (crawl chrome, the screen beneath, a
+    # framework container, Back, a build badge): checking it proves nothing about this page.
+    assertable: bool = True
 
 
 @dataclass
@@ -252,6 +256,7 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
     chrome = _chrome(result, app_package)  # what most screens share names none of them
     for i, (fp, screen) in enumerate(result.screens.items(), 1):
         owned = _owned(screen, app_package)
+        assertable = _assertable(owned, chrome)
         elements: List[ElementDef] = []
         taken: Set[str] = set()
         for e in owned:
@@ -266,7 +271,7 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
             while pascal(key) in taken:
                 key, n = f"{base}_{n}", n + 1
             taken.add(pascal(key))
-            elements.append(ElementDef(key=key, selector=sel, role=_role(e), label=_label(e)))
+            elements.append(ElementDef(key=key, selector=sel, role=_role(e), label=_label(e), assertable=assertable(e)))
         if not elements:
             continue
         stem, title = _page_stem(i, owned, chrome)
@@ -304,6 +309,7 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
             e
             for e in page.elements
             if e.label
+            and e.assertable
             and e.selector.value not in elsewhere
             and e.selector.score >= _ASSERTABLE_SCORE
             and not is_generic_error(e.label)
@@ -378,22 +384,42 @@ def _navigation_scenarios(pages: List[PageDef], skipped: List[Scenario]) -> List
             group=dst.name,
         )
         if dst.identity is None:
-            # Advice to add an id only when the screen lacks one: with its own root id the app
-            # already has the hook, and the gap is Mobiscout's. A root it shares with the entry
-            # is the entry's, still in the tree beneath a sheet or overlay — not its own.
-            own_root = dst.root_id if dst.root_id != entry.root_id else ""
-            sc.calls, sc.skip = [], (
-                f"The {dst.title} screen already has its own root id `{own_root}`, but Mobiscout found nothing "
-                "on it that tells it apart from the other screens it mapped, so it cannot prove the tap arrived "
-                "there. This is a Mobiscout limitation, not a missing id in the app."
-                if own_root
-                else f"Nothing on the {dst.title} screen is distinctive enough to prove the tap arrived there; "
-                "give the screen an accessibility id or a unique title."
-            )
+            sc.calls, sc.skip = [], _unprovable(dst, entry)
             skipped.append(sc)
             continue
         out.append(sc)
     return out
+
+
+def _unprovable(page: PageDef, entry: PageDef) -> str:
+    """Why a test cannot prove it reached ``page``, which has no identity. Advice to add an id
+    only when the screen lacks one: with its own root id the app already has the hook, and the
+    gap is Mobiscout's. A root it shares with the entry is the entry's, still in the tree
+    beneath a sheet or overlay — not its own."""
+    own_root = page.root_id if page.root_id != entry.root_id else ""
+    if own_root:
+        return (
+            f"The {page.title} screen already has its own root id `{own_root}`, but Mobiscout found nothing "
+            "on it that tells it apart from the other screens it mapped, so it cannot prove the tap arrived "
+            "there. This is a Mobiscout limitation, not a missing id in the app."
+        )
+    return (
+        f"Nothing on the {page.title} screen is distinctive enough to prove the tap arrived there; "
+        "give the screen an accessibility id or a unique title."
+    )
+
+
+def _unbuilt(missing: str, unproven: Optional[PageDef], entry: PageDef) -> str:
+    """Why a flow case was not built: a page it must check has no identity (``unproven``), a
+    control it acts on has no locator (``missing``), or nothing it reaches can be checked."""
+    if unproven is not None:
+        return _unprovable(unproven, entry)
+    if missing:
+        return (
+            f"'{missing}' has no stable locator on any screen the crawl mapped, so the steps after it "
+            "cannot be driven; give it an accessibility id."
+        )
+    return "Nothing it reaches is stable enough to check, so it would pass without testing anything."
 
 
 def _flow_scenarios(
@@ -406,7 +432,12 @@ def _flow_scenarios(
     A case is never emitted broken: an interaction with no page element means its later
     assertions would check a screen the test never reached; a case left with no assertion
     would pass unconditionally under a name claiming it verified something. Such a case goes
-    to ``skipped`` with the reason instead."""
+    to ``skipped`` with the reason instead.
+
+    Nor does a case pass on the wrong screen: the first check after the test moves to another
+    page is that page's identity (:func:`_build_pages`), added when the case checks something
+    else there, and a case that must check a page with no identity is skipped. Actions after the
+    last check are dropped — nothing verifies them."""
     if not pages:
         return []
     entry = pages[0]
@@ -422,16 +453,17 @@ def _flow_scenarios(
         history: List[PageDef] = []  # pages a navigating tap left, for Back to return to
         last_asserted: Optional[PageDef] = None
         acted = entry  # the page the last tap/entry happened on
+        proven: Optional[PageDef] = entry  # the page a check proved on screen since the last move
         calls: List[Call] = []
         ok, asserted = True, False
-        missing = ""
+        missing, unproven = "", None
         for step in case.steps:
             if step.action is ActionType.LAUNCH:
-                current, history = entry, []
+                current, history, proven = entry, [], entry
                 continue
             if step.action is ActionType.BACK:
                 calls.append(Call(current.name, "back"))
-                current = history.pop() if history else entry
+                current, proven = (history.pop() if history else entry), None
                 continue
             if step.assertion is AssertionType.APP_RUNNING:
                 # About the screen that was acted on (a form that got too-long input), not
@@ -456,6 +488,7 @@ def _flow_scenarios(
                 current = by_name.get(el.navigates_to or "", page)
                 if current is not page:
                     history.append(page)
+                    proven = None
             elif step.action is ActionType.TYPE:
                 calls.append(Call(page.name, "enter", el.key, step.text or ""))
                 current = page
@@ -463,23 +496,23 @@ def _flow_scenarios(
                 call = _assert_call(page, el, step)
                 if call is None:
                     continue
+                checks = _on_proven_page(page, proven, call)
+                if checks is None:
+                    ok, unproven = False, page
+                    break
                 asserted = True
-                current = last_asserted = page
-                calls.append(call)
+                current = last_asserted = proven = page
+                calls.extend(checks)
         if not ok or not asserted:
             if skipped is not None:
-                reason = (
-                    f"'{missing}' has no stable locator on any screen the crawl mapped, so the steps after it "
-                    "cannot be driven; give it an accessibility id."
-                    if not ok
-                    else "Nothing it reaches is stable enough to check, so it would pass without testing anything."
-                )
+                reason = _unbuilt(missing, unproven, entry)
+                group = (unproven or current).name
                 skipped.append(
-                    Scenario(snake(case.name) or "scenario", _sentence(case.description or case.name), [], current.name)
+                    Scenario(snake(case.name) or "scenario", _sentence(case.description or case.name), [], group)
                 )
                 skipped[-1].skip = reason
             continue
-        calls = _still_here(calls, by_name)
+        calls = _still_here(_checks_once(_through_last_check(calls)), by_name)
         out.append(
             Scenario(
                 name=snake(case.name) or "scenario",
@@ -491,6 +524,18 @@ def _flow_scenarios(
     return out
 
 
+def _on_proven_page(page: PageDef, proven: Optional[PageDef], call: Call) -> Optional[List[Call]]:
+    """``call`` preceded by ``page``'s identity check when the test moved since ``page`` was last
+    proven on screen — so it cannot pass on another screen showing the same thing. None when
+    ``page`` has no identity to prove it by. "The error is gone" (a defect's check) holds
+    wherever the fixed tap leads, so it needs no proof."""
+    if page is proven or call.op in ("is_displayed", "lacks"):
+        return [call]
+    if page.identity is None:
+        return None
+    return [Call(page.name, "is_displayed"), call]
+
+
 def _assert_call(page: PageDef, el: ElementDef, step: Step) -> Optional[Call]:
     """An ASSERT step as the page call that checks it — None when it cannot be checked soundly.
 
@@ -499,6 +544,8 @@ def _assert_call(page: PageDef, el: ElementDef, step: Step) -> Optional[Call]:
     would weaken that into "something like it is on display", which the next screen can
     satisfy — so it is proven by the page's identity (unique by locator, see _build_pages),
     or not at all."""
+    if not el.assertable:
+        return None  # another screen shows it just the same: it proves nothing here
     if step.assertion is AssertionType.NOT_VISIBLE:
         return Call(page.name, "lacks", el.key)
     if step.assertion is AssertionType.TEXT_EQUALS and step.expected is not None:
@@ -511,6 +558,31 @@ def _assert_call(page: PageDef, el: ElementDef, step: Step) -> Optional[Call]:
     if exact:
         return None
     return Call(page.name, "has", el.key)
+
+
+_ACTIONS = {"tap", "enter", "back"}
+
+
+def _through_last_check(calls: List[Call]) -> List[Call]:
+    """``calls`` up to the last check: an action after it is never verified."""
+    last = max((i for i, c in enumerate(calls) if c.op not in _ACTIONS), default=len(calls) - 1)
+    return calls[: last + 1]
+
+
+def _checks_once(calls: List[Call]) -> List[Call]:
+    """``calls`` without a check repeated before anything acts again (the identity check
+    proving arrival, then the same check from the case)."""
+    out: List[Call] = []
+    since: List[Call] = []  # checks made since the last action
+    for c in calls:
+        if c.op in _ACTIONS:
+            since = []
+        elif c in since:
+            continue
+        else:
+            since.append(c)
+        out.append(c)
+    return out
 
 
 def _still_here(calls: List[Call], by_name: Dict[str, PageDef]) -> List[Call]:

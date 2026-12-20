@@ -14,6 +14,7 @@ Negative controls prove the harness has teeth: deliberately broken apps (navigat
 validation missing) must turn the kit red.
 """
 
+import itertools
 import json
 import os
 import re
@@ -508,6 +509,10 @@ def test_pom_flow_tests_always_carry_an_assertion(tmp_path):
     assert bodies, "expected POM tests"
     for body in bodies:
         assert "assert " in body, f"POM test with no assertion:\ndef test_{body}"
+        # ... and ends on one: an action after the last check is never verified.
+        lines = itertools.takewhile(lambda line: not line or line[0].isspace(), body.splitlines()[1:])
+        last = [line.strip() for line in lines if line.strip()][-1]
+        assert last.startswith("assert "), f"POM test ends on an action:\ndef test_{body}"
 
 
 def test_pom_navigation_drives_the_deduplicated_page_class(tmp_path):
