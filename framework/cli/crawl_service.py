@@ -434,6 +434,7 @@ def write_kit(
     diff: bool = False,
     baseline: Optional[str] = None,
     only_changed: bool = False,
+    udid: Optional[str] = None,
 ) -> KitReport:
     """Write every artifact of a crawl kit to ``output`` and report what was written.
 
@@ -454,6 +455,7 @@ def write_kit(
         launch_args: iOS launch arguments recorded into the generated test setup.
         assert_values: Also pin observed static text values (TEXT_EQUALS) in the
             generated state tests. Opt-in; off keeps output VISIBLE-only.
+        udid: The device the crawl ran on, named in the README's run instructions.
 
     Returns:
         A :class:`KitReport` with info lines, non-fatal warnings, and whether tests
@@ -623,6 +625,7 @@ def write_kit(
         framework_targets=sorted(framework_targets),
         errors=errors,
         scaffold_readme=scaffold_readme,
+        udid=udid,
     )
     report.info.append(f"How to run it: {out / 'README.md'}")
     return report

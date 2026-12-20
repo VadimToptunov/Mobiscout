@@ -40,12 +40,28 @@ class LoginFlow {
         options.setPlatformName("Android")
         options.setAppPackage("com.example.app")
         options.setAppActivity(".MainActivity")
+        device().forEach { (capability, value) -> options.setCapability(capability, value) } // which device: see device()
         driver = AndroidDriver(URL(SERVER), options)
     }
 
     @AfterEach
     fun tearDown() {
         driver.quit()
+    }
+
+    /**
+     * The capabilities that pick this run's device: `MOBISCOUT_UDID`, `MOBISCOUT_DEVICE_NAME` and
+     * `MOBISCOUT_PLATFORM_VERSION`, each when set. None set: Appium picks the device itself.
+     */
+    private fun device(): Map<String, String> {
+        val caps = mapOf(
+            "appium:udid" to "MOBISCOUT_UDID",
+            "appium:deviceName" to "MOBISCOUT_DEVICE_NAME",
+            "appium:platformVersion" to "MOBISCOUT_PLATFORM_VERSION",
+        ).mapNotNull { (capability, env) ->
+            System.getenv(env)?.takeIf { it.isNotEmpty() }?.let { capability to it }
+        }.toMap()
+        return caps
     }
 
     // How many times find() scrolls looking for an off-screen element before giving up.

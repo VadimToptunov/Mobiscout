@@ -82,13 +82,14 @@ class AppiumBy:
 
 
 class _Options:
-    """Accepts every `options.x = y` and `set_capability` the generated setup makes."""
+    """Accepts every `options.x = y` and `set_capability` the generated setup makes, and keeps
+    the capabilities set, for the session request (see ``_remote``)."""
 
     def __setattr__(self, k, v):
         object.__setattr__(self, k, v)
 
     def set_capability(self, k, v):
-        pass
+        self.__dict__.setdefault("capabilities", {})[k] = v
 
 
 class _Element:
@@ -254,7 +255,11 @@ class _WebDriverWait:
 def _install(model):
     driver_holder = {"model": model}
 
-    def _remote(*_a, **_k):
+    def _remote(*_a, options=None, **_k):
+        # $MOBISCOUT_FAKE_CAPS: append each session request's capabilities there (a JSON line).
+        if os.environ.get("MOBISCOUT_FAKE_CAPS"):
+            with open(os.environ["MOBISCOUT_FAKE_CAPS"], "a", encoding="utf-8") as f:
+                f.write(json.dumps(getattr(options, "capabilities", {})) + "\n")
         return _Driver(driver_holder["model"])
 
     appium = types.ModuleType("appium")

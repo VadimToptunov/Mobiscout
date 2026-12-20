@@ -48,15 +48,20 @@ def _tool(name):
     return (os.environ.get("DOTNET") if name == "dotnet" else None) or shutil.which(name)
 
 
-def _run(kit: Path, tool: str, args, server: FakeAppiumServer) -> subprocess.CompletedProcess:
+def _run(kit: Path, tool: str, args, server: FakeAppiumServer, **env: str) -> subprocess.CompletedProcess:
     return subprocess.run(
         [tool, *args],
         cwd=kit,
         capture_output=True,
         text=True,
         timeout=900,
-        env={**os.environ, "MOBISCOUT_APPIUM_SERVER": server.url},
+        env={**os.environ, "MOBISCOUT_APPIUM_SERVER": server.url, **env},
     )
+
+
+def _requested(caps: dict) -> dict:
+    """The capabilities a W3C new-session request asked for (alwaysMatch merged with firstMatch)."""
+    return {**caps.get("alwaysMatch", {}), **(caps.get("firstMatch") or [{}])[0]}
 
 
 def _emit(target: str, result, tmp_path: Path, ios: bool) -> None:
@@ -80,11 +85,15 @@ def test_kit_runs_green_on_a_healthy_app_and_red_when_a_tap_goes_nowhere(target,
     _emit(target, result, tmp_path, ios)
 
     with FakeAppiumServer(_fake_app(result, package)) as server:
-        healthy = _run(tmp_path, tool, args, server)
+        # The device the user names is the device the session asks for.
+        healthy = _run(tmp_path, tool, args, server, MOBISCOUT_UDID="DEVICE-FROM-ENV")
         assert not server.unknown, f"the kit called endpoints the fake does not serve: {server.unknown}"
     assert (
         healthy.returncode == 0
     ), f"{target} failed on a healthy app:\n{healthy.stdout[-5000:]}\n{healthy.stderr[-2000:]}"
+    assert server.session_requests, "the kit opened no session"
+    for caps in server.session_requests:
+        assert _requested(caps).get("appium:udid") == "DEVICE-FROM-ENV", caps
 
     broken = _fake_app(result, package)
     broken["transitions"] = []

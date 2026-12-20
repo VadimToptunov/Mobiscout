@@ -148,6 +148,20 @@ TEST_DATA = {
 }
 
 
+# Which device to drive: each of these, when set, becomes the capability it names.
+_DEVICE_ENV = {
+    "appium:udid": "MOBISCOUT_UDID",
+    "appium:deviceName": "MOBISCOUT_DEVICE_NAME",
+    "appium:platformVersion": "MOBISCOUT_PLATFORM_VERSION",
+}
+
+
+def _device():
+    """The capabilities that pick this run's device: the MOBISCOUT_* variables that are set.
+    None set: Appium picks the device itself."""
+    return {cap: os.environ[env] for cap, env in _DEVICE_ENV.items() if os.environ.get(env)}
+
+
 def _make_driver():
     """Open one Appium session against the device/simulator."""
     options = UiAutomator2Options()
@@ -163,6 +177,8 @@ def _make_driver():
     # advice for that message is a longer launch budget — free when the server starts promptly.
     options.set_capability("uiautomator2ServerLaunchTimeout", 90_000)
     options.set_capability("uiautomator2ServerInstallTimeout", 90_000)
+    for _cap, _value in _device().items():
+        options.set_capability(_cap, _value)
     # Run anywhere without regenerating: point at a different Appium/cloud-grid hub
     # with MOBISCOUT_APPIUM_SERVER, and merge extra capabilities (e.g. a
     # BrowserStack/Sauce options block) from MOBISCOUT_EXTRA_CAPS (a JSON object).

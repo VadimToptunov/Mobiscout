@@ -1,3 +1,47 @@
+{# Which device the session drives. ``ios``: "yes" | "no" | "multi" (Platform.IOS decides at run time). #}
+{% macro device(ios) %}
+    /**
+     * The capabilities that pick this run's device: `MOBISCOUT_UDID`, `MOBISCOUT_DEVICE_NAME` and
+{% if ios == "no" %}
+     * `MOBISCOUT_PLATFORM_VERSION`, each when set. None set: Appium picks the device itself.
+{% else %}
+     * `MOBISCOUT_PLATFORM_VERSION`, each when set, and on iOS without a udid the booted simulator.
+     * Empty: Appium picks the device itself.
+{% endif %}
+     */
+    private fun device(): Map<String, String> {
+        val caps = mapOf(
+            "appium:udid" to "MOBISCOUT_UDID",
+            "appium:deviceName" to "MOBISCOUT_DEVICE_NAME",
+            "appium:platformVersion" to "MOBISCOUT_PLATFORM_VERSION",
+        ).mapNotNull { (capability, env) ->
+            System.getenv(env)?.takeIf { it.isNotEmpty() }?.let { capability to it }
+        }.toMap()
+{% if ios != "no" %}
+        if ({% if ios == "multi" %}Platform.IOS && {% endif %}"appium:udid" !in caps) {
+            bootedSimulator()?.let { return caps + ("appium:udid" to it) }
+        }
+{% endif %}
+        return caps
+    }
+{% if ios != "no" %}
+
+    /** The udid of the first booted iOS simulator, or null (none booted, or no Xcode here). */
+    @Suppress("UNCHECKED_CAST")
+    private fun bootedSimulator(): String? = try {
+        val simctl = ProcessBuilder("xcrun", "simctl", "list", "devices", "booted", "-j")
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .start()
+        val listing = simctl.inputStream.readBytes().toString(Charsets.UTF_8)
+        val parsed = Json().toType<Map<String, Any>>(listing, Json.MAP_TYPE)
+        val runtimes = parsed["devices"] as Map<String, List<Map<String, Any>>>
+        runtimes.filterKeys { ".iOS-" in it }.values.flatten()
+            .firstOrNull { it["state"] == "Booted" }?.get("udid") as String?
+    } catch (ignored: Exception) {
+        null // no Xcode, or nothing to parse: Appium picks the device
+    }
+{% endif %}
+{% endmacro %}
 {% if multi %}
 package mobiscout.support
 
@@ -8,6 +52,7 @@ import io.appium.java_client.android.options.UiAutomator2Options
 import io.appium.java_client.ios.IOSDriver
 import io.appium.java_client.ios.options.XCUITestOptions
 import java.net.URI
+import org.openqa.selenium.json.Json
 
 /**
  * The Appium session every test shares, on the platform this run drives ([Platform]).
@@ -73,6 +118,7 @@ object Session {
 {% if apps["ios"].launch_args %}
             options.setCapability("appium:processArguments", mapOf("args" to listOf({{ apps["ios"].launch_args | kotlin_str_list }})))
 {% endif %}
+            device().forEach { (capability, value) -> options.setCapability(capability, value) } // which device: see device()
             return IOSDriver(url, options).apply {
                 // Don't wait for the UI to go idle after every command: a live app rarely does.
                 setSetting("waitForIdleTimeout", 0)
@@ -86,13 +132,15 @@ object Session {
 {% endif %}
             .setNoReset(true) // keep app data; each test restarts the app itself
         options.setCapability("appium:disableWindowAnimation", true) // animations only cost time
+        device().forEach { (capability, value) -> options.setCapability(capability, value) } // which device: see device()
         return AndroidDriver(url, options).apply {
             // Don't wait for the UI to go idle after every command: a live app rarely does, and
             // UiAutomator2 would otherwise stall up to 10 s per command.
             setSetting("waitForIdleTimeout", 100)
         }
     }
-}
+
+{{ device("multi") }}}
 {% else %}
 package mobiscout.support
 
@@ -104,6 +152,9 @@ import io.appium.java_client.android.AndroidDriver
 import io.appium.java_client.android.options.UiAutomator2Options
 {% endif %}
 import java.net.URI
+{% if ios %}
+import org.openqa.selenium.json.Json
+{% endif %}
 
 /**
  * The Appium session every test shares.
@@ -164,6 +215,7 @@ object Session {
 {% if launch_args %}
         options.setCapability("appium:processArguments", mapOf("args" to listOf({{ launch_args | kotlin_str_list }})))
 {% endif %}
+        device().forEach { (capability, value) -> options.setCapability(capability, value) } // which device: see device()
         return IOSDriver(URI.create(server).toURL(), options).apply {
             // Don't wait for the UI to go idle after every command: a live app rarely does.
             setSetting("waitForIdleTimeout", 0)
@@ -177,6 +229,7 @@ object Session {
 {% endif %}
             .setNoReset(true) // keep app data; each test restarts the app itself
         options.setCapability("appium:disableWindowAnimation", true) // animations only cost time
+        device().forEach { (capability, value) -> options.setCapability(capability, value) } // which device: see device()
         return AndroidDriver(URI.create(server).toURL(), options).apply {
             // Don't wait for the UI to go idle after every command: a live app rarely does, and
             // UiAutomator2 would otherwise stall up to 10 s per command.
@@ -184,5 +237,6 @@ object Session {
         }
 {% endif %}
     }
-}
+
+{{ device("yes" if ios else "no") }}}
 {% endif %}

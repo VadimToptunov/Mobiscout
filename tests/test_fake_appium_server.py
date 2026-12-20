@@ -79,6 +79,14 @@ def test_an_unknown_command_fails_loudly_and_is_recorded():
         assert server.unknown == ["POST /session/:id/appium/device/shake"]
 
 
+def test_each_session_request_is_recorded_with_its_capabilities():
+    # So a kit's test can check which device it asked for (appium:udid and friends).
+    caps = {"alwaysMatch": {"platformName": "iOS", "appium:udid": "SIM-1"}, "firstMatch": [{}]}
+    with FakeAppiumServer(MODEL) as server:
+        _call(server, "POST", "/session", {"capabilities": caps})
+        assert server.session_requests == [caps]
+
+
 def test_a_re_rendered_element_goes_stale_once_and_a_re_find_works():
     with FakeAppiumServer({**MODEL, "stale_once": [["id", "go"]]}) as server:
         sid = _session(server)

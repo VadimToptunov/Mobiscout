@@ -99,6 +99,20 @@ def _find(driver, target):
     )
 
 
+# Which device to drive: each of these, when set, becomes the capability it names.
+_DEVICE_ENV = {
+    "appium:udid": "MOBISCOUT_UDID",
+    "appium:deviceName": "MOBISCOUT_DEVICE_NAME",
+    "appium:platformVersion": "MOBISCOUT_PLATFORM_VERSION",
+}
+
+
+def _device():
+    """The capabilities that pick this run's device: the MOBISCOUT_* variables that are set.
+    None set: Appium picks the device itself."""
+    return {cap: os.environ[env] for cap, env in _DEVICE_ENV.items() if os.environ.get(env)}
+
+
 def _on_element(driver, target, action):
     """``action`` applied to the element. A screen that re-renders between finding the
     element and acting on it leaves a stale reference: find it afresh and retry for up
@@ -122,6 +136,8 @@ def driver():
     options.automation_name = "UiAutomator2"
     options.app_package = APP_PACKAGE
     options.app_activity = APP_ACTIVITY
+    for _cap, _value in _device().items():
+        options.set_capability(_cap, _value)
     # Run anywhere without regenerating: point at a different Appium/cloud-grid
     # hub with MOBISCOUT_APPIUM_SERVER.
     drv = webdriver.Remote(os.environ.get("MOBISCOUT_APPIUM_SERVER", "http://localhost:4723"), options=options)

@@ -1,3 +1,4 @@
+{% import "_device.j2" as device %}
 {% if multi %}
 package mobiscout.support;
 
@@ -7,14 +8,7 @@ import io.appium.java_client.android.AndroidDriver;
 import io.appium.java_client.android.options.UiAutomator2Options;
 import io.appium.java_client.ios.IOSDriver;
 import io.appium.java_client.ios.options.XCUITestOptions;
-import java.net.MalformedURLException;
-import java.net.URI;
-import java.net.URL;
-{% if apps["ios"].launch_args %}
-import java.util.List;
-import java.util.Map;
-{% endif %}
-
+{{ device.imports("multi") }}
 /**
  * The Appium session every scenario shares, on the platform this run drives ({@link Platform}).
  *
@@ -85,6 +79,7 @@ public final class Session {
 {% if apps["ios"].launch_args %}
                 options.setCapability("appium:processArguments", Map.of("args", List.of({{ apps["ios"].launch_args | java_str_list }})));
 {% endif %}
+                device().forEach(options::setCapability); // which device: see device()
                 IOSDriver session = new IOSDriver(server, options);
                 // Don't wait for the UI to go idle after every command: a live app rarely does.
                 session.setSetting("waitForIdleTimeout", 0);
@@ -98,6 +93,7 @@ public final class Session {
 {% endif %}
                     .setNoReset(true); // keep app data; each scenario restarts the app itself
             options.setCapability("appium:disableWindowAnimation", true); // animations only cost time
+            device().forEach(options::setCapability); // which device: see device()
             AndroidDriver session = new AndroidDriver(server, options);
             // Don't wait for the UI to go idle after every command: a live app rarely does, and
             // UiAutomator2 would otherwise stall up to 10 s per command.
@@ -107,7 +103,8 @@ public final class Session {
             throw new IllegalStateException("Bad MOBISCOUT_APPIUM_SERVER: " + SERVER, e);
         }
     }
-}
+
+{{ device.methods("multi") }}}
 {% else %}
 package mobiscout.support;
 
@@ -118,13 +115,7 @@ import io.appium.java_client.ios.options.XCUITestOptions;
 import io.appium.java_client.android.AndroidDriver;
 import io.appium.java_client.android.options.UiAutomator2Options;
 {% endif %}
-import java.net.MalformedURLException;
-import java.net.URI;
-{% if ios and launch_args %}
-import java.util.List;
-import java.util.Map;
-{% endif %}
-
+{{ device.imports("yes" if ios else "no") }}
 /**
  * The Appium session every scenario shares.
  *
@@ -189,6 +180,7 @@ public final class Session {
 {% if launch_args %}
             options.setCapability("appium:processArguments", Map.of("args", List.of({{ launch_args | java_str_list }})));
 {% endif %}
+            device().forEach(options::setCapability); // which device: see device()
             IOSDriver session = new IOSDriver(URI.create(SERVER).toURL(), options);
             // Don't wait for the UI to go idle after every command: a live app rarely does.
             session.setSetting("waitForIdleTimeout", 0);
@@ -201,6 +193,7 @@ public final class Session {
 {% endif %}
                     .setNoReset(true); // keep app data; each scenario restarts the app itself
             options.setCapability("appium:disableWindowAnimation", true); // animations only cost time
+            device().forEach(options::setCapability); // which device: see device()
             AndroidDriver session = new AndroidDriver(URI.create(SERVER).toURL(), options);
             // Don't wait for the UI to go idle after every command: a live app rarely does, and
             // UiAutomator2 would otherwise stall up to 10 s per command.
@@ -211,5 +204,6 @@ public final class Session {
             throw new IllegalStateException("Bad MOBISCOUT_APPIUM_SERVER: " + SERVER, e);
         }
     }
-}
+
+{{ device.methods("yes" if ios else "no") }}}
 {% endif %}
