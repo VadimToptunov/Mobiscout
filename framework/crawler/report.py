@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-from framework.crawler.app_crawler import CrawlElement, CrawlResult, CrawlScreen
+from framework.crawler.app_crawler import CrawlElement, CrawlResult
 from framework.crawler.classify import classify
 from framework.crawler.graph import build_graph, mermaid_block
 from framework.crawler.to_codegen import audit_accessibility, selector_for
@@ -29,33 +29,47 @@ def _locator(element: CrawlElement, siblings: List[CrawlElement], platform: str 
     return {"strategy": sel.strategy.value, "value": sel.value}
 
 
-def _owned(screen: CrawlScreen, app_package: str) -> List[CrawlElement]:
-    return [e for e in screen.elements if not app_package or e.package in ("", app_package)]
+def _elements_json(elements: List[CrawlElement], app_package: str, platform: str) -> List[Dict[str, Any]]:
+    """One snapshot's app-owned elements as inventory rows. ``parent`` is re-indexed into
+    the returned list: the nearest owned ancestor, or -1."""
+    owned = [e for e in elements if not app_package or e.package in ("", app_package)]
+    row_of = {id(e): i for i, e in enumerate(owned)}
+    rows = []
+    for e in owned:
+        parent = e.parent
+        while parent >= 0 and id(elements[parent]) not in row_of:
+            parent = elements[parent].parent
+        etype, econf, esource = classify(e)
+        rows.append(
+            {
+                "class": e.class_name,
+                "resource_id": e.resource_id,
+                "text": e.text,
+                "content_desc": e.content_desc,
+                "clickable": e.clickable,
+                "scrollable": e.scrollable,
+                "enabled": e.enabled,
+                "parent": row_of[id(elements[parent])] if parent >= 0 else -1,
+                "bounds": list(e.bounds),
+                "type": etype,
+                "type_confidence": round(econf, 2),
+                "type_source": esource,
+                "locator": _locator(e, owned, platform),
+            }
+        )
+    return rows
 
 
 def inventory_json(result: CrawlResult, app_package: str = "") -> Dict[str, Any]:
-    """Machine-readable screen/element inventory + flow map."""
+    """Machine-readable screen/element inventory + flow map.
+
+    Each element row carries ``parent`` / ``scrollable`` / ``enabled`` and each screen its
+    ``extra_states``; inventories written before these existed lack them, so a reader
+    should default them (-1 / False / True / [])."""
     fps = list(result.screens)
     screens = []
     for index, (fp, screen) in enumerate(result.screens.items(), 1):
-        owned = _owned(screen, app_package)
-        elements = []
-        for e in owned:
-            etype, econf, esource = classify(e)
-            elements.append(
-                {
-                    "class": e.class_name,
-                    "resource_id": e.resource_id,
-                    "text": e.text,
-                    "content_desc": e.content_desc,
-                    "clickable": e.clickable,
-                    "bounds": list(e.bounds),
-                    "type": etype,
-                    "type_confidence": round(econf, 2),
-                    "type_source": esource,
-                    "locator": _locator(e, owned, screen.platform),
-                }
-            )
+        elements = _elements_json(screen.elements, app_package, screen.platform)
         screens.append(
             {
                 "index": index,
@@ -64,6 +78,10 @@ def inventory_json(result: CrawlResult, app_package: str = "") -> Dict[str, Any]
                 "fingerprint": fp,
                 "element_count": len(elements),
                 "elements": elements,
+                "extra_states": [
+                    {"kind": s.kind, "elements": _elements_json(s.elements, app_package, screen.platform)}
+                    for s in screen.extra_states
+                ],
             }
         )
     flows = [
