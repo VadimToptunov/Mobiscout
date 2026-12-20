@@ -160,7 +160,13 @@ def _test_files(files: dict) -> str:
 @pytest.mark.parametrize("pom", [True, False])
 def test_no_target_checks_what_every_screen_shows(target, pom):
     result, model, _ = _models()
-    files, _ = target_files(target, result, model, APP, pom)
+    try:
+        files, _ = target_files(target, result, model, APP, pom)
+    except ValueError as refused:
+        # The crawl is a Compose app (its controls are located by testTags): the Espresso kit
+        # refuses it outright, so it emits no check at all.
+        assert target == "kotlin_espresso" and "Compose testTag" in str(refused), (target, refused)
+        return
     text = _test_files(files)
     for chrome in _CHROME_IDS:
         assert chrome not in text, f"{target}: {chrome}"

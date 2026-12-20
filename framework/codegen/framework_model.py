@@ -30,6 +30,8 @@ from framework.crawler.to_codegen import (
     Chrome,
     _assertable,
     _chrome,
+    _is_build_badge,
+    _is_universal_chrome,
     _looks_like_data,
     _looks_verbose,
     _own,
@@ -234,12 +236,13 @@ def _page_stem(index: int, owned: List[CrawlElement], chrome: Chrome = frozenset
     """(class stem, human title) from the title the screen's tests are named after
     (:func:`_screen_title`) — not its first text, which is often a description paragraph,
     nor ``chrome`` most screens share (an app-bar title names none of them). Failing that, a
-    control-only screen is named after a clickable's label; failing everything, ``Screen{N}``."""
+    control-only screen is named after a clickable's label — never what every screen shows
+    (:func:`_is_universal_chrome`: a Back, a build badge); failing everything, ``Screen{N}``."""
     own = _own(owned, chrome)
     titles = [_screen_title(owned, chrome)]
     for e in owned:
         label = (e.label or "").strip()
-        if e.clickable and label and not _looks_verbose(label) and own(e):
+        if e.clickable and label and not _looks_verbose(label) and own(e) and not _is_universal_chrome(e):
             titles.append(label)
     for title in filter(None, titles):  # pascal("") is a placeholder name, not a title
         stem = _pascal_ident(title)
@@ -271,7 +274,10 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
             while pascal(key) in taken:
                 key, n = f"{base}_{n}", n + 1
             taken.add(pascal(key))
-            elements.append(ElementDef(key=key, selector=sel, role=_role(e), label=_label(e), assertable=assertable(e)))
+            # A build badge is decoration, not a control: no tap method of its own unless a
+            # recorded tap on it opens a page (its ``navigates_to`` still renders one).
+            role = "text" if _is_build_badge(e) else _role(e)
+            elements.append(ElementDef(key=key, selector=sel, role=role, label=_label(e), assertable=assertable(e)))
         if not elements:
             continue
         stem, title = _page_stem(i, owned, chrome)
