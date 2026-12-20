@@ -6,7 +6,7 @@
 //
 // usage: MOBISCOUT_FAKE_APP=app.json node wdio_fake_runner.mjs <kit-dir>
 
-import { readdirSync } from 'node:fs';
+import { readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -27,6 +27,8 @@ globalThis.it = (title, fn) => tests.push({ title: `${suite} > ${title}`, fn });
 globalThis.it.skip = (title) => tests.push({ title: `${suite} > ${title}`, skip: true });
 
 const { config } = await import(pathToFileURL(join(kit, 'wdio.conf.js')).href);
+// $MOBISCOUT_FAKE_CAPS: write the capabilities the session would be requested with there.
+if (process.env.MOBISCOUT_FAKE_CAPS) writeFileSync(process.env.MOBISCOUT_FAKE_CAPS, JSON.stringify(config.capabilities));
 const specsDir = join(kit, 'test', 'specs');
 for (const file of readdirSync(specsDir).filter((f) => f.endsWith('.e2e.js')).sort()) {
     await import(pathToFileURL(join(specsDir, file)).href);

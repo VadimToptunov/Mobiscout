@@ -1,0 +1,82 @@
+{# Which device the session drives — shared by BaseTest (TestNG) and Session (Cucumber).
+   ``ios``: "yes" | "no" | "multi" (Platform.IOS decides at run time). #}
+{% macro imports(ios) %}
+{% if ios != "no" %}
+import java.io.IOException;
+{% endif %}
+import java.net.MalformedURLException;
+import java.net.URI;
+{% if ios == "multi" %}
+import java.net.URL;
+{% endif %}
+{% if ios != "no" %}
+import java.nio.charset.StandardCharsets;
+{% endif %}
+import java.util.HashMap;
+{% if ios != "no" %}
+import java.util.List;
+{% endif %}
+import java.util.Map;
+{% if ios != "no" %}
+import org.openqa.selenium.json.Json;
+{% endif %}
+{% endmacro %}
+
+{% macro methods(ios) %}
+    /**
+     * The capabilities that pick this run's device: {@code MOBISCOUT_UDID}, {@code MOBISCOUT_DEVICE_NAME}
+{% if ios == "no" %}
+     * and {@code MOBISCOUT_PLATFORM_VERSION}, each when set. None set: Appium picks the device itself.
+{% else %}
+     * and {@code MOBISCOUT_PLATFORM_VERSION}, each when set, and on iOS without a udid the booted
+     * simulator. Empty: Appium picks the device itself.
+{% endif %}
+     */
+    private static Map<String, String> device() {
+        Map<String, String> caps = new HashMap<>();
+        Map.of(
+                "appium:udid", "MOBISCOUT_UDID",
+                "appium:deviceName", "MOBISCOUT_DEVICE_NAME",
+                "appium:platformVersion", "MOBISCOUT_PLATFORM_VERSION"
+        ).forEach((capability, env) -> {
+            String value = System.getenv(env);
+            if (value != null && !value.isEmpty()) {
+                caps.put(capability, value);
+            }
+        });
+{% if ios != "no" %}
+        if ({% if ios == "multi" %}Platform.IOS && {% endif %}!caps.containsKey("appium:udid")) {
+            String booted = bootedSimulator();
+            if (booted != null) {
+                caps.put("appium:udid", booted);
+            }
+        }
+{% endif %}
+        return caps;
+    }
+{% if ios != "no" %}
+
+    /** The udid of the first booted iOS simulator, or null (none booted, or no Xcode here). */
+    @SuppressWarnings("unchecked")
+    private static String bootedSimulator() {
+        try {
+            Process simctl = new ProcessBuilder("xcrun", "simctl", "list", "devices", "booted", "-j")
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                    .start();
+            String listing = new String(simctl.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            Map<String, Object> parsed = new Json().toType(listing, Json.MAP_TYPE);
+            Map<String, Object> runtimes = (Map<String, Object>) parsed.get("devices");
+            for (Map.Entry<String, Object> runtime : runtimes.entrySet()) {
+                for (Map<String, Object> device : (List<Map<String, Object>>) runtime.getValue()) {
+                    if (runtime.getKey().contains(".iOS-") && "Booted".equals(device.get("state"))) {
+                        return (String) device.get("udid");
+                    }
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            // no Xcode, or nothing to parse: Appium picks the device
+        }
+        return null;
+    }
+{% endif %}
+{% endmacro %}

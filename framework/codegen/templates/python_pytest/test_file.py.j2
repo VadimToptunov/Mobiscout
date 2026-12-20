@@ -24,6 +24,9 @@ DO NOT EDIT BY HAND — regenerate from the recorded flow instead.
 
 import json
 import os
+{% if model.platform.value == "ios" %}
+import subprocess
+{% endif %}
 
 import pytest
 from appium import webdriver
@@ -157,6 +160,46 @@ TEST_DATA = {
 
 
 {% endif %}
+# Which device to drive: each of these, when set, becomes the capability it names.
+_DEVICE_ENV = {
+    "appium:udid": "MOBISCOUT_UDID",
+    "appium:deviceName": "MOBISCOUT_DEVICE_NAME",
+    "appium:platformVersion": "MOBISCOUT_PLATFORM_VERSION",
+}
+
+
+def _device():
+{% if model.platform.value == "ios" %}
+    """The capabilities that pick this run's device: the MOBISCOUT_* variables that are set and,
+    without MOBISCOUT_UDID, the booted simulator. Empty: Appium picks the device itself."""
+    caps = {cap: os.environ[env] for cap, env in _DEVICE_ENV.items() if os.environ.get(env)}
+    if "appium:udid" not in caps:
+        udid = _booted_simulator()
+        if udid:
+            caps["appium:udid"] = udid
+    return caps
+
+
+def _booted_simulator():
+    """The udid of the first booted iOS simulator, or None (none booted, or no Xcode here)."""
+    try:
+        listing = subprocess.run(
+            ["xcrun", "simctl", "list", "devices", "booted", "-j"], capture_output=True, text=True, timeout=10
+        ).stdout
+        for runtime, devices in json.loads(listing)["devices"].items():
+            for device in devices:
+                if ".iOS-" in runtime and device.get("state") == "Booted":
+                    return device["udid"]
+    except Exception:
+        pass  # no Xcode, or nothing to parse: Appium picks the device
+    return None
+{% else %}
+    """The capabilities that pick this run's device: the MOBISCOUT_* variables that are set.
+    None set: Appium picks the device itself."""
+    return {cap: os.environ[env] for cap, env in _DEVICE_ENV.items() if os.environ.get(env)}
+{% endif %}
+
+
 def _make_driver():
     """Open one Appium session against the device/simulator."""
 {% if model.platform.value == "ios" %}
@@ -188,6 +231,8 @@ def _make_driver():
     options.set_capability("uiautomator2ServerLaunchTimeout", 90_000)
     options.set_capability("uiautomator2ServerInstallTimeout", 90_000)
 {% endif %}
+    for _cap, _value in _device().items():
+        options.set_capability(_cap, _value)
     # Run anywhere without regenerating: point at a different Appium/cloud-grid hub
     # with MOBISCOUT_APPIUM_SERVER, and merge extra capabilities (e.g. a
     # BrowserStack/Sauce options block) from MOBISCOUT_EXTRA_CAPS (a JSON object).

@@ -25,11 +25,23 @@ import org.openqa.selenium.By;
 import org.openqa.selenium.NoSuchElementException;
 import org.openqa.selenium.TimeoutException;
 import org.openqa.selenium.WebElement;
+{% if model.platform.value == "ios" %}
+import org.openqa.selenium.json.Json;
+{% endif %}
 import org.openqa.selenium.support.ui.WebDriverWait;
 
+{% if model.platform.value == "ios" %}
+import java.io.IOException;
+{% endif %}
 import java.net.URL;
+{% if model.platform.value == "ios" %}
+import java.nio.charset.StandardCharsets;
+{% endif %}
 import java.time.Duration;
 import java.util.HashMap;
+{% if model.platform.value == "ios" %}
+import java.util.List;
+{% endif %}
 import java.util.Map;
 
 public class {{ class_name }} {
@@ -67,6 +79,7 @@ public class {{ class_name }} {
         // so the steps start in the same state the flow was recorded in.
         options.setCapability("processArguments", java.util.Map.of("args", java.util.List.of({% for a in model.launch_args %}{{ a | java_str }}{% if not loop.last %}, {% endif %}{% endfor %})));
 {% endif %}
+        device().forEach(options::setCapability); // which device: see device()
         driver = new IOSDriver(new URL(SERVER), options);
 {% else %}
         UiAutomator2Options options = new UiAutomator2Options();
@@ -76,6 +89,7 @@ public class {{ class_name }} {
 {% if model.app_activity %}
         options.setAppActivity({{ model.app_activity | java_str }});
 {% endif %}
+        device().forEach(options::setCapability); // which device: see device()
         driver = new AndroidDriver(new URL(SERVER), options);
 {% endif %}
     }
@@ -86,6 +100,63 @@ public class {{ class_name }} {
             driver.quit();
         }
     }
+
+    /**
+     * The capabilities that pick this run's device: {@code MOBISCOUT_UDID}, {@code MOBISCOUT_DEVICE_NAME}
+{% if model.platform.value == "ios" %}
+     * and {@code MOBISCOUT_PLATFORM_VERSION}, each when set, and without a udid the booted
+     * simulator. Empty: Appium picks the device itself.
+{% else %}
+     * and {@code MOBISCOUT_PLATFORM_VERSION}, each when set. None set: Appium picks the device itself.
+{% endif %}
+     */
+    private static Map<String, String> device() {
+        Map<String, String> caps = new HashMap<>();
+        Map.of(
+                "appium:udid", "MOBISCOUT_UDID",
+                "appium:deviceName", "MOBISCOUT_DEVICE_NAME",
+                "appium:platformVersion", "MOBISCOUT_PLATFORM_VERSION"
+        ).forEach((capability, env) -> {
+            String value = System.getenv(env);
+            if (value != null && !value.isEmpty()) {
+                caps.put(capability, value);
+            }
+        });
+{% if model.platform.value == "ios" %}
+        if (!caps.containsKey("appium:udid")) {
+            String booted = bootedSimulator();
+            if (booted != null) {
+                caps.put("appium:udid", booted);
+            }
+        }
+{% endif %}
+        return caps;
+    }
+{% if model.platform.value == "ios" %}
+
+    /** The udid of the first booted iOS simulator, or null (none booted, or no Xcode here). */
+    @SuppressWarnings("unchecked")
+    private static String bootedSimulator() {
+        try {
+            Process simctl = new ProcessBuilder("xcrun", "simctl", "list", "devices", "booted", "-j")
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                    .start();
+            String listing = new String(simctl.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            Map<String, Object> parsed = new Json().toType(listing, Json.MAP_TYPE);
+            Map<String, Object> runtimes = (Map<String, Object>) parsed.get("devices");
+            for (Map.Entry<String, Object> runtime : runtimes.entrySet()) {
+                for (Map<String, Object> device : (List<Map<String, Object>>) runtime.getValue()) {
+                    if (runtime.getKey().contains(".iOS-") && "Booted".equals(device.get("state"))) {
+                        return (String) device.get("udid");
+                    }
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            // no Xcode, or nothing to parse: Appium picks the device
+        }
+        return null;
+    }
+{% endif %}
 
     /** Resolve a friendly target to an element via its ranked locators. */
     private static final Duration TIMEOUT = Duration.ofSeconds(10);

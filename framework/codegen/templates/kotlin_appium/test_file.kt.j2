@@ -24,6 +24,9 @@ import org.openqa.selenium.By
 import org.openqa.selenium.NoSuchElementException
 import org.openqa.selenium.TimeoutException
 import org.openqa.selenium.WebElement
+{% if model.platform.value == "ios" %}
+import org.openqa.selenium.json.Json
+{% endif %}
 import org.openqa.selenium.support.ui.WebDriverWait
 import java.net.URL
 import java.time.Duration
@@ -56,6 +59,7 @@ class {{ class_name }} {
         // so the test starts in the same state the flow was recorded in.
         options.setCapability("processArguments", mapOf("args" to listOf({% for a in model.launch_args %}{{ a | kotlin_str }}{% if not loop.last %}, {% endif %}{% endfor %})))
 {% endif %}
+        device().forEach { (capability, value) -> options.setCapability(capability, value) } // which device: see device()
         driver = IOSDriver(URL(SERVER), options)
 {% else %}
         val options = UiAutomator2Options()
@@ -64,6 +68,7 @@ class {{ class_name }} {
 {% if model.app_activity %}
         options.setAppActivity({{ model.app_activity | kotlin_str }})
 {% endif %}
+        device().forEach { (capability, value) -> options.setCapability(capability, value) } // which device: see device()
         driver = AndroidDriver(URL(SERVER), options)
 {% endif %}
     }
@@ -72,6 +77,48 @@ class {{ class_name }} {
     fun tearDown() {
         driver.quit()
     }
+
+    /**
+     * The capabilities that pick this run's device: `MOBISCOUT_UDID`, `MOBISCOUT_DEVICE_NAME` and
+{% if model.platform.value == "ios" %}
+     * `MOBISCOUT_PLATFORM_VERSION`, each when set, and without a udid the booted simulator.
+     * Empty: Appium picks the device itself.
+{% else %}
+     * `MOBISCOUT_PLATFORM_VERSION`, each when set. None set: Appium picks the device itself.
+{% endif %}
+     */
+    private fun device(): Map<String, String> {
+        val caps = mapOf(
+            "appium:udid" to "MOBISCOUT_UDID",
+            "appium:deviceName" to "MOBISCOUT_DEVICE_NAME",
+            "appium:platformVersion" to "MOBISCOUT_PLATFORM_VERSION",
+        ).mapNotNull { (capability, env) ->
+            System.getenv(env)?.takeIf { it.isNotEmpty() }?.let { capability to it }
+        }.toMap()
+{% if model.platform.value == "ios" %}
+        if ("appium:udid" !in caps) {
+            bootedSimulator()?.let { return caps + ("appium:udid" to it) }
+        }
+{% endif %}
+        return caps
+    }
+{% if model.platform.value == "ios" %}
+
+    /** The udid of the first booted iOS simulator, or null (none booted, or no Xcode here). */
+    @Suppress("UNCHECKED_CAST")
+    private fun bootedSimulator(): String? = try {
+        val simctl = ProcessBuilder("xcrun", "simctl", "list", "devices", "booted", "-j")
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .start()
+        val listing = simctl.inputStream.readBytes().toString(Charsets.UTF_8)
+        val parsed = Json().toType<Map<String, Any>>(listing, Json.MAP_TYPE)
+        val runtimes = parsed["devices"] as Map<String, List<Map<String, Any>>>
+        runtimes.filterKeys { ".iOS-" in it }.values.flatten()
+            .firstOrNull { it["state"] == "Booted" }?.get("udid") as String?
+    } catch (ignored: Exception) {
+        null // no Xcode, or nothing to parse: Appium picks the device
+    }
+{% endif %}
 
     // How many times find() scrolls looking for an off-screen element before giving up.
     private val SCROLL_TRIES: Int = 4

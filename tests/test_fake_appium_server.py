@@ -77,3 +77,11 @@ def test_an_unknown_command_fails_loudly_and_is_recorded():
         status, err = _call(server, "POST", f"/session/{sid}/appium/device/shake")
         assert status == 404 and err["error"] == "unknown command"
         assert server.unknown == ["POST /session/:id/appium/device/shake"]
+
+
+def test_each_session_request_is_recorded_with_its_capabilities():
+    # So a kit's test can check which device it asked for (appium:udid and friends).
+    caps = {"alwaysMatch": {"platformName": "iOS", "appium:udid": "SIM-1"}, "firstMatch": [{}]}
+    with FakeAppiumServer(MODEL) as server:
+        _call(server, "POST", "/session", {"capabilities": caps})
+        assert server.session_requests == [caps]

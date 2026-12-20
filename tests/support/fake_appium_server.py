@@ -111,6 +111,7 @@ class FakeAppiumServer:
         self.sessions: Dict[str, _App] = {}
         self.dead: Set[str] = set()
         self.unknown: List[str] = []
+        self.session_requests: List[Dict[str, Any]] = []  # each new-session request's capabilities
         self.elements: Dict[str, Tuple[str, str]] = {}
         self._ids = itertools.count(1)
         self._lock = threading.Lock()
@@ -137,6 +138,7 @@ class FakeAppiumServer:
             return {"ready": True, "message": "fake appium"}
         path = re.sub(r"^/wd/hub", "", path)
         if method == "POST" and path == "/session":
+            self.session_requests.append(body.get("capabilities") or {})
             return self._new_session()
         m = re.match(r"^/session/([^/]+)(/.*)?$", path)
         if not m:

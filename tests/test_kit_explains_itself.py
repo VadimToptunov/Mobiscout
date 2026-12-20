@@ -415,3 +415,29 @@ def test_a_cross_platform_kit_with_defects_links_each_platforms_defects_md(tmp_p
     assert "[`platforms/android/defects.md`](platforms/android/defects.md)" in readme
     assert (tmp_path / "platforms" / "android" / "defects.md").exists()
     assert "](defects.md)" not in readme, "no defects.md at the cross-platform root"
+
+
+def test_the_readme_says_how_to_pick_the_device(tmp_path):
+    # Without a device in the session request XCUITest guesses (and may pick an SDK that is not
+    # installed); the README says how to name one.
+    _run(tmp_path, udid="emulator-5554")
+    readme = (tmp_path / "README.md").read_text(encoding="utf-8")
+    for name in ("MOBISCOUT_UDID", "MOBISCOUT_DEVICE_NAME", "MOBISCOUT_PLATFORM_VERSION"):
+        assert f"`{name}`" in readme, readme
+    assert "export MOBISCOUT_UDID=emulator-5554" in readme  # the device the crawl ran on
+
+
+def test_an_ios_readme_names_the_simulator_the_crawl_ran_on():
+    from framework.crawler.kit_readme import _run_section
+
+    lines = "\n".join(_run_section(["ios"], ["python_pytest"], ["python_pytest"], {}, {}, None, udid="SIM-1"))
+    assert "export MOBISCOUT_UDID=SIM-1" in lines and "booted simulator" in lines, lines
+    generic = "\n".join(_run_section(["ios"], ["python_pytest"], ["python_pytest"], {}, {}, None))
+    assert "`MOBISCOUT_UDID`" in generic and "export MOBISCOUT_UDID" not in generic, generic
+
+
+def test_a_kit_with_no_appium_target_says_nothing_of_the_appium_device():
+    from framework.crawler.kit_readme import _run_section
+
+    lines = "\n".join(_run_section(["android"], ["maestro"], [], {}, {}, None, udid="emulator-5554"))
+    assert "MOBISCOUT_UDID" not in lines, lines

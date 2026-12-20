@@ -52,6 +52,7 @@ public class FlutterLoginFlowSteps {
         options.setAutomationName("UiAutomator2");
         options.setAppPackage(APP_PACKAGE);
         options.setAppActivity(".MainActivity");
+        device().forEach(options::setCapability); // which device: see device()
         driver = new AndroidDriver(new URL(SERVER), options);
     }
 
@@ -60,6 +61,25 @@ public class FlutterLoginFlowSteps {
         if (driver != null) {
             driver.quit();
         }
+    }
+
+    /**
+     * The capabilities that pick this run's device: {@code MOBISCOUT_UDID}, {@code MOBISCOUT_DEVICE_NAME}
+     * and {@code MOBISCOUT_PLATFORM_VERSION}, each when set. None set: Appium picks the device itself.
+     */
+    private static Map<String, String> device() {
+        Map<String, String> caps = new HashMap<>();
+        Map.of(
+                "appium:udid", "MOBISCOUT_UDID",
+                "appium:deviceName", "MOBISCOUT_DEVICE_NAME",
+                "appium:platformVersion", "MOBISCOUT_PLATFORM_VERSION"
+        ).forEach((capability, env) -> {
+            String value = System.getenv(env);
+            if (value != null && !value.isEmpty()) {
+                caps.put(capability, value);
+            }
+        });
+        return caps;
     }
 
     /** Resolve a friendly target to an element via its ranked locators. */

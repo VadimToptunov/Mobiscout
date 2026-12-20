@@ -296,10 +296,11 @@ def write_kit_docs(
     errors: Dict[str, str],
     scaffold_readme: Optional[str] = None,
     tests_elsewhere: bool = False,
+    udid: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Optional[str]]], Optional[str]]:
     """Write ``defects.json`` and ``README.md`` into the kit at ``out``; returns the defect
     records (kit-relative) and the kit-relative path of the test to open first. Call it last:
-    the README lists the reports already in ``out``."""
+    the README lists the reports already in ``out``. ``udid``: the device the crawl ran on."""
     from framework.crawler.graph import defect_reports, mermaid_block
 
     defects = defect_records(defect_reports(result, package, graph), fm, rendered)
@@ -319,6 +320,7 @@ def write_kit_docs(
         out=out,
         scaffold_readme=scaffold_readme,
         tests_elsewhere=tests_elsewhere,
+        udid=udid,
     )
     _write(out / "README.md", readme)
     return defects, primary_test(rendered, fm)
@@ -340,9 +342,10 @@ def kit_readme(
     out: Path,
     scaffold_readme: Optional[str] = None,
     tests_elsewhere: bool = False,
+    udid: Optional[str] = None,
 ) -> str:
     """The kit's ``README.md`` for a single-platform crawl. ``defect_tests``: how many defect
-    tests each target holds (see :func:`defect_tests`)."""
+    tests each target holds (see :func:`defect_tests`); ``udid``: the device the crawl ran on."""
     stop = getattr(result, "stop_reason", None)
     found = []
     if stop:
@@ -373,7 +376,7 @@ def kit_readme(
             "",
         ]
     else:
-        lines += _run_section([platform], targets, framework_targets, defect_tests, errors, scaffold_readme)
+        lines += _run_section([platform], targets, framework_targets, defect_tests, errors, scaffold_readme, udid)
     lines += _not_covered_section(coverage, not_generated)
     lines += ["## Interaction graph", "", mermaid, ""]
     lines += _files_section(out)
@@ -488,8 +491,10 @@ def _run_section(
     defect_tests: Dict[str, int],
     errors: Dict[str, str],
     scaffold_readme: Optional[str],
+    udid: Optional[str] = None,
 ) -> List[str]:
-    """Prerequisites, then the exact commands for each written target."""
+    """Prerequisites, then the exact commands for each written target. ``udid``: the device the
+    crawl ran on, if known."""
     if not targets and not errors:
         return ["No tests were generated: the crawl found no screen with a locatable element (see `inventory.md`).", ""]
     lines = ["### Before you run", ""]
@@ -498,6 +503,10 @@ def _run_section(
     if "ios" in platforms:
         lines.append("- iOS: a booted simulator (or device) with the app installed.")
     lines += _appium_lines(platforms, targets, framework_targets)
+    # The JS tests read the device in their wdio.conf.js: a framework project's, or the scaffold's.
+    wdio_conf = [t for t in targets if t in _WDIO_STARTS_APPIUM and (t in framework_targets or scaffold_readme)]
+    if wdio_conf or any(t in _READS_APPIUM_SERVER for t in targets):
+        lines += _device_lines(platforms, udid)
     if len(platforms) > 1:
         lines.append("- `MOBISCOUT_PLATFORM=android` or `MOBISCOUT_PLATFORM=ios` picks the platform the suite runs on.")
     lines.append("")
@@ -543,6 +552,27 @@ def _appium_lines(platforms: Sequence[str], targets: Sequence[str], framework_ta
             f"- `ANDROID_HOME` (or `ANDROID_SDK_ROOT`) set to your Android SDK in the shell that starts "
             f"Appium{shell}: UiAutomator2 cannot reach the device without it."
         )
+    return lines
+
+
+def _device_lines(platforms: Sequence[str], udid: Optional[str]) -> List[str]:
+    """Which device the Appium tests drive, and how to name it (``udid``: the crawl's device)."""
+    ids = {"android": "an `adb devices` serial", "ios": "a simulator/device udid"}
+    unset = {"android": "the one connected Android device", "ios": "the booted iOS simulator"}
+    lines = [
+        f"- The device: `MOBISCOUT_UDID` ({' or '.join(ids[p] for p in platforms if p in ids)}), "
+        "`MOBISCOUT_DEVICE_NAME` and `MOBISCOUT_PLATFORM_VERSION` become the session's `appium:udid`, "
+        "`appium:deviceName` and `appium:platformVersion`, each only when set. With none set, the tests drive "
+        f"{' or '.join(unset[p] for p in platforms if p in unset)}."
+    ]
+    if udid:
+        lines += [
+            "  To run on the device this kit was crawled on:",
+            "",
+            "  ```bash",
+            f"  export MOBISCOUT_UDID={udid}",
+            "  ```",
+        ]
     return lines
 
 
