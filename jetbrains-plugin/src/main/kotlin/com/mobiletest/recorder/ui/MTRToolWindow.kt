@@ -130,9 +130,13 @@ class MTRToolWindow(private val project: Project) : Disposable {
                         if (showErrorOnFail) {
                             // Report the real cause (missing CLI, download failure, health-check
                             // error), not a blanket "check your internet".
-                            val cause = daemonService.lastStartError
-                                ?: "Check your internet connection and try again."
-                            Notifier.error(project, "Couldn't start the engine", cause)
+                            Notifier.error(
+                                project,
+                                "Couldn't start the engine",
+                                daemonService.lastStartError ?: "The engine didn't start.",
+                                Notifier.retryAction { startDaemon(showErrorOnFail = true) },
+                                Notifier.showEngineLogAction(project),
+                            )
                         }
                     }
                 }

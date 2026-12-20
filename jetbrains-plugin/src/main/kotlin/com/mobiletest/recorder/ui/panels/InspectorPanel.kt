@@ -124,7 +124,7 @@ class InspectorPanel(
                 } catch (e: Exception) {
                     // The daemon returns actionable errors here — keep the text instead of a
                     // generic "failed" that hides the real cause.
-                    error = e.message ?: e.toString()
+                    error = Notifier.userMessage(e)
                     null
                 }
 
@@ -187,7 +187,7 @@ class InspectorPanel(
                         ?.call("selector/generate", mapOf("platform" to currentPlatform, "element" to elementParams(e)))
                         ?.getResultOrThrow()
                 } catch (ex: Exception) {
-                    error = ex.message ?: ex.toString()
+                    error = Notifier.userMessage(ex)
                     null
                 }
 
