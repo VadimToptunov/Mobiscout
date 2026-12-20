@@ -726,15 +726,72 @@ def _re_rendering(app: dict) -> dict:
     return app
 
 
-@pytest.mark.parametrize("flavour", ["pytest", "pytest_bdd", "behave"])
-def test_kit_survives_a_screen_that_re_renders_under_it(tmp_path, flavour):
+# Every Python kit the product ships: the POM suites (pytest, pytest-bdd, behave share one
+# BasePage) and the flat --style flat ones (python_pytest, python_pytest_bdd).
+_PY_KITS = ["pom", "pom_pytest_bdd", "pom_behave", "flat", "flat_bdd"]
+
+
+def _run_python_kit(result: CrawlResult, tmp: Path, kit: str, app: dict):
+    """Emit ``kit`` for ``result`` and run it against ``app``; returns the completed process
+    and what the fake made go stale during the run (kit_fake_conftest ``stale_once``)."""
+    if kit in ("pom_pytest_bdd", "pom_behave"):
+        flavour = kit[len("pom_") :]
+        pytest.importorskip("behave" if flavour == "behave" else "pytest_bdd")
+        path = _emit_python_bdd_kit(result, tmp, flavour)
+        proc = _run_python_bdd(path, app, flavour)
+    else:
+        if kit == "flat_bdd":
+            pytest.importorskip("pytest_bdd")
+        path = {"pom": _emit_pom_kit, "flat": _emit_kit, "flat_bdd": _emit_bdd_kit}[kit](result, tmp)
+        proc = _run_pytest(path, app, verbose=True)
+    log = path / "_fake_app.json.stale.log"
+    return proc, log.read_text(encoding="utf-8") if log.exists() else ""
+
+
+@pytest.mark.parametrize("kit", _PY_KITS)
+def test_kit_survives_a_screen_that_re_renders_under_it(tmp_path, kit):
     # Live on an iOS simulator: a tap re-rendered the screen, so has_x() found the element
     # and then is_displayed() hit "stale element reference" — red on an element in plain
-    # view. The base page must find it afresh and retry, not fail.
-    if flavour != "pytest":
-        pytest.importorskip("behave" if flavour == "behave" else "pytest_bdd")
+    # view. The kit must find it afresh and retry, not fail.
     result = _shared_chrome()
-    kit = _emit_pom_kit(result, tmp_path) if flavour == "pytest" else _emit_python_bdd_kit(result, tmp_path, flavour)
-    app = _re_rendering(_fake_app(result, "com.x"))
-    proc = _run_pytest(kit, app, verbose=True) if flavour == "pytest" else _run_python_bdd(kit, app, flavour)
-    assert proc.returncode == 0, f"{flavour} kit failed on a re-rendering app:\n{proc.stdout}\n{proc.stderr}"
+    proc, fired = _run_python_kit(result, tmp_path, kit, _re_rendering(_fake_app(result, "com.x")))
+    assert proc.returncode == 0, f"{kit} kit failed on a re-rendering app:\n{proc.stdout}\n{proc.stderr}"
+    assert fired, "nothing went stale: the test proves nothing"
+
+
+@pytest.mark.parametrize("kit", _PY_KITS)
+@pytest.mark.parametrize("action", ["click", "send_keys"])
+def test_a_stale_tap_or_type_is_retried_on_its_own(tmp_path, kit, action):
+    # Only the tap (or only the typing) meets the stale reference — a visibility check that
+    # runs first cannot use the stale error up and hide a tap/type that does not retry.
+    result = _shared_chrome() if action == "click" else _shop()
+    screen, target = ("home", "signin") if action == "click" else ("login", "email")
+    owned = _owned(result.screens[screen], "com.x")
+    index = next(i for i, e in enumerate(owned) if e.resource_id.endswith(f"/{target}"))
+    app = _fake_app(result, "com.x")
+    app["stale_once"] = [[by, value, action] for by, value in _element_chain(result, screen, index)]
+    proc, fired = _run_python_kit(result, tmp_path, kit, app)
+    assert fired.startswith(action), f"the {action} never met the stale reference: {fired!r}\n{proc.stdout}"
+    if kit == "flat_bdd" and action == "send_keys":
+        # The flat pytest-bdd kit has no step for typing an EMPTY value (`I enter "" into`), so
+        # its empty-input scenario fails on a healthy app too — judge the scenario that types.
+        assert "StaleElementReference" not in proc.stdout, proc.stdout
+        assert re.search(r"invalid_data_is_rejected\S* PASSED", proc.stdout), proc.stdout
+        return
+    assert proc.returncode == 0, f"{kit} kit failed on a stale {action}:\n{proc.stdout}\n{proc.stderr}"
+
+
+@pytest.mark.parametrize("kit", _PY_KITS)
+def test_a_stale_element_reached_by_scrolling_is_still_retried(tmp_path, kit):
+    # Finding a below-the-fold element takes the whole wait before the scroll that reveals
+    # it — and recycled list cells are just the ones still re-rendering. A retry window that
+    # opened before the find was already shut by the time the element went stale.
+    result = _shared_chrome()
+    app = _fake_app(result, "com.x")
+    hidden = set(_element_chain(result, "home", -1))  # the Sign-in button, below the fold
+    app["screens"][0] = [loc for loc in app["screens"][0] if tuple(loc) not in hidden]
+    app["reveals"] = [[0, by, value] for by, value in hidden]
+    app["stale_once"] = [[by, value] for by, value in hidden]
+    proc, fired = _run_python_kit(result, tmp_path, kit, app)
+    assert proc.returncode == 0, f"{kit} kit failed on a stale below-fold element:\n{proc.stdout}\n{proc.stderr}"
+    assert fired, "nothing went stale: the test proves nothing"

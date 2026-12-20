@@ -70,16 +70,18 @@ abstract class BasePage(protected val driver: AppiumDriver) {
 
     /**
      * [action] applied to the element. A screen that re-renders between finding the element and
-     * acting on it leaves a stale reference: find it afresh and retry, until TIMEOUT runs out —
-     * then the stale error stands.
+     * acting on it leaves a stale reference: find it afresh and retry for up to TIMEOUT
+     * from the first stale error — then the stale error stands.
      */
     private fun <T> onElement(name: String, action: (WebElement) -> T): T {
-        val deadline = System.nanoTime() + TIMEOUT.toNanos()
+        var deadline: Long? = null // opens at the first stale error: finding it may already have taken TIMEOUT
         while (true) {
             try {
                 return action(find(name))
             } catch (e: StaleElementReferenceException) {
-                if (System.nanoTime() > deadline) throw e
+                val now = System.nanoTime()
+                val until = deadline ?: (now + TIMEOUT.toNanos()).also { deadline = it }
+                if (now > until) throw e
             }
         }
     }

@@ -100,19 +100,19 @@ public abstract class BasePage({{ driver }} driver)
 
     /// <summary>
     /// <paramref name="action"/> applied to the element. A screen that re-renders between finding the
-    /// element and acting on it leaves a stale reference: find it afresh and retry, until the timeout
-    /// runs out — then the stale error stands.
+    /// element and acting on it leaves a stale reference: find it afresh and retry for up to
+    /// the timeout from the first stale error — then the stale error stands.
     /// </summary>
     private T OnElement<T>(string name, Func<IWebElement, T> action)
     {
-        var deadline = DateTime.UtcNow + Timeout;
+        DateTime? deadline = null; // opens at the first stale error: finding it may already have taken the timeout
         while (true)
         {
             try
             {
                 return action(Find(name));
             }
-            catch (StaleElementReferenceException) when (DateTime.UtcNow <= deadline)
+            catch (StaleElementReferenceException) when (DateTime.UtcNow <= (deadline ??= DateTime.UtcNow + Timeout))
             {
                 // the screen re-rendered under the reference — find the element afresh
             }

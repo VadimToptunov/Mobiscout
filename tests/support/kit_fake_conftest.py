@@ -10,13 +10,20 @@ The model is derived from the CrawlResult independently of the emitter, so a cod
 (asserting an element on a screen the flow never reached, e.g. a missing auth/scroll step)
 surfaces as a real NoSuchElementException failure.
 
+Time is virtual: a wait that times out moves ``time.monotonic()`` on by its whole timeout, so a
+kit's deadlines meet the time its waits would really take while the run stays instant.
+
 Model JSON: {"start": int, "screens": [[[by, value], ...], ...],
              "transitions": [[from_idx, by, value, to_idx], ...],
              "reveals": [[screen_idx, by, value], ...],  # revealed only after a scroll
              "crashes": [[screen_idx, by, value], ...],  # tapping it kills the app
              "back_works": bool,  # false: Back does nothing (a broken back stack)
-             "stale_once": [[by, value], ...],  # a re-rendering element: the first action on
-                                                # it in a session fails stale; a re-find works
+             "stale_once": [[by, value(, action)], ...],  # a re-rendering element: the first
+                                                # action on it in a session (or the first
+                                                # `action`: click, send_keys, clear,
+                                                # is_displayed, is_enabled, text) fails stale; a
+                                                # re-find works. Each one fired is logged to
+                                                # $MOBISCOUT_FAKE_APP.stale.log
              "session_killers": [[screen_idx, by, value], ...]}  # tapping it kills the SESSION
                                                                 # (an Appium/driver crash): every
                                                                 # command fails until a new one opens
@@ -25,7 +32,18 @@ Model JSON: {"start": int, "screens": [[[by, value], ...], ...],
 import json
 import os
 import sys
+import time
 import types
+
+_real_monotonic = time.monotonic
+_waited = [0.0]  # virtual seconds the kit's timed-out waits have taken
+
+
+def _monotonic():
+    return _real_monotonic() + _waited[0]
+
+
+time.monotonic = _monotonic
 
 
 # --- exceptions -------------------------------------------------------------
@@ -80,27 +98,27 @@ class _Element:
 
     def click(self):
         self._driver._check()
-        self._driver._go_stale(self._by, self._value)
+        self._driver._go_stale(self._by, self._value, "click")
         self._driver._apply_transition(self._by, self._value)
 
     def send_keys(self, *args, **_k):
-        self._driver._go_stale(self._by, self._value)
+        self._driver._go_stale(self._by, self._value, "send_keys")
         self._driver._typed[(self._by, self._value)] = str(args[0]) if args else ""
 
     def clear(self):
-        self._driver._go_stale(self._by, self._value)
+        self._driver._go_stale(self._by, self._value, "clear")
 
     def is_displayed(self):
-        self._driver._go_stale(self._by, self._value)
+        self._driver._go_stale(self._by, self._value, "is_displayed")
         return True
 
     def is_enabled(self):
-        self._driver._go_stale(self._by, self._value)
+        self._driver._go_stale(self._by, self._value, "is_enabled")
         return True
 
     @property
     def text(self):
-        self._driver._go_stale(self._by, self._value)
+        self._driver._go_stale(self._by, self._value, "text")
         return ""
 
 
@@ -120,7 +138,7 @@ class _Driver:
         self._start = model.get("start", 0)
         self._revealed = set()  # (screen, by, value) unlocked by a scroll
         self._typed = {}  # (by, value) -> text, to model input validation
-        self._stale_once = {tuple(loc) for loc in model.get("stale_once", [])}
+        self._stale_once = [tuple(entry) for entry in model.get("stale_once", [])]
         self.current = self._start
 
     # navigation
@@ -140,11 +158,14 @@ class _Driver:
         if self._dead:
             raise WebDriverException("invalid session id: the session is gone")
 
-    def _go_stale(self, by, value):
-        """The first action on a re-rendering element finds the reference expired."""
-        if (by, value) in self._stale_once:
-            self._stale_once.discard((by, value))
-            raise StaleElementReferenceException(f"{by}={value} has expired from the internal cache")
+    def _go_stale(self, by, value, action):
+        """The first action (of that kind) on a re-rendering element finds the reference expired."""
+        for entry in self._stale_once:
+            if entry[:2] == (by, value) and entry[2:] in ((), (action,)):
+                self._stale_once.remove(entry)
+                with open(os.environ["MOBISCOUT_FAKE_APP"] + ".stale.log", "a", encoding="utf-8") as log:
+                    log.write(f"{action} {by}={value}\n")
+                raise StaleElementReferenceException(f"{by}={value} has expired from the internal cache")
 
     def _apply_transition(self, by, value):
         if (self.current, by, value) in self._killers:
@@ -214,6 +235,7 @@ class _Driver:
 class _WebDriverWait:
     def __init__(self, driver, timeout=0, poll_frequency=0.0, *_a, **_k):
         self._driver = driver
+        self._timeout = timeout
 
     def until(self, method, message=""):
         last = None
@@ -225,6 +247,7 @@ class _WebDriverWait:
                 continue
             if value:
                 return value
+        _waited[0] += float(self._timeout)  # a wait that gives up has waited its whole timeout
         raise TimeoutException(message or (str(last) if last else "condition not met"))
 
 

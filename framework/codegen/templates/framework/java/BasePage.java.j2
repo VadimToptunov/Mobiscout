@@ -109,16 +109,19 @@ public abstract class BasePage {
 
     /**
      * {@code action} applied to the element. A screen that re-renders between finding the element
-     * and acting on it leaves a stale reference: find it afresh and retry, until TIMEOUT runs out —
-     * then the stale error stands.
+     * and acting on it leaves a stale reference: find it afresh and retry for up to TIMEOUT
+     * from the first stale error — then the stale error stands.
      */
     private <T> T onElement(String name, Function<WebElement, T> action) {
-        long deadline = System.nanoTime() + TIMEOUT.toNanos();
+        Long deadline = null; // opens at the first stale error: finding it may already have taken TIMEOUT
         while (true) {
             try {
                 return action.apply(find(name));
             } catch (StaleElementReferenceException e) {
-                if (System.nanoTime() > deadline) {
+                long now = System.nanoTime();
+                if (deadline == null) {
+                    deadline = now + TIMEOUT.toNanos();
+                } else if (now > deadline) {
                     throw e;
                 }
             }

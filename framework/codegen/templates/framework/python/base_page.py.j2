@@ -107,14 +107,17 @@ class BasePage:
 
     def _on_element(self, name, action):
         """``action`` applied to the element. A screen that re-renders between finding the
-        element and acting on it leaves a stale reference: find it afresh and retry, until
-        TIMEOUT runs out — then the stale error stands."""
-        deadline = time.monotonic() + self.TIMEOUT
+        element and acting on it leaves a stale reference: find it afresh and retry for up
+        to TIMEOUT from the first stale error — then the stale error stands."""
+        deadline = None  # opens at the first stale error: finding it may already have taken TIMEOUT
         while True:
             try:
                 return action(self._find(name))
             except StaleElementReferenceException:
-                if time.monotonic() > deadline:
+                now = time.monotonic()
+                if deadline is None:
+                    deadline = now + self.TIMEOUT
+                elif now > deadline:
                     raise
 
     def _is_visible(self, name):

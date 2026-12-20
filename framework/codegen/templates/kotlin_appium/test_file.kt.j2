@@ -22,6 +22,7 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.openqa.selenium.By
 import org.openqa.selenium.NoSuchElementException
+import org.openqa.selenium.StaleElementReferenceException
 import org.openqa.selenium.TimeoutException
 import org.openqa.selenium.WebElement
 import org.openqa.selenium.support.ui.WebDriverWait
@@ -119,6 +120,24 @@ class {{ class_name }} {
         throw NoSuchElementException("No locator matched within ${TIMEOUT.seconds}s + $SCROLL_TRIES scrolls (primary + ${fallbacks.size} fallbacks)")
     }
 
+    /**
+     * [action] applied to the element. A screen that re-renders between finding the element and
+     * acting on it leaves a stale reference: find it afresh and retry for up to TIMEOUT
+     * from the first stale error — then the stale error stands.
+     */
+    private fun <T> onElement(primary: By, fallbacks: Array<By>, action: (WebElement) -> T): T {
+        var deadline: Long? = null // opens at the first stale error: finding it may already have taken TIMEOUT
+        while (true) {
+            try {
+                return action(find(primary, fallbacks))
+            } catch (e: StaleElementReferenceException) {
+                val now = System.nanoTime()
+                val until = deadline ?: (now + TIMEOUT.toNanos()).also { deadline = it }
+                if (now > until) throw e
+            }
+        }
+    }
+
     // A generic loading indicator (no app-specific knowledge) — used by settle().
     private val BUSY_XPATH: String = {% if model.platform.value == "ios" %}"//XCUIElementTypeActivityIndicator"{% else %}"//android.widget.ProgressBar"{% endif %}
 
@@ -157,9 +176,9 @@ class {{ class_name }} {
 {% if step.action.value == "launch" %}
         driver.activateApp({{ model.app_package | kotlin_str }})
 {% elif step.action.value == "tap" %}
-        find({{ step.selector | by_expr }}, {{ step.selector | by_array }}).click()
+        onElement({{ step.selector | by_expr }}, {{ step.selector | by_array }}) { it.click() }
 {% elif step.action.value == "type" %}
-        find({{ step.selector | by_expr }}, {{ step.selector | by_array }}).sendKeys({{ step.text | kotlin_str }})
+        onElement({{ step.selector | by_expr }}, {{ step.selector | by_array }}) { it.sendKeys({{ step.text | kotlin_str }}) }
 {% elif step.action.value == "swipe" %}
 {% if model.platform.value == "ios" %}
         driver.executeScript("mobile: swipe", mapOf<String, Any>("direction" to {{ (step.direction or "up") | kotlin_str }}))
@@ -202,11 +221,11 @@ class {{ class_name }} {
         WebDriverWait(driver, Duration.ofSeconds({{ step.timeout | int or 5 }})).until { d -> d.findElements(By.xpath("//*")).isNotEmpty() }
 {% elif step.action.value == "assert" %}
 {% if step.assertion.value == "visible" %}
-        Assertions.assertTrue(find({{ step.selector | by_expr }}, {{ step.selector | by_array }}).isDisplayed)
+        Assertions.assertTrue(onElement({{ step.selector | by_expr }}, {{ step.selector | by_array }}) { it.isDisplayed })
 {% elif step.assertion.value == "text_equals" %}
-        Assertions.assertEquals({{ step.expected | kotlin_str }}, find({{ step.selector | by_expr }}, {{ step.selector | by_array }}).text)
+        Assertions.assertEquals({{ step.expected | kotlin_str }}, onElement({{ step.selector | by_expr }}, {{ step.selector | by_array }}) { it.text })
 {% elif step.assertion.value == "enabled" %}
-        Assertions.assertTrue(find({{ step.selector | by_expr }}, {{ step.selector | by_array }}).isEnabled)
+        Assertions.assertTrue(onElement({{ step.selector | by_expr }}, {{ step.selector | by_array }}) { it.isEnabled })
 {% endif %}
 {% endif %}
 {% if step.action.value in ("tap", "type", "swipe", "back", "long_press", "deep_link", "press_key") %}
