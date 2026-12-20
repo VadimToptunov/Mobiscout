@@ -396,6 +396,22 @@ class AppCrawler:
         tap them — that is what caused random apps to launch."""
         return element.package in ("", self.app_package)
 
+    def _read_the_app(self, screen: CrawlScreen) -> bool:
+        """Did the device hand back the app's screen? Every screen of the app carries at least
+        its own window's root. A dump with no element of the app — a null root, an empty tree,
+        or only the status bar and other system UI while the app is in front — is the device
+        failing to read the app (it stalled or timed out), not a screen of the app. A screen
+        of the app with nothing on it to tap or read is still a screen (see note_empty_screens).
+
+        A system gate a configured waypoint matches is an answer too: Android's BiometricPrompt
+        is a SystemUI window over the app's still-resumed activity, so its dump holds only
+        com.android.systemui nodes — and _pass_gates must still see it to pass the gate."""
+        if any(self._own(e) for e in screen.elements):
+            return True
+        from framework.crawler.waypoints import matches
+
+        return bool(screen.elements) and any(matches(wp, screen) for wp in self.waypoints)
+
     def _on_app(self) -> bool:
         return self.driver.current_package() == self.app_package
 
@@ -487,7 +503,7 @@ class AppCrawler:
         screen = parse_screen(self.driver.page_source())
         refresh = getattr(self.driver, "refresh", None)
         attempts = 0
-        while (not screen.fingerprint or not screen.elements) and attempts < tries and callable(refresh):
+        while not self._read_the_app(screen) and attempts < tries and callable(refresh):
             attempts += 1
             try:
                 screen = parse_screen(refresh())
@@ -884,7 +900,7 @@ class AppCrawler:
                 self._recover()
                 continue
             section = parse_screen(self.driver.page_source())
-            if not section.fingerprint:
+            if not self._read_the_app(section):
                 result.note_gap("unreadable_screen", _control_name(tab), home.fingerprint)
                 continue
             result.transitions.append(Transition(home.fingerprint, tab, section.fingerprint))
@@ -1289,9 +1305,10 @@ class AppCrawler:
             # or half-built tree right after a transition) rather than dropping the
             # screen on the first empty read.
             new_screen = self._read_content_screen()
-            if not new_screen.fingerprint:
-                # The device returned nothing for the screen this opened: nothing on it, or
-                # behind it, was explored.
+            if not self._read_the_app(new_screen):
+                # The device returned nothing of the app for the screen this opened (it
+                # stalled: a null root, a timeout, only system UI): no screen, no transition,
+                # and nothing on it or behind it was explored.
                 result.note_gap("unreadable_screen", _control_name(element), current_fp)
                 continue
             self._relaunched = False  # the crawl stands on a screen it has just read
@@ -1317,7 +1334,7 @@ class AppCrawler:
             # passed again, not written off as "already seen".
             if self._pass_gates(new_screen):
                 behind = self._read_content_screen()
-                if behind.fingerprint and behind.fingerprint != new_screen.fingerprint:
+                if self._read_the_app(behind) and behind.fingerprint != new_screen.fingerprint:
                     # Record the crossing as a synthetic gate edge (kind="gate"), labelled
                     # with a control on the GATE screen — not `element`, which is the parent
                     # control that led *into* the gate. kind="gate" is what stops codegen

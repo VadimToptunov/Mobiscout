@@ -124,9 +124,11 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
     from framework.crawler.invariants import check_invariants, invariants_markdown
 
     returns = [*result.back_returns, *result.returns_by_dismiss]  # the ways back the crawl saw
-    _write(out / "invariants.md", invariants_markdown(graph, returns))
+    # Screens with a tap the device did not answer: their way forward is unknown, not missing.
+    unanswered = {fp for gap in result.not_explored if gap.reason == "unreadable_screen" for fp in gap.where}
+    _write(out / "invariants.md", invariants_markdown(graph, returns, unanswered))
     _write(out / "defects.md", findings_markdown(result, package))
-    invariant_count = len(check_invariants(graph, returns))
+    invariant_count = len(check_invariants(graph, returns, unanswered))
 
     model = build_test_model(
         result,
