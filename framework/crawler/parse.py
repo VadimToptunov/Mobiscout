@@ -83,10 +83,17 @@ def _labelled_descendant(node: ET.Element) -> "Optional[ET.Element]":
 def _parse_android(root: ET.Element) -> List[CrawlElement]:
     by_node: Dict[int, CrawlElement] = {}
     elements: List[CrawlElement] = []
+    # Each node's parent, and each kept node's index in ``elements`` — so an element can
+    # name its nearest kept ancestor (a node without bounds is skipped over).
+    parent_of = {id(child): node for node in root.iter() for child in node}
+    index_of: Dict[int, int] = {}
     for node in root.iter():
         bounds = _parse_bounds(node.get("bounds", ""))
         if bounds is None:
             continue
+        ancestor = parent_of.get(id(node))
+        while ancestor is not None and id(ancestor) not in index_of:
+            ancestor = parent_of.get(id(ancestor))
         element = CrawlElement(
             resource_id=node.get("resource-id", ""),
             text=node.get("text", ""),
@@ -100,8 +107,10 @@ def _parse_android(root: ET.Element) -> List[CrawlElement]:
             checkable=node.get("checkable") == "true",
             password=node.get("password") == "true",
             enabled=node.get("enabled") != "false",
+            parent=index_of[id(ancestor)] if ancestor is not None else -1,
         )
         by_node[id(node)] = element
+        index_of[id(node)] = len(elements)
         elements.append(element)
 
     # Compose: hand each anonymous clickable's role to the child that carries its caption,
@@ -198,7 +207,7 @@ def _parse_ios(root: ET.Element) -> List[CrawlElement]:
     # via `package`.
     primary = _primary_app(root)
 
-    def _walk(node: ET.Element, package: str) -> None:
+    def _walk(node: ET.Element, package: str, parent: int) -> None:
         itype = node.get("type") or node.tag
         if itype.endswith("Application"):
             name = node.get("name", "")
@@ -206,11 +215,14 @@ def _parse_ios(root: ET.Element) -> List[CrawlElement]:
             package = "" if is_own else (name or "system")
         element = _ios_element(node, package)
         if element is not None:
+            element.parent = parent
+            parent = len(elements)
             elements.append(element)
+        # A dropped node (invisible, unpositioned) passes its kept ancestor on to its children.
         for child in node:
-            _walk(child, package)
+            _walk(child, package, parent)
 
-    _walk(root, "")
+    _walk(root, "", -1)
     return elements
 
 

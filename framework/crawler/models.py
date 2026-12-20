@@ -54,6 +54,10 @@ class CrawlElement:
     checkable: bool = False
     password: bool = False
     enabled: bool = True
+    # Index of the nearest kept ancestor in the same snapshot's element list, or -1 for a
+    # top-level node (and for Route B / WebView screens, which are flat). Not part of the
+    # fingerprint: it records structure for later grouping, it does not change identity.
+    parent: int = -1
 
     @property
     def center(self) -> Tuple[int, int]:
@@ -66,6 +70,19 @@ class CrawlElement:
 
 
 @dataclass
+class ExtraState:
+    """Another snapshot of the same screen (same fingerprint): what a scroll revealed
+    (``scroll``), or the form after a rejected invalid submit (``probe``)."""
+
+    kind: str  # "scroll" | "probe"
+    elements: List[CrawlElement]
+
+
+# At most this many extra snapshots are kept per screen.
+MAX_EXTRA_STATES = 4
+
+
+@dataclass
 class CrawlScreen:
     """A discovered screen: its structural fingerprint and elements."""
 
@@ -73,6 +90,8 @@ class CrawlScreen:
     elements: List[CrawlElement]
     platform: str = "android"  # android | ios
     toolkit: str = "native"  # native | flutter | hybrid (webview)
+    # Further snapshots of this screen beyond ``elements`` (see ExtraState), in capture order.
+    extra_states: List[ExtraState] = field(default_factory=list)
 
     @property
     def hybrid(self) -> bool:
