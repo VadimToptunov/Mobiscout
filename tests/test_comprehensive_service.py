@@ -33,6 +33,7 @@ def stub_analyzers(monkeypatch, tmp_path):
     sast_result = SimpleNamespace(
         findings=[_sev("critical"), _sev("high"), _sev("low")],
         vulnerabilities=[1, 2],
+        files_scanned=4,
         to_dict=lambda: {"kind": "sast"},
     )
     runtime_result = SimpleNamespace(
@@ -43,9 +44,11 @@ def stub_analyzers(monkeypatch, tmp_path):
         hook_detection=_protection(False),
         ssl_pinning=_protection(False),
         obfuscation=_protection(False),
+        not_analysed=None,
         to_dict=lambda: {"kind": "runtime"},
     )
     supply_result = SimpleNamespace(
+        dependencies=["flask", "requests"],
         vulnerabilities=[SimpleNamespace(severity="critical"), SimpleNamespace(severity="high")],
         to_dict=lambda: {"kind": "supply"},
     )
@@ -56,10 +59,16 @@ def stub_analyzers(monkeypatch, tmp_path):
 
     monkeypatch.setattr(svc, "Decompiler", lambda: SimpleNamespace(decompile=lambda *a, **k: decompile_result))
     monkeypatch.setattr(svc, "SASTAnalyzer", lambda: SimpleNamespace(analyze=lambda p: sast_result))
-    monkeypatch.setattr(svc, "RuntimeProtectionAnalyzer", lambda: SimpleNamespace(analyze=lambda *a: runtime_result))
+    runtime_calls = []
+
+    def _runtime_analyze(path, platform):
+        runtime_calls.append(path)
+        return runtime_result
+
+    monkeypatch.setattr(svc, "RuntimeProtectionAnalyzer", lambda: SimpleNamespace(analyze=_runtime_analyze))
     monkeypatch.setattr(svc, "SupplyChainAnalyzer", lambda: SimpleNamespace(analyze=lambda p: supply_result))
     monkeypatch.setattr(svc, "DASTAnalyzer", lambda: SimpleNamespace(analyze=lambda h: dast_result))
-    return tmp_path
+    return SimpleNamespace(sast=sast_result, runtime=runtime_result, supply=supply_result, runtime_calls=runtime_calls)
 
 
 def test_full_scan_tallies_severities_and_scores_runtime(stub_analyzers, tmp_path):
@@ -80,19 +89,22 @@ def test_full_scan_tallies_severities_and_scores_runtime(stub_analyzers, tmp_pat
     assert scan.runtime_score == pytest.approx(2 / 7 * 100)
     assert scan.exit_code == 2  # criticals present
     assert len(steps) == 5  # every step announced for the progress display
-    assert [a[1] for a in scan.analyses] == ["Complete"] * 5
+    assert [a[1] for a in scan.analyses] == [svc.COMPLETE] * 5
+    assert stub_analyzers.runtime_calls == [src]  # runtime protections are read from the source
 
 
 def test_scan_skips_optional_analyses_without_source_or_target(stub_analyzers, tmp_path):
-    # No source_path and no target_host: supply chain and DAST are skipped; SAST
-    # still runs against the decompiled output. Only SAST contributes (1c/1h).
+    # No source_path and no target_host: supply chain and DAST are not analysed, each
+    # with its reason; SAST still runs against the decompiled output. Only SAST
+    # contributes (1c/1h).
     scan = run_comprehensive_scan(tmp_path / "app.apk", "android")
     assert scan.supply_result is None
     assert scan.dast_result is None
-    statuses = {name: status for name, status, _ in scan.analyses}
-    assert statuses["Supply Chain"] == "Skipped"
-    assert statuses["DAST"] == "Skipped"
-    assert statuses["SAST"] == "Complete"
+    rows = {name: (status, detail) for name, status, detail in scan.analyses}
+    assert rows["Supply Chain"] == (svc.NOT_ANALYSED, "no --source-path given")
+    assert rows["DAST"] == (svc.NOT_ANALYSED, "no --target-host given")
+    assert rows["SAST"][0] == svc.COMPLETE
+    assert stub_analyzers.runtime_calls == [tmp_path / "app.apk"]  # no source: the binary is passed on
     assert scan.total_critical == 1 and scan.total_high == 1
     assert scan.exit_code == 2
 
@@ -121,3 +133,88 @@ def test_save_reports_writes_only_the_analyses_that_ran(stub_analyzers, tmp_path
     assert summary["app_name"] == "MyApp"
     assert "Supply Chain" not in summary["analyses_completed"]
     assert "SAST" in summary["analyses_completed"]
+    assert summary["analyses_not_analysed"] == {
+        "Supply Chain": "no --source-path given",
+        "DAST": "no --target-host given",
+    }
+    assert "Not analysed: Supply Chain, DAST" in summary["verdict"]
+
+
+# --------------------------------------------------------------- not analysed (#645 follow-up)
+#
+# A check that did not run used to be reported as run: an APK's runtime row read
+# "Complete, Score: 0%" and drove "MODERATE RISK - Missing runtime protections", a verdict
+# about code that was never read. Now it is "Not analysed" with its reason, has no score,
+# and the verdict comes only from what ran.
+
+
+def _runtime_not_analysed(stub_analyzers):
+    stub_analyzers.runtime.not_analysed = "Not analysed: app.apk is an app binary"
+
+
+def test_runtime_not_analysed_is_reported_and_kept_out_of_score_and_verdict(stub_analyzers, tmp_path):
+    _runtime_not_analysed(stub_analyzers)
+    stub_analyzers.sast.findings = []  # SAST ran and found nothing
+    scan = run_comprehensive_scan(tmp_path / "app.apk", "android")
+
+    status, reason = {n: (s, d) for n, s, d in scan.analyses}["Runtime Protection"]
+    assert status == svc.NOT_ANALYSED
+    assert "app.apk is an app binary" in reason and "--source-path" in reason
+    assert scan.runtime_score is None
+    level, text = scan.verdict
+    assert level == "partial"  # not "moderate": missing protections were never observed
+    assert "MODERATE" not in text and "reasonable security posture" not in text
+    assert "Based on: SAST." in text
+    assert "Not analysed: Runtime Protection, Supply Chain, DAST." in text
+    assert scan.exit_code == 0  # SAST ran clean
+
+    out = tmp_path / "reports"
+    out.mkdir()
+    save_reports(scan, out, "App", "android")
+    summary = json.loads((out / "App_summary.json").read_text(encoding="utf-8"))
+    assert summary["runtime_score"] is None
+    assert "Runtime Protection" in summary["analyses_not_analysed"]
+    assert "Runtime Protection" not in summary["analyses_completed"]
+
+
+def test_an_all_not_analysed_run_gives_no_verdict_and_fails(stub_analyzers, tmp_path):
+    _runtime_not_analysed(stub_analyzers)
+    stub_analyzers.sast.files_scanned = 0  # the decompiled output held nothing SAST can read
+    scan = run_comprehensive_scan(tmp_path / "app.apk", "android")
+
+    assert scan.verdict_basis == []
+    assert [name for name, _ in scan.not_analysed] == ["SAST", "Runtime Protection", "Supply Chain", "DAST"]
+    assert dict(scan.not_analysed)["SAST"].startswith("no analyzable source files in ")
+    assert scan.sast_result is None and scan.total_critical == scan.total_high == 0
+    level, text = scan.verdict
+    assert level == "none"
+    assert text.startswith("No risk verdict: none of SAST, Runtime Protection, Supply Chain, DAST ran")
+    assert scan.exit_code == 1  # nothing checked is not a pass
+
+
+def test_supply_chain_without_dependencies_is_not_analysed(stub_analyzers, tmp_path):
+    stub_analyzers.supply.dependencies = []
+    src = tmp_path / "src"
+    src.mkdir()
+    scan = run_comprehensive_scan(tmp_path / "app.apk", "android", source_path=src)
+    status, reason = {n: (s, d) for n, s, d in scan.analyses}["Supply Chain"]
+    assert status == svc.NOT_ANALYSED and reason.startswith("no dependency manifest")
+    assert scan.supply_result is None
+    assert scan.total_critical == 1 and scan.total_high == 1  # SAST only; the supply stub's findings are not counted
+
+
+def test_reasonable_posture_only_when_every_analysis_ran(stub_analyzers, tmp_path):
+    for name in ("root_detection", "emulator_detection", "debug_detection", "tamper_detection"):
+        setattr(stub_analyzers.runtime, name, _protection(True))  # 4/7 -> 57%
+    stub_analyzers.sast.findings = []
+    stub_analyzers.supply.vulnerabilities = []
+    src = tmp_path / "src"
+    src.mkdir()
+
+    partial = run_comprehensive_scan(tmp_path / "app.apk", "android", source_path=src)  # no DAST host
+    assert partial.verdict[0] == "partial"
+    assert "reasonable security posture" not in partial.verdict[1]
+
+    full = run_comprehensive_scan(tmp_path / "app.apk", "android", source_path=src, target_host="api.example.com")
+    assert full.total_high == 1 and full.verdict[0] == "ok"  # the stub DAST high
+    assert full.verdict[1].startswith("Application has reasonable security posture.")

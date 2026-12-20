@@ -36,6 +36,7 @@ def _not_analysed(app_path: Path) -> RuntimeProtectionResult:
         ssl_pinning=ProtectionStatus(details=note),
         obfuscation=ProtectionStatus(details=note),
         recommendations=[note],
+        not_analysed=note,
     )
 
 
@@ -151,11 +152,23 @@ class RuntimeProtectionAnalyzer:
             has_tamper_detection=full_result.tamper_detection.detected,
             has_ssl_pinning=full_result.ssl_pinning.detected,
             has_obfuscation=full_result.obfuscation.detected,
+            not_analysed=full_result.not_analysed,
         )
 
     def export_html(self, result: RuntimeProtectionResult, output_path: Path) -> None:
         """Export RuntimeProtectionResult to HTML report"""
         output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # A not-analysed result has no score: a "0%" would read as "no protections".
+        if result.not_analysed:
+            score_html = '<div class="score not-analysed">Not analysed</div>'
+        else:
+            band = (
+                "excellent"
+                if result.score >= 80
+                else "good" if result.score >= 60 else "moderate" if result.score >= 40 else "weak"
+            )
+            score_html = f'<div class="score {band}">{result.score:.0f}%</div>'
 
         html = f"""<!DOCTYPE html>
 <html>
@@ -170,12 +183,14 @@ class RuntimeProtectionAnalyzer:
         .score.good {{ color: #17a2b8; }}
         .score.moderate {{ color: #ffc107; }}
         .score.weak {{ color: #dc3545; }}
+        .score.not-analysed {{ color: #6c757d; font-size: 28px; }}
         .protection {{ display: flex; justify-content: space-between; padding: 15px; border: 1px solid #ddd; margin: 10px 0; border-radius: 4px; }}
         .protection.detected {{ border-left: 4px solid #28a745; }}
         .protection.missing {{ border-left: 4px solid #dc3545; background: #fff5f5; }}
         .status {{ font-weight: bold; }}
         .status.detected {{ color: #28a745; }}
         .status.missing {{ color: #dc3545; }}
+        .status.not-analysed {{ color: #6c757d; }}
         .strength {{ color: #666; font-size: 14px; }}
         .recommendations {{ background: #e7f3ff; padding: 15px; border-radius: 4px; margin-top: 20px; }}
         .bypass {{ background: #fff3cd; padding: 10px; margin: 5px 0; border-radius: 4px; }}
@@ -184,9 +199,7 @@ class RuntimeProtectionAnalyzer:
 <body>
     <div class="container">
         <h1>Runtime Protection Analysis</h1>
-        <div class="score {'excellent' if result.score >= 80 else 'good' if result.score >= 60 else 'moderate' if result.score >= 40 else 'weak'}">
-            {result.score:.0f}%
-        </div>
+        {score_html}
 
         <h2>Protection Mechanisms</h2>
 """
@@ -202,8 +215,11 @@ class RuntimeProtectionAnalyzer:
         ]
 
         for name, prot in protections:
-            status_class = "detected" if prot.detected else "missing"
-            status_text = "✓ Detected" if prot.detected else "✗ Missing"
+            if result.not_analysed:
+                status_class, status_text = "not-analysed", "Not analysed"
+            else:
+                status_class = "detected" if prot.detected else "missing"
+                status_text = "✓ Detected" if prot.detected else "✗ Missing"
             html += f"""
         <div class="protection {status_class}">
             <div>

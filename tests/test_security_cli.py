@@ -5,6 +5,8 @@ each command end-to-end through CliRunner over a tmp project so a re-break shows
 up as a non-SystemExit exception.
 """
 
+import json
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -120,6 +122,52 @@ def test_full_scan_exports_each_format(runner, tmp_path, fmt):
     )
     _no_crash(result)
     assert out.exists() and any(out.iterdir())  # a report file was written
+
+
+def _apk(path: Path) -> str:
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("classes.dex", b"dex\n035\x00 Lcom/example/MainActivity; onCreate")
+    return str(path)
+
+
+def test_full_on_an_app_binary_gives_no_verdict(runner, tmp_path):
+    # The source checks used to run over the APK path, read nothing, and report "No
+    # Certificate Pinning" (HIGH) + "No Root Detection" -> "HIGH RISK" for code never read.
+    out = tmp_path / "reports"
+    result = runner.invoke(security, ["full", _apk(tmp_path / "app.apk"), "-p", "android", "-n", "App", "-o", str(out)])
+    _no_crash(result)
+    text = " ".join(result.output.split())
+    assert "No Certificate Pinning" not in text and "RISK" not in text
+    assert "Not analysed:" in text and "app.apk is a file; these checks read a project's source" in text
+    report = json.loads((out / "App_security.json").read_text(encoding="utf-8"))
+    assert report["risk_assessment"]["overall_score"] is None
+    assert report["risk_assessment"]["rating"] == "NOT ANALYSED"
+    assert report["not_analysed"] and report["all_vulnerabilities"] == []
+    # The fake APK cannot be decoded by apktool (or apktool is absent): reported, not passed.
+    assert "Binary analysis (APK): app.apk" in text
+    assert result.exit_code == 1  # nothing checked is not a pass
+
+
+def test_full_without_platform_source_does_not_claim_missing_protections(runner, tmp_path):
+    result = runner.invoke(security, ["full", _project(tmp_path), "-p", "android", "-n", "App"])
+    _no_crash(result)
+    text = " ".join(result.output.split())
+    assert "Certificate pinning: no .java/.kt files under" in text
+    assert "Root/jailbreak detection: no .java/.kt files under" in text
+    assert "LOW RISK" not in text
+    assert "No issues in the checks that ran — not a clean result (based on: Hardcoded secrets" in text
+    assert result.exit_code == 0
+
+
+def test_full_with_source_still_reports_missing_pinning(runner, tmp_path):
+    result = runner.invoke(
+        security, ["full", _project(tmp_path, {"Main.kt": "fun main() = println(1)\n"}), "-p", "android", "-n", "App"]
+    )
+    _no_crash(result)
+    assert "M5: Insecure Communication" in result.output  # No Certificate Pinning, from real source
+    assert "Not analysed" not in result.output
+    assert "HIGH RISK - Action recommended" in result.output
+    assert result.exit_code == 1
 
 
 # A source file with clear findings so the display code paths actually run.

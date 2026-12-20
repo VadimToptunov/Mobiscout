@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from framework.security.advanced.base import (
     OWASPMobileTop10,
@@ -30,9 +30,15 @@ class BinarySecurityAnalyzer:
     - Debugging symbols
     """
 
+    def __init__(self) -> None:
+        # Why the last analyze_* call could not inspect its input (None when it did). Both
+        # methods return an empty list on failure, which alone would read as "no issues".
+        self.last_error: Optional[str] = None
+
     def analyze_android_apk(self, apk_path: Path) -> List[SecurityVulnerability]:
         """Analyze Android APK for binary security issues"""
         vulnerabilities: List[SecurityVulnerability] = []
+        self.last_error = None
 
         # Per-run private temp dir: a shared, world-writable /tmp/apk_analysis
         # invited symlink attacks and let concurrent scans clobber each other.
@@ -49,6 +55,7 @@ class BinarySecurityAnalyzer:
 
             if result.returncode != 0:
                 logger.warning(f"apktool failed: {result.stderr}")
+                self.last_error = "apktool could not decode it"
                 return vulnerabilities
 
             # Check AndroidManifest.xml
@@ -116,10 +123,13 @@ class BinarySecurityAnalyzer:
 
         except subprocess.TimeoutExpired:
             logger.error("APK analysis timed out")
+            self.last_error = "apktool timed out"
         except FileNotFoundError:
             logger.warning("apktool not found, skipping APK analysis")
+            self.last_error = "apktool is not installed"
         except Exception as e:
             logger.error(f"APK analysis failed: {e}")
+            self.last_error = f"APK analysis failed: {e}"
         finally:
             shutil.rmtree(out_dir, ignore_errors=True)
 
@@ -128,6 +138,7 @@ class BinarySecurityAnalyzer:
     def analyze_native_libraries(self, lib_path: Path) -> List[SecurityVulnerability]:
         """Analyze native libraries (.so files) for security features"""
         vulnerabilities: List[SecurityVulnerability] = []
+        self.last_error = None
 
         try:
             # Use readelf to check security features
@@ -177,11 +188,15 @@ class BinarySecurityAnalyzer:
                             references=[],
                         )
                     )
+            else:
+                self.last_error = "readelf could not read it"
 
         except FileNotFoundError:
             logger.warning("readelf not found, skipping native library analysis")
+            self.last_error = "readelf is not installed"
         except Exception as e:
             logger.error(f"Native library analysis failed: {e}")
+            self.last_error = f"native library analysis failed: {e}"
 
         return vulnerabilities
 

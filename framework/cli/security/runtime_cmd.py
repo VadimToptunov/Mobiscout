@@ -79,7 +79,10 @@ def runtime(
     ]
 
     for name, protection in protections:
-        if protection.detected:
+        if result.not_analysed:
+            status = "[yellow]Not analysed[/yellow]"
+            strength = "[dim]-[/dim]"
+        elif protection.detected:
             status = "[green]Detected[/green]"
             strength_color = {"strong": "green", "medium": "yellow", "weak": "red"}.get(protection.strength, "white")
             strength = f"[{strength_color}]{protection.strength.upper()}[/{strength_color}]"
@@ -100,33 +103,40 @@ def runtime(
 
     console.print(protection_table)
 
-    detected_count = sum(1 for _, p in protections if p.detected)
-    score = (detected_count / len(protections)) * 100
-
-    if score >= 80:
-        score_style = "green bold"
-        verdict = "EXCELLENT"
-    elif score >= 60:
-        score_style = "yellow bold"
-        verdict = "GOOD"
-    elif score >= 40:
-        score_style = "yellow"
-        verdict = "MODERATE"
+    if result.not_analysed:
+        # Nothing was read, so there is no score and no verdict: "0% - WEAK" would be a claim
+        # about code that was never analysed. The note is also the one recommendation.
+        console.print(f"\n[bold]Protection Score:[/bold] [yellow]{result.not_analysed}[/yellow]")
+        failed = True
     else:
-        score_style = "red bold"
-        verdict = "WEAK"
+        detected_count = sum(1 for _, p in protections if p.detected)
+        score = (detected_count / len(protections)) * 100
+        failed = score < 40
 
-    console.print(f"\n[bold]Protection Score:[/bold] [{score_style}]{score:.0f}% - {verdict}[/{score_style}]")
+        if score >= 80:
+            score_style = "green bold"
+            verdict = "EXCELLENT"
+        elif score >= 60:
+            score_style = "yellow bold"
+            verdict = "GOOD"
+        elif score >= 40:
+            score_style = "yellow"
+            verdict = "MODERATE"
+        else:
+            score_style = "red bold"
+            verdict = "WEAK"
 
-    if result.recommendations:
-        console.print("\n[bold]Recommendations:[/bold]")
-        for rec in result.recommendations[:5]:
-            console.print(f"  [cyan]•[/cyan] {rec}")
+        console.print(f"\n[bold]Protection Score:[/bold] [{score_style}]{score:.0f}% - {verdict}[/{score_style}]")
 
-    if result.bypass_methods:
-        console.print(f"\n[bold red]Potential Bypass Methods ({len(result.bypass_methods)}):[/bold red]")
-        for bypass in result.bypass_methods[:5]:
-            console.print(f"  [red]•[/red] {bypass.method}: {bypass.description}")
+        if result.recommendations:
+            console.print("\n[bold]Recommendations:[/bold]")
+            for rec in result.recommendations[:5]:
+                console.print(f"  [cyan]•[/cyan] {rec}")
+
+        if result.bypass_methods:
+            console.print(f"\n[bold red]Potential Bypass Methods ({len(result.bypass_methods)}):[/bold red]")
+            for bypass in result.bypass_methods[:5]:
+                console.print(f"  [red]•[/red] {bypass.method}: {bypass.description}")
 
     if output:
         write_report(
@@ -137,9 +147,10 @@ def runtime(
         )
         console.print(f"\n[green]✓[/green] Report saved to {output}")
 
-    # A weak protection score (<40%) is the only failing condition here; map it
-    # onto the shared severity ladder as a single "high" so exit codes stay 0/1.
-    exit_with_severity(0, 1 if score < 40 else 0)
+    # A weak protection score (<40%) fails as a single "high" on the shared severity ladder so
+    # exit codes stay 0/1; a run that analysed nothing also exits 1 (like an empty `security sast`
+    # scan) — never 0, which a CI step would read as "protected".
+    exit_with_severity(0, 1 if failed else 0)
 
 
 @security.command()
@@ -166,6 +177,11 @@ def protections(app_path: Path, platform: str) -> None:
         result = analyzer.quick_check(app_path, platform)
 
     console.print()
+
+    if result.not_analysed:
+        # All flags are False because nothing was read — not because protections are missing.
+        console.print(f"[yellow]{result.not_analysed}[/yellow]")
+        raise SystemExit(1)
 
     checks = [
         ("Root/Jailbreak Detection", result.has_root_detection, "Prevents running on compromised devices"),
