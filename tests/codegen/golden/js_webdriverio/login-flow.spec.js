@@ -109,8 +109,9 @@ function totp(base32Secret, epochSeconds) {
     const key = [];
     let buffer = 0;
     let bits = 0;
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' + '234567';
     for (const c of base32Secret.toUpperCase().replace(/[\s=-]/g, '')) {
-        const v = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.indexOf(c);
+        const v = alphabet.indexOf(c);
         if (v < 0) {
             throw new Error('The one-time-code secret is not base32.');
         }

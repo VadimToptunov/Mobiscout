@@ -70,7 +70,7 @@ private fun totp(base32Secret: String, epochSeconds: Long): String {
     var bits = 0
     for (c in base32Secret.uppercase(java.util.Locale.ROOT)) {
         if (c.isWhitespace() || c == '=' || c == '-') continue
-        val v = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c)
+        val v = ("ABCDEFGHIJKLMNOPQRSTUVWXYZ" + "234567").indexOf(c)
         require(v >= 0) { "The one-time-code secret is not base32." }
         buffer = ((buffer shl 5) or v) and 0xFFFF
         bits += 5

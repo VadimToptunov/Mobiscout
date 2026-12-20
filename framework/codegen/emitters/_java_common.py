@@ -75,7 +75,7 @@ private static String totp(String base32Secret, long epochSeconds) {
         if (Character.isWhitespace(c) || c == '=' || c == '-') {
             continue;
         }
-        int v = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c);
+        int v = ("ABCDEFGHIJKLMNOPQRSTUVWXYZ" + "234567").indexOf(c);
         if (v < 0) {
             throw new IllegalArgumentException("The one-time-code secret is not base32.");
         }

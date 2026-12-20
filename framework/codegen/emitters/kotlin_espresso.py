@@ -28,7 +28,7 @@ from framework.codegen.emitters._espresso_common import activity_class, activity
 from framework.codegen.emitters._kotlin_common import TOTP_CODE, kotlin_str
 from framework.codegen.emitters._naming import camel, pascal
 from framework.codegen.emitters.base import Emitter
-from framework.codegen.ir import ActionType, AssertionType, TestCase, TestModel
+from framework.codegen.ir import ActionType, AssertionType, Step, TestCase, TestModel
 from framework.codegen.targets import Target, register
 from framework.core.engine import Language
 
@@ -43,6 +43,32 @@ def _hinted_field(hints: List[str]) -> str:
         for matcher in ("withResourceName", "withContentDescription", "withHint")
     )
     return f"allOf(isAssignableFrom(EditText::class.java), anyOf({named}))"
+
+
+def _typed_value(step: Step) -> str:
+    """The Kotlin expression a TYPE step types: a one-time code, a credential, or the literal."""
+    if step.otp:
+        return f"oneTimeCode({kotlin_str(step.env)})"
+    if step.env:
+        return f"credential({kotlin_str(step.env)})"
+    return kotlin_str(step.text)
+
+
+def _element_action(step: Step) -> str:
+    """One Espresso statement for a tap, type, long press or scroll-to on an element."""
+    a = step.action
+    matcher = matcher_expr(step.selector)
+    if matcher is None and step.hints:
+        matcher = _hinted_field(step.hints)
+    if matcher is None:
+        return f"// SKIPPED — Espresso has no XPath locator for this {a.value}"
+    if a is ActionType.TAP:
+        return f"onView({matcher}).perform(click())"
+    if a is ActionType.LONG_PRESS:
+        return f"onView({matcher}).perform(longClick())"
+    if a is ActionType.SCROLL_TO:
+        return f"onView({matcher}).perform(scrollTo())"
+    return f"onView({matcher}).perform(typeText({_typed_value(step)}), closeSoftKeyboard())"
 
 
 def _render_case(case: TestCase) -> List[str]:
@@ -67,25 +93,7 @@ def _render_case(case: TestCase) -> List[str]:
         elif a is ActionType.WAIT:
             lines.append("// (Espresso auto-synchronizes with the UI thread; explicit wait omitted)")
         elif a in (ActionType.TAP, ActionType.TYPE, ActionType.LONG_PRESS, ActionType.SCROLL_TO):
-            matcher = matcher_expr(step.selector)
-            if matcher is None and step.hints:
-                matcher = _hinted_field(step.hints)
-            if matcher is None:
-                lines.append(f"// SKIPPED — Espresso has no XPath locator for this {a.value}")
-            elif a is ActionType.TAP:
-                lines.append(f"onView({matcher}).perform(click())")
-            elif a is ActionType.LONG_PRESS:
-                lines.append(f"onView({matcher}).perform(longClick())")
-            elif a is ActionType.SCROLL_TO:
-                lines.append(f"onView({matcher}).perform(scrollTo())")
-            else:
-                if step.otp:
-                    value = f"oneTimeCode({kotlin_str(step.env)})"
-                elif step.env:
-                    value = f"credential({kotlin_str(step.env)})"
-                else:
-                    value = kotlin_str(step.text)
-                lines.append(f"onView({matcher}).perform(typeText({value}), closeSoftKeyboard())")
+            lines.append(_element_action(step))
         elif a is ActionType.PRESS_KEY:
             # Espresso drives views, not the device: pressBack() is the only key it
             # exposes. Anything else needs UiAutomator, so say so instead of
