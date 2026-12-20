@@ -22,6 +22,7 @@ from framework.security.advanced_security import (
     SecureCodingAnalyzer,
     RiskLevel,
 )
+from framework.security.coverage import files_under, split_by_reads
 from framework.cli.security.base import (
     security,
     console,
@@ -29,6 +30,8 @@ from framework.cli.security.base import (
     get_risk_style,
     create_progress_context,
     print_not_analysed,
+    print_unread,
+    exit_without_findings,
 )
 
 
@@ -57,12 +60,12 @@ def secrets(source_path: Path, output: Optional[Path], format: str) -> None:
 
     with create_progress_context() as progress:
         task = progress.add_task("Scanning for secrets...", total=None)
+        files_read, unread = split_by_reads(files_under(source_path), scanner.reads)
         findings = scanner.scan_directory(source_path)
         progress.update(task, completed=True)
 
     if not findings:
-        console.print("[green]✓[/green] No hardcoded secrets found!")
-        raise SystemExit(0)
+        exit_without_findings("No hardcoded secrets found", files_read, unread, source_path, "secrets-scan")
 
     console.print(f"\n[red]Found {len(findings)} potential secret(s)[/red]\n")
 
@@ -84,6 +87,7 @@ def secrets(source_path: Path, output: Optional[Path], format: str) -> None:
 
     if len(findings) > 20:
         console.print(f"[dim]... and {len(findings) - 20} more findings[/dim]")
+    print_unread(unread, "secrets-scan")
 
     if output:
         # HardcodedSecretsScanner has no SARIF exporter; findings are written as JSON.
@@ -217,11 +221,13 @@ def privacy(source_path: Path, regulation: str, output: Optional[Path]) -> None:
     checker = PrivacyComplianceChecker()
 
     with console.status("[cyan]Analyzing privacy compliance..."):
+        files_read, unread = split_by_reads(files_under(source_path), lambda p: checker.reads(p, source_path))
         findings = checker.check_pii_logging(source_path) + checker.check_tracking_sdks(source_path)
 
     if not findings:
-        console.print(f"[green]✓[/green] No {regulation.upper()} compliance issues found!")
-        raise SystemExit(0)
+        exit_without_findings(
+            f"No {regulation.upper()} compliance issues found", files_read, unread, source_path, "privacy"
+        )
 
     console.print(f"\n[yellow]Found {len(findings)} privacy issue(s)[/yellow]\n")
 
@@ -233,6 +239,7 @@ def privacy(source_path: Path, regulation: str, output: Optional[Path]) -> None:
         console.print(f"  {finding.description}")
         console.print(f"  [cyan]Recommendation:[/cyan] {finding.remediation}")
         console.print()
+    print_unread(unread, "privacy")
 
     if output:
         data = [f.to_dict() for f in findings]
@@ -304,11 +311,11 @@ def code(source_path: Path, language: str, output: Optional[Path]) -> None:
     analyzer = SecureCodingAnalyzer()
 
     with console.status("[cyan]Analyzing code security..."):
+        files_read, unread = split_by_reads(files_under(source_path), analyzer.reads)
         findings = analyzer.analyze(source_path)
 
     if not findings:
-        console.print("[green]✓[/green] No secure coding issues found!")
-        raise SystemExit(0)
+        exit_without_findings("No secure coding issues found", files_read, unread, source_path, "secure-coding")
 
     by_category: Dict[str, List[Any]] = {}
     for finding in findings:
@@ -329,6 +336,7 @@ def code(source_path: Path, language: str, output: Optional[Path]) -> None:
 
         if len(cat_findings) > 5:
             console.print(f"    [dim]... and {len(cat_findings) - 5} more[/dim]")
+    print_unread(unread, "secure-coding")
 
     if output:
         data = [f.to_dict() for f in findings]

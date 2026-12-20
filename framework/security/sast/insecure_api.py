@@ -24,6 +24,7 @@ _JVM = frozenset({".java", ".kt"})
 _APPLE = frozenset({".swift", ".m", ".h"})
 _XML = frozenset({".xml"})
 _PLIST = frozenset({".plist"})
+_DART = frozenset({".dart"})
 
 # TLS validation that accepts everything (Java/Kotlin). Naming a TrustManager/HostnameVerifier
 # type is not a finding: TrustManagerFactory is how correct pinning code is written. These match
@@ -85,6 +86,23 @@ _TRUST_ALL = (
         "HostnameVerifier accepts every hostname",
     ),
 )
+
+
+# Dart (dart:io): a bad-certificate callback that returns true accepts every certificate —
+# `client.badCertificateCallback = (cert, host, port) => true`, `{ return true; }`, or
+# SecureSocket's `onBadCertificate: (_) => true`. A callback that decides (`=> host == ...`) is not.
+_DART_TRUST_ALL = (
+    (
+        re.compile(
+            r"\b(?:badCertificateCallback|onBadCertificate)\s*[=:]\s*\([^)]*\)\s*"
+            r"(?:=>\s*true\b|\{" + _COMMENTS + r"\s*return\s+true\s*;?" + _COMMENTS + r"\s*\})",
+            re.S,
+        ),
+        "Bad-certificate callback",
+        "Bad-certificate callback returns true: every server certificate is accepted",
+    ),
+)
+_TRUST_ALL_BY_SUFFIX = {**{s: _TRUST_ALL for s in _JVM}, **{s: _DART_TRUST_ALL for s in _DART}}
 
 
 class InsecureAPIAnalyzer:
@@ -206,12 +224,14 @@ class InsecureAPIAnalyzer:
 
     @staticmethod
     def _trust_all(file_path: str, content: str) -> Dict[int, List[SASTFinding]]:
-        """Trust-all TLS overrides in a Java/Kotlin file, by line (see ``_TRUST_ALL``)."""
+        """Trust-all TLS overrides in a Java/Kotlin or Dart file, by line (see ``_TRUST_ALL``,
+        ``_DART_TRUST_ALL``)."""
         out: Dict[int, List[SASTFinding]] = {}
-        if Path(file_path).suffix.lower() not in _JVM:
+        rules = _TRUST_ALL_BY_SUFFIX.get(Path(file_path).suffix.lower(), ())
+        if not rules:
             return out
         lines = content.splitlines()
-        for rx, name, desc in _TRUST_ALL:
+        for rx, name, desc in rules:
             for m in rx.finditer(content):
                 if rx is _CHECK_SERVER_TRUSTED and m.group().endswith("{") and not _does_nothing(content, m.end() - 1):
                     continue

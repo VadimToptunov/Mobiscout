@@ -77,6 +77,17 @@ class CryptoAnalyzer:
     # ``key:`` alternative also matched every Swift/ObjC ``forKey: "..."`` argument label
     # (UserDefaults / NSCoder / KVC) — a storage key name, not a cryptographic key.
     KEY_CONFIRM = {0: re.compile(r"(?<!for)" + KEY_PATTERNS[0], re.IGNORECASE)}
+    # Dart: a bare ``key:`` named argument names a widget or controller
+    # (``YoutubePlayerController(key: 'youtube-player')``), and a value holding ``$`` interpolation
+    # (``'$resourceId$suffix'``) is built at run time — neither is key material.
+    DART_KEY_CONFIRM = {
+        0: re.compile(
+            r"(?<!for)(?!(?<![\w$])key\s*:)"
+            r'["\']?(?:aes|des|rsa|hmac)?[_-]?(?:key|secret|password)["\']?\s*[=:]\s*["\'][^"\'$]{8,}["\']',
+            re.IGNORECASE,
+        ),
+        1: re.compile(r'(?:private|secret|encryption)[_-]?key\s*=\s*["\'][^"\'$]+["\']', re.IGNORECASE),
+    }
 
     # Regex rules as ordered pattern STRINGS, so the whole scan runs through ONE batched
     # native.scan_lines call (RegexSet — one pass, files in parallel) instead of a re.search
@@ -103,6 +114,7 @@ class CryptoAnalyzer:
         in line order — so the batched path yields exactly the same findings as ``analyze``."""
         _pats, meta = self._rules()
         n_algo = len(meta)
+        key_confirm = self.DART_KEY_CONFIRM if file_path.lower().endswith(".dart") else self.KEY_CONFIRM
         findings: List[SASTFinding] = []
         for i, line in enumerate(content.splitlines(), 1):
             line_hits = hits.get(i, ())
@@ -149,7 +161,7 @@ class CryptoAnalyzer:
 
             # Hardcoded keys (regex rules, indices after the algo rules).
             for ki in range(len(self.KEY_PATTERNS)):
-                confirm = self.KEY_CONFIRM.get(ki)
+                confirm = key_confirm.get(ki)
                 if (n_algo + ki) in line_hits and (confirm is None or confirm.search(line)):
                     findings.append(self._hardcoded_key(file_path, i, line))
         return findings

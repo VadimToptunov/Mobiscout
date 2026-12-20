@@ -188,8 +188,9 @@ ADVANCED_SECRET_SPECS: List[Tuple[str, str, str, float]] = [
         "CRITICAL",
         3.0,
     ),
-    # Passwords
-    ("Password in Code", r'(?:password|passwd|pwd)["\'\s:=]+["\'][^"\']{8,}["\']', "HIGH", 3.0),
+    # Passwords. The value is one string literal: it never spans a line break (otherwise the
+    # text between two literals, `'password '),\n  TextSpan(text: '`, read as the value).
+    ("Password in Code", r'(?:password|passwd|pwd)["\'\s:=]+["\'][^"\'\n]{8,}["\']', "HIGH", 3.0),
     # JWT
     ("JWT Token", JWT, "MEDIUM", 4.0),
     # Mobile-specific

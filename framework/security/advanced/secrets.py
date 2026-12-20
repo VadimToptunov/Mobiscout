@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import ClassVar, List, Optional
 
 from framework.security import patterns
+from framework.security.coverage import files_under
 from framework.security.advanced.base import (
     OWASPMobileTop10,
     RiskLevel,
@@ -31,6 +32,10 @@ _PUBLIC_KEY_REMEDIATION = (
 # Labelled patterns (`password = "..."`) whose value may be a setting NAME: a preference-key
 # constant (`PASSWORD_KEY = "user_password_pref"`) is reported at low, "possible".
 _NAMEABLE = {"Password in Code", "Generic Secret", "Generic API Key"}
+# A Flutter localization file (.arb) maps message ids to UI text: in `"loginPassword": "Contraseña"`
+# the value is the label of a password field. The one labelled pattern whose value is free text is
+# not applied there; key formats (AKIA..., AIza..., sk_live_...) still are.
+_UI_TEXT_SUFFIX, _FREE_TEXT_PATTERN = ".arb", "Password in Code"
 
 
 class HardcodedSecretsScanner:
@@ -41,12 +46,17 @@ class HardcodedSecretsScanner:
     using pattern matching, entropy analysis, and context validation.
     """
 
-    # File suffixes scan_directory reads by default.
+    # File suffixes scan_directory reads by default (plus dotenv files, see ``reads``). ``.kts``
+    # is a Gradle Kotlin build script (build.gradle.kts); ``.arb`` a Flutter localization file.
     SCAN_EXTENSIONS: ClassVar[List[str]] = [
         ".py",
         ".java",
         ".kt",
+        ".kts",
         ".swift",
+        ".dart",
+        ".arb",
+        ".html",
         ".m",
         ".h",
         ".js",
@@ -123,6 +133,8 @@ class HardcodedSecretsScanner:
 
                 # Check for false positives
                 if self.is_false_positive(matched_text, context):
+                    continue
+                if pattern.name == _FREE_TEXT_PATTERN and filename.endswith(_UI_TEXT_SUFFIX):
                     continue
                 # A Google API key is reported once, by its own spec: a generic label pattern
                 # (`MAPS_API_KEY = "AIza..."`) matching the same key would report it again, at high.
@@ -214,18 +226,20 @@ class HardcodedSecretsScanner:
             logger.warning(f"Could not scan {file_path}: {e}")
             return []
 
+    def reads(self, path: Path) -> bool:
+        """Whether ``scan_directory`` reads ``path``: a ``SCAN_EXTENSIONS`` suffix, or a dotenv
+        file (``.env``, ``.env.local`` — whose ``Path.suffix`` is empty or not ``.env``)."""
+        return path.suffix in self.SCAN_EXTENSIONS or path.name == ".env" or path.name.startswith(".env.")
+
     def reads_any(self, directory: Path) -> bool:
         """Whether ``scan_directory`` would read at least one file under ``directory``."""
-        return any(p.is_file() and p.suffix in self.SCAN_EXTENSIONS for p in directory.rglob("*"))
+        return any(self.reads(p) for p in files_under(directory))
 
     def scan_directory(self, directory: Path, extensions: Optional[List[str]] = None) -> List[SecurityVulnerability]:
-        """Scan directory recursively for hardcoded secrets"""
-        if extensions is None:
-            extensions = self.SCAN_EXTENSIONS
-
+        """Scan ``directory`` recursively (or the one file it names) for hardcoded secrets."""
         vulnerabilities = []
-        for file_path in directory.rglob("*"):
-            if file_path.is_file() and file_path.suffix in extensions:
+        for file_path in files_under(directory):
+            if file_path.suffix in extensions if extensions is not None else self.reads(file_path):
                 vulnerabilities.extend(self.scan_file(file_path))
 
         return vulnerabilities
