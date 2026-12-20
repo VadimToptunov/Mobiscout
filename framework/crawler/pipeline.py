@@ -594,6 +594,7 @@ def _crawl(config: Dict[str, Any], driver: Any = None, cancel: Optional[threadin
             # that still skipped the controls they explicitly opted into.
             allow_destructive=bool(config.get("allow_destructive")),
             should_stop=cancel.is_set if cancel is not None else None,
+            relaunch_on_start=bool(config.get("process_args")),
         ).crawl()
         # Extra entry way: seed the graph from deeplinks the UI walk can't reach.
         return _seed_deeplinks(config, driver, result, waypoints, cancel)
@@ -632,6 +633,7 @@ def _ios_crashes(config: Dict[str, Any], since: float) -> "List[tuple[str, bytes
             / "DiagnosticReports"
         )
     cutoff = since - 5.0  # the report lands a beat after the crash
+    package = config.get("package")
     out: "List[tuple[str, bytes]]" = []
     for root in roots:
         if not root.is_dir():
@@ -639,23 +641,63 @@ def _ios_crashes(config: Dict[str, Any], since: float) -> "List[tuple[str, bytes
         try:
             for f in root.glob(f"{app}-*.ips"):
                 if f.is_file() and f.stat().st_mtime >= cutoff:
-                    out.append((f.name, f.read_bytes()))
+                    data = f.read_bytes()
+                    bundle = _ips_bundle(data)
+                    if package and bundle and bundle != package:
+                        continue  # another app whose executable has the same name
+                    out.append((f.name, data))
         except OSError:
             continue
     return out
 
 
+def _ips_bundle(data: bytes) -> Optional[str]:
+    """The bundle id an ``.ips`` report names in its one-line JSON header, or None."""
+    import json
+
+    try:
+        header = json.loads(data.split(b"\n", 1)[0])
+    except ValueError:
+        return None
+    bundle = header.get("bundleID") if isinstance(header, dict) else None
+    return bundle if isinstance(bundle, str) else None
+
+
+# A ``logcat -v time`` line, "12-20 14:13:00.114 E/AndroidRuntime( 8264): ...": its PID.
+_LOGCAT_PID = re.compile(r"^\d\d-\d\d \d\d:\d\d:\d\d\.\d+ [VDIWEFA]/[^(]*\(\s*(\d+)\):")
+
+
+def _app_crash_logs(text: str, package: str) -> Dict[str, List[str]]:
+    """The crash buffer's lines by PID, kept only for the processes of the app.
+
+    The buffer holds every process's fatal exception, not just the app's: on a busy
+    emulator the uiautomator dump tool's own ("Timeout while connecting UiAutomation")
+    land there too, and kept whole they read as "the app crashed". A Java crash names
+    its process in a ``Process: <name>, PID: <pid>`` line; a native one (NDK, Flutter,
+    Hermes) is a tombstone, logged under crash_dump's PID, that names it as
+    ``Cmdline: <name>`` and ``>>> <name> <<<``. The app's processes are the package and
+    its ``<package>:<suffix>`` ones."""
+    by_pid: Dict[str, List[str]] = {}
+    for line in text.splitlines():
+        match = _LOGCAT_PID.match(line)
+        if match:
+            by_pid.setdefault(match.group(1), []).append(line)
+    name = rf"{re.escape(package)}(?::[^,\s<]+)?"
+    own = re.compile(rf"\bProcess: {name}, PID: |\bCmdline: {name}\s*$|>>> {name} <<<")
+    return {pid: lines for pid, lines in by_pid.items() if any(own.search(line) for line in lines)}
+
+
 def _android_crashes(config: Dict[str, Any], since: float) -> "List[tuple[str, bytes]]":
-    """Android crashes for the app from logcat's dedicated crash buffer, limited to
-    the crawl window. Returns a single aggregated ``<package>-logcat-crash.txt`` when
-    a fatal exception for the app was logged, else nothing."""
+    """Android crashes of the app from logcat's dedicated crash buffer, limited to the
+    crawl window: one ``<package>-logcat-crash-<pid>.txt`` per crashed app process,
+    nothing when only other processes crashed."""
     import subprocess
     import time
 
     serial = config.get("udid") or config.get("serial")
     package = config.get("package")
-    if not serial:
-        return []
+    if not serial or not package:
+        return []  # no device to ask, or no telling whose crash it is
     since_arg = time.strftime("%m-%d %H:%M:%S.000", time.localtime(since))
     try:
         r = subprocess.run(
@@ -666,15 +708,11 @@ def _android_crashes(config: Dict[str, Any], since: float) -> "List[tuple[str, b
         )
     except (subprocess.SubprocessError, OSError):
         return []
-    text = r.stdout
-    if not text.strip() or "FATAL EXCEPTION" not in text:
-        return []
-    # Keep it if the app is implicated (or when we can't tell, keep it — the crash
-    # buffer only holds crashes anyway).
-    if package and package not in text and "beginning of crash" not in text:
-        return []
-    name = f"{(package or 'app').replace('/', '_')}-logcat-crash.txt"
-    return [(name, text.encode("utf-8"))]
+    stem = package.replace("/", "_")
+    return [
+        (f"{stem}-logcat-crash-{pid}.txt", ("\n".join(lines) + "\n").encode("utf-8"))
+        for pid, lines in _app_crash_logs(r.stdout, package).items()
+    ]
 
 
 def _collect_crashes(config: Dict[str, Any], since: float) -> "List[tuple[str, bytes]]":

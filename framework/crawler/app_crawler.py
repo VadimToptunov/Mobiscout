@@ -196,9 +196,16 @@ class AppCrawler:
         max_seconds: float = 0.0,
         max_novelty_gap: int = 25,
         should_stop: Optional[Callable[[], bool]] = None,
+        relaunch_on_start: bool = False,
     ) -> None:
         self.driver = driver
         self.app_package = app_package
+        # The caller configured launch args (intent extras that skip a gate, a test mode):
+        # they only reach a FRESH start, so a crawl begun with the app already open would
+        # silently explore it without them. Restart it once, through the driver's
+        # ``relaunch`` (which carries the args), before the first read. Off for seed crawls,
+        # whose deeplinked screen a restart would throw away.
+        self.relaunch_on_start = relaunch_on_start
         self.max_steps = max_steps
         self.max_depth = max_depth
         # External stop request (the IDE's Cancel, via the daemon's kit/cancel). Polled at
@@ -701,6 +708,10 @@ class AppCrawler:
         # the crawl before its first device action — the budget checks come later.
         if self._cancelled(result):
             return
+        relaunch = getattr(self.driver, "relaunch", None)
+        if self.relaunch_on_start and callable(relaunch):
+            logger.info("restarting %s so it starts with the configured launch args", self.app_package)
+            relaunch(self.app_package)
         # Only crawl if we actually start on the app under test — recover first from
         # any launch-time drift or blocking dialog (capricious devices are common).
         if not self._on_app():
