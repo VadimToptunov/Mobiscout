@@ -27,6 +27,7 @@ import pytest
 from framework.codegen import get_emitter
 from framework.codegen.emitters._python_common import by_value
 from framework.crawler.app_crawler import CrawlElement, CrawlResult, CrawlScreen
+from framework.crawler.locator_check import resolve
 from framework.crawler.page_kit import build_framework_kit
 from framework.crawler.to_codegen import _owned, build_test_model, selector_for
 
@@ -99,11 +100,19 @@ def _fake_app(result: CrawlResult, package: str) -> dict:
         if from_fp not in idx or to_fp not in idx:
             continue
         owned = _owned(result.screens[from_fp], package)
-        sel = selector_for(element, owned, result.screens[from_fp].platform)
+        platform = result.screens[from_fp].platform
+        sel = selector_for(element, owned, platform)
         if sel is None:
             continue
-        # However the kit located the control, tapping it does the same thing.
-        for by, value in _chain(sel, result.screens[from_fp].platform):
+        # However the kit located the control, tapping it does the same thing — but a
+        # locator taps the FIRST element it matches (UiSelector text, XPath, a shared id),
+        # so a tier that lands on a sibling first (a keypad's shared `key` id hits "1")
+        # does not carry this element's transition. Unchecked forms keep it, as before.
+        for tier in [sel, *sel.fallbacks]:
+            hits = resolve(tier, owned, platform)
+            if hits and hits[0] != element:
+                continue
+            by, value = _runtime_locator(tier, platform)
             transitions.append([idx[from_fp], by, value, idx[to_fp]])
     return {"start": 0, "screens": screens, "transitions": transitions}
 
@@ -547,6 +556,34 @@ def test_pom_negative_case_fails_when_the_next_screen_shares_the_title_id(tmp_pa
     ), f"an app that accepts invalid input must fail the POM negative case:\n{proc.stdout}"
 
 
+def _keypad() -> CrawlResult:
+    """A passcode keypad whose keys all share one resource-id; only "5" unlocks. A tap by
+    the bare shared id lands on the first key ("1") and goes nowhere."""
+    keys = [_el("android.widget.Button", k, rid="key") for k in "1234567890"]
+    for i, key in enumerate(keys):
+        key.bounds = (i * 50, 100, i * 50 + 50, 150)
+    passcode = CrawlScreen(
+        "passcode", [_el("android.widget.TextView", "Enter passcode", clk=False), *keys], platform="android"
+    )
+    home = CrawlScreen(
+        "home",
+        [_el("android.widget.TextView", "Welcome", clk=False), _el("android.widget.Button", "Logout", rid="logout")],
+        platform="android",
+    )
+    res = CrawlResult(screens={"passcode": passcode, "home": home})
+    res.transitions = [("passcode", keys[4], "home")]
+    return res
+
+
+@pytest.mark.parametrize("style", ["flat", "pom"])
+def test_kit_taps_the_right_key_of_a_shared_id_keypad(tmp_path, style):
+    result = _keypad()
+    kit = _emit_kit(result, tmp_path) if style == "flat" else _emit_pom_kit(result, tmp_path)
+    proc = _run_pytest(kit, _fake_app(result, "com.x"), verbose=True)
+    assert proc.returncode == 0, f"the kit did not tap key 5:\n{proc.stdout}\n{proc.stderr}"
+    assert re.search(r"(welcome|home)\S*\s+PASSED", proc.stdout, re.I), proc.stdout
+
+
 def test_pom_conftest_reads_the_appium_server_env_var():
     # Every other target honours MOBISCOUT_APPIUM_SERVER and the README written into the
     # same directory documents it; a hard-coded localhost cannot reach the remote hub or
@@ -717,3 +754,81 @@ def test_without_the_health_check_the_dead_session_would_fail_everything_after_i
     app["session_killers"] = [[0, by, value] for by, value in _element_chain(result, "home", -1)]
     out = _run_pytest(kit, app, verbose=True).stdout
     assert not any("home" in ln and " PASSED" in ln for ln in out.splitlines()), out
+
+
+def _re_rendering(app: dict) -> dict:
+    """The app with every element re-rendering under the kit: the first action on each in a
+    session — a visibility check, a tap, a read, typing — finds the reference expired."""
+    app["stale_once"] = sorted({tuple(loc) for screen in app["screens"] for loc in screen})
+    return app
+
+
+# Every Python kit the product ships: the POM suites (pytest, pytest-bdd, behave share one
+# BasePage) and the flat --style flat ones (python_pytest, python_pytest_bdd).
+_PY_KITS = ["pom", "pom_pytest_bdd", "pom_behave", "flat", "flat_bdd"]
+
+
+def _run_python_kit(result: CrawlResult, tmp: Path, kit: str, app: dict):
+    """Emit ``kit`` for ``result`` and run it against ``app``; returns the completed process
+    and what the fake made go stale during the run (kit_fake_conftest ``stale_once``)."""
+    if kit in ("pom_pytest_bdd", "pom_behave"):
+        flavour = kit[len("pom_") :]
+        pytest.importorskip("behave" if flavour == "behave" else "pytest_bdd")
+        path = _emit_python_bdd_kit(result, tmp, flavour)
+        proc = _run_python_bdd(path, app, flavour)
+    else:
+        if kit == "flat_bdd":
+            pytest.importorskip("pytest_bdd")
+        path = {"pom": _emit_pom_kit, "flat": _emit_kit, "flat_bdd": _emit_bdd_kit}[kit](result, tmp)
+        proc = _run_pytest(path, app, verbose=True)
+    log = path / "_fake_app.json.stale.log"
+    return proc, log.read_text(encoding="utf-8") if log.exists() else ""
+
+
+@pytest.mark.parametrize("kit", _PY_KITS)
+def test_kit_survives_a_screen_that_re_renders_under_it(tmp_path, kit):
+    # Live on an iOS simulator: a tap re-rendered the screen, so has_x() found the element
+    # and then is_displayed() hit "stale element reference" — red on an element in plain
+    # view. The kit must find it afresh and retry, not fail.
+    result = _shared_chrome()
+    proc, fired = _run_python_kit(result, tmp_path, kit, _re_rendering(_fake_app(result, "com.x")))
+    assert proc.returncode == 0, f"{kit} kit failed on a re-rendering app:\n{proc.stdout}\n{proc.stderr}"
+    assert fired, "nothing went stale: the test proves nothing"
+
+
+@pytest.mark.parametrize("kit", _PY_KITS)
+@pytest.mark.parametrize("action", ["click", "send_keys"])
+def test_a_stale_tap_or_type_is_retried_on_its_own(tmp_path, kit, action):
+    # Only the tap (or only the typing) meets the stale reference — a visibility check that
+    # runs first cannot use the stale error up and hide a tap/type that does not retry.
+    result = _shared_chrome() if action == "click" else _shop()
+    screen, target = ("home", "signin") if action == "click" else ("login", "email")
+    owned = _owned(result.screens[screen], "com.x")
+    index = next(i for i, e in enumerate(owned) if e.resource_id.endswith(f"/{target}"))
+    app = _fake_app(result, "com.x")
+    app["stale_once"] = [[by, value, action] for by, value in _element_chain(result, screen, index)]
+    proc, fired = _run_python_kit(result, tmp_path, kit, app)
+    assert fired.startswith(action), f"the {action} never met the stale reference: {fired!r}\n{proc.stdout}"
+    if kit == "flat_bdd" and action == "send_keys":
+        # The flat pytest-bdd kit has no step for typing an EMPTY value (`I enter "" into`), so
+        # its empty-input scenario fails on a healthy app too — judge the scenario that types.
+        assert "StaleElementReference" not in proc.stdout, proc.stdout
+        assert re.search(r"invalid_data_is_rejected\S* PASSED", proc.stdout), proc.stdout
+        return
+    assert proc.returncode == 0, f"{kit} kit failed on a stale {action}:\n{proc.stdout}\n{proc.stderr}"
+
+
+@pytest.mark.parametrize("kit", _PY_KITS)
+def test_a_stale_element_reached_by_scrolling_is_still_retried(tmp_path, kit):
+    # Finding a below-the-fold element takes the whole wait before the scroll that reveals
+    # it — and recycled list cells are just the ones still re-rendering. A retry window that
+    # opened before the find was already shut by the time the element went stale.
+    result = _shared_chrome()
+    app = _fake_app(result, "com.x")
+    hidden = set(_element_chain(result, "home", -1))  # the Sign-in button, below the fold
+    app["screens"][0] = [loc for loc in app["screens"][0] if tuple(loc) not in hidden]
+    app["reveals"] = [[0, by, value] for by, value in hidden]
+    app["stale_once"] = [[by, value] for by, value in hidden]
+    proc, fired = _run_python_kit(result, tmp_path, kit, app)
+    assert proc.returncode == 0, f"{kit} kit failed on a stale below-fold element:\n{proc.stdout}\n{proc.stderr}"
+    assert fired, "nothing went stale: the test proves nothing"

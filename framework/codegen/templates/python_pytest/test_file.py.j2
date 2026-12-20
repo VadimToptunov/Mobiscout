@@ -27,6 +27,7 @@ import os
 {% if model.platform.value == "ios" %}
 import subprocess
 {% endif %}
+import time
 
 import pytest
 from appium import webdriver
@@ -36,7 +37,12 @@ from appium.options.ios import XCUITestOptions
 from appium.options.android import UiAutomator2Options
 {% endif %}
 from appium.webdriver.common.appiumby import AppiumBy
-from selenium.common.exceptions import NoSuchElementException, TimeoutException, WebDriverException
+from selenium.common.exceptions import (
+    NoSuchElementException,
+    StaleElementReferenceException,
+    TimeoutException,
+    WebDriverException,
+)
 from selenium.webdriver.support.ui import WebDriverWait
 
 # Condition-based wait budget (seconds). We poll for the element instead of a
@@ -147,6 +153,22 @@ def _find(driver, primary, fallbacks, timeout=_TIMEOUT):
         f"None of the locators matched within {timeout}s + {_SCROLL_TRIES} scrolls "
         f"(primary + {len(fallbacks)} fallbacks): {by}={value}"
     )
+
+
+def _on_element(driver, primary, fallbacks, action):
+    """``action`` applied to the element. A screen that re-renders between finding the
+    element and acting on it leaves a stale reference: find it afresh and retry for up
+    to _TIMEOUT from the first stale error — then the stale error stands."""
+    deadline = None  # opens at the first stale error: finding it may already have taken _TIMEOUT
+    while True:
+        try:
+            return action(_find(driver, primary, fallbacks))
+        except StaleElementReferenceException:
+            now = time.monotonic()
+            if deadline is None:
+                deadline = now + _TIMEOUT
+            elif now > deadline:
+                raise
 
 
 {% if test_data %}
@@ -313,9 +335,9 @@ def test_{{ case.name }}(driver):
 {% if step.action.value == "launch" %}
     driver.activate_app({{ model.app_package | py_str }})
 {% elif step.action.value == "tap" %}
-    _find(driver, {{ step.selector | by_value }}, [{% for fb in step.selector.fallbacks %}{{ fb | by_value }}{% if not loop.last %}, {% endif %}{% endfor %}]).click()
+    _on_element(driver, {{ step.selector | by_value }}, [{% for fb in step.selector.fallbacks %}{{ fb | by_value }}{% if not loop.last %}, {% endif %}{% endfor %}], lambda e: e.click())
 {% elif step.action.value == "type" %}
-    _find(driver, {{ step.selector | by_value }}, [{% for fb in step.selector.fallbacks %}{{ fb | by_value }}{% if not loop.last %}, {% endif %}{% endfor %}]).send_keys(TEST_DATA[{{ step | data_key | py_str }}])
+    _on_element(driver, {{ step.selector | by_value }}, [{% for fb in step.selector.fallbacks %}{{ fb | by_value }}{% if not loop.last %}, {% endif %}{% endfor %}], lambda e: e.send_keys(TEST_DATA[{{ step | data_key | py_str }}]))
 {% elif step.action.value == "swipe" %}
 {% if model.platform.value == "ios" %}
     driver.execute_script("mobile: swipe", {"direction": {{ (step.direction or "up") | py_str }}})
@@ -361,11 +383,11 @@ def test_{{ case.name }}(driver):
     WebDriverWait(driver, {{ step.timeout or 5 }}).until(lambda d: d.find_elements(AppiumBy.XPATH, "//*"))
 {% elif step.action.value == "assert" %}
 {% if step.assertion.value == "visible" %}
-    assert _find(driver, {{ step.selector | by_value }}, [{% for fb in step.selector.fallbacks %}{{ fb | by_value }}{% if not loop.last %}, {% endif %}{% endfor %}]).is_displayed()
+    assert _on_element(driver, {{ step.selector | by_value }}, [{% for fb in step.selector.fallbacks %}{{ fb | by_value }}{% if not loop.last %}, {% endif %}{% endfor %}], lambda e: e.is_displayed())
 {% elif step.assertion.value == "text_equals" %}
-    assert _find(driver, {{ step.selector | by_value }}, [{% for fb in step.selector.fallbacks %}{{ fb | by_value }}{% if not loop.last %}, {% endif %}{% endfor %}]).text == {{ step.expected | py_str }}
+    assert _on_element(driver, {{ step.selector | by_value }}, [{% for fb in step.selector.fallbacks %}{{ fb | by_value }}{% if not loop.last %}, {% endif %}{% endfor %}], lambda e: e.text) == {{ step.expected | py_str }}
 {% elif step.assertion.value == "enabled" %}
-    assert _find(driver, {{ step.selector | by_value }}, [{% for fb in step.selector.fallbacks %}{{ fb | by_value }}{% if not loop.last %}, {% endif %}{% endfor %}]).is_enabled()
+    assert _on_element(driver, {{ step.selector | by_value }}, [{% for fb in step.selector.fallbacks %}{{ fb | by_value }}{% if not loop.last %}, {% endif %}{% endfor %}], lambda e: e.is_enabled())
 {% endif %}
 {% endif %}
 {% if step.action.value in ("tap", "type", "swipe", "back", "long_press", "deep_link", "press_key") %}

@@ -9,12 +9,18 @@ DO NOT EDIT BY HAND — regenerate from the recorded flow instead.
 
 import json
 import os
+import time
 
 import pytest
 from appium import webdriver
 from appium.options.android import UiAutomator2Options
 from appium.webdriver.common.appiumby import AppiumBy
-from selenium.common.exceptions import NoSuchElementException, TimeoutException, WebDriverException
+from selenium.common.exceptions import (
+    NoSuchElementException,
+    StaleElementReferenceException,
+    TimeoutException,
+    WebDriverException,
+)
 from selenium.webdriver.support.ui import WebDriverWait
 
 # Condition-based wait budget (seconds). We poll for the element instead of a
@@ -115,6 +121,22 @@ def _find(driver, primary, fallbacks, timeout=_TIMEOUT):
         f"None of the locators matched within {timeout}s + {_SCROLL_TRIES} scrolls "
         f"(primary + {len(fallbacks)} fallbacks): {by}={value}"
     )
+
+
+def _on_element(driver, primary, fallbacks, action):
+    """``action`` applied to the element. A screen that re-renders between finding the
+    element and acting on it leaves a stale reference: find it afresh and retry for up
+    to _TIMEOUT from the first stale error — then the stale error stands."""
+    deadline = None  # opens at the first stale error: finding it may already have taken _TIMEOUT
+    while True:
+        try:
+            return action(_find(driver, primary, fallbacks))
+        except StaleElementReferenceException:
+            now = time.monotonic()
+            if deadline is None:
+                deadline = now + _TIMEOUT
+            elif now > deadline:
+                raise
 
 
 # Test input data, kept out of the test body so it changes in one place (and can be
@@ -221,17 +243,17 @@ def test_login(driver):
     # Open app
     driver.activate_app("com.example.flutterapp")
     # Enter email
-    _find(driver, (AppiumBy.FLUTTER_INTEGRATION_KEY, "email_field"), [(AppiumBy.FLUTTER_INTEGRATION_SEMANTICS_LABEL, "Email")]).send_keys(TEST_DATA["email_field"])
+    _on_element(driver, (AppiumBy.FLUTTER_INTEGRATION_KEY, "email_field"), [(AppiumBy.FLUTTER_INTEGRATION_SEMANTICS_LABEL, "Email")], lambda e: e.send_keys(TEST_DATA["email_field"]))
     _settle(driver)
     # Tap login
-    _find(driver, (AppiumBy.FLUTTER_INTEGRATION_SEMANTICS_LABEL, "Log in"), [(AppiumBy.FLUTTER_INTEGRATION_TEXT, "Log in")]).click()
+    _on_element(driver, (AppiumBy.FLUTTER_INTEGRATION_SEMANTICS_LABEL, "Log in"), [(AppiumBy.FLUTTER_INTEGRATION_TEXT, "Log in")], lambda e: e.click())
     _settle(driver)
     # Wait for home
     # Condition-based: wait for the screen to render rather than sleeping a fixed time.
     WebDriverWait(driver, 3).until(lambda d: d.find_elements(AppiumBy.XPATH, "//*"))
     # Open the menu
-    _find(driver, (AppiumBy.FLUTTER_INTEGRATION_TYPE, "IconButton"), []).click()
+    _on_element(driver, (AppiumBy.FLUTTER_INTEGRATION_TYPE, "IconButton"), [], lambda e: e.click())
     _settle(driver)
     # Welcome message shown
-    assert _find(driver, (AppiumBy.FLUTTER_INTEGRATION_TEXT, "Welcome"), []).is_displayed()
+    assert _on_element(driver, (AppiumBy.FLUTTER_INTEGRATION_TEXT, "Welcome"), [], lambda e: e.is_displayed())
 

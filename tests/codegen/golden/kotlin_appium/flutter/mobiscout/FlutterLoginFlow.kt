@@ -15,6 +15,7 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.openqa.selenium.By
 import org.openqa.selenium.NoSuchElementException
+import org.openqa.selenium.StaleElementReferenceException
 import org.openqa.selenium.TimeoutException
 import org.openqa.selenium.WebElement
 import org.openqa.selenium.support.ui.WebDriverWait
@@ -105,6 +106,24 @@ class FlutterLoginFlow {
         throw NoSuchElementException("No locator matched within ${TIMEOUT.seconds}s + $SCROLL_TRIES scrolls (primary + ${fallbacks.size} fallbacks)")
     }
 
+    /**
+     * [action] applied to the element. A screen that re-renders between finding the element and
+     * acting on it leaves a stale reference: find it afresh and retry for up to TIMEOUT
+     * from the first stale error — then the stale error stands.
+     */
+    private fun <T> onElement(primary: By, fallbacks: Array<By>, action: (WebElement) -> T): T {
+        var deadline: Long? = null // opens at the first stale error: finding it may already have taken TIMEOUT
+        while (true) {
+            try {
+                return action(find(primary, fallbacks))
+            } catch (e: StaleElementReferenceException) {
+                val now = System.nanoTime()
+                val until = deadline ?: (now + TIMEOUT.toNanos()).also { deadline = it }
+                if (now > until) throw e
+            }
+        }
+    }
+
     // A generic loading indicator (no app-specific knowledge) — used by settle().
     private val BUSY_XPATH: String = "//android.widget.ProgressBar"
     /**
@@ -135,19 +154,19 @@ class FlutterLoginFlow {
         // Open app
         driver.activateApp("com.example.flutterapp")
         // Enter email
-        find(AppiumBy.flutterKey("email_field"), arrayOf(AppiumBy.flutterSemanticsLabel("Email"))).sendKeys("alice@example.com")
+        onElement(AppiumBy.flutterKey("email_field"), arrayOf(AppiumBy.flutterSemanticsLabel("Email"))) { it.sendKeys("alice@example.com") }
         settle()
         // Tap login
-        find(AppiumBy.flutterSemanticsLabel("Log in"), arrayOf(AppiumBy.flutterText("Log in"))).click()
+        onElement(AppiumBy.flutterSemanticsLabel("Log in"), arrayOf(AppiumBy.flutterText("Log in"))) { it.click() }
         settle()
         // Wait for home
         // Condition-based: wait for the screen to render rather than a global implicit wait.
         WebDriverWait(driver, Duration.ofSeconds(3)).until { d -> d.findElements(By.xpath("//*")).isNotEmpty() }
         // Open the menu
-        find(AppiumBy.flutterType("IconButton"), arrayOf()).click()
+        onElement(AppiumBy.flutterType("IconButton"), arrayOf()) { it.click() }
         settle()
         // Welcome message shown
-        Assertions.assertTrue(find(AppiumBy.flutterText("Welcome"), arrayOf()).isDisplayed)
+        Assertions.assertTrue(onElement(AppiumBy.flutterText("Welcome"), arrayOf()) { it.isDisplayed })
     }
 
 }

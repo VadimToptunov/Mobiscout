@@ -1,0 +1,136 @@
+"""
+Locator self-check: does a generated locator resolve to exactly the element it claims?
+
+A pure, device-free matcher that evaluates an IR :class:`Selector` against the elements
+of one recorded screen state, the way the driver would at runtime. It covers the forms
+Mobiscout emits — ID, ACCESSIBILITY_ID, TEXT (Android ``UiSelector().text()``, iOS
+XPath-by-label), CLASS_NAME and the ``//*[@a=.. and|or @b=..]`` XPath family. Any other
+form (positional XPath, ``contains()``, Flutter finders) is *unchecked*: :func:`resolve`
+returns ``None`` rather than guessing.
+
+Attribute semantics mirror the parsers (``framework.crawler.parse``): on Android
+``resource-id``/``text``/``content-desc``/``class``/``package``; on iOS the XCUITest
+``name`` (the accessibility identifier, stored in ``resource_id``), ``label``
+(``content_desc``), ``value`` (``text``) and ``type``.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
+
+from framework.codegen.ir import Selector, SelectorStrategy
+from framework.crawler.models import CrawlElement
+
+if TYPE_CHECKING:
+    from framework.crawler.models import CrawlResult
+
+_LIT = r"""(?:"[^"]*"|'[^']*')"""
+_VALUE = rf"(?:{_LIT}|concat\(\s*{_LIT}(?:\s*,\s*{_LIT})*\s*\))"
+_COND = re.compile(rf"\s*@([\w-]+)\s*=\s*({_VALUE})\s*")
+_JOIN = re.compile(r"(and|or)\b")
+_ANDROID_ATTRS = frozenset({"resource-id", "text", "content-desc", "class", "package"})
+_IOS_ATTRS = frozenset({"name", "label", "value", "type"})
+
+
+def _literal(token: str) -> str:
+    """The string an XPath literal or ``concat(...)`` of literals evaluates to."""
+    return "".join(piece[1:-1] for piece in re.findall(_LIT, token))
+
+
+def _attributes(element: CrawlElement, platform: str) -> Dict[str, str]:
+    """The attributes an XPath sees on this element, per platform."""
+    if platform == "ios":
+        return {
+            "name": element.resource_id,
+            "label": element.content_desc,
+            "value": element.text,
+            "type": f"XCUIElementType{element.class_name}",
+        }
+    return {
+        "resource-id": element.resource_id,
+        "text": element.text,
+        "content-desc": element.content_desc,
+        "class": element.class_name,
+        "package": element.package,
+    }
+
+
+def _xpath_matches(xpath: str, elements: List[CrawlElement], platform: str) -> Optional[List[CrawlElement]]:
+    """Evaluate ``//*[@a=LIT (and|or) @b=LIT ...]`` (one connective throughout), or None
+    for any other XPath shape or an attribute the platform does not expose."""
+    if not (xpath.startswith("//*[") and xpath.endswith("]")):
+        return None
+    body, pos = xpath[4:-1], 0
+    conds: List[Tuple[str, str]] = []
+    joins: Set[str] = set()
+    while True:
+        m = _COND.match(body, pos)
+        if m is None:
+            return None
+        conds.append((m.group(1), _literal(m.group(2))))
+        pos = m.end()
+        if pos == len(body):
+            break
+        j = _JOIN.match(body, pos)
+        if j is None:
+            return None
+        joins.add(j.group(1))
+        pos = j.end()
+    known = _IOS_ATTRS if platform == "ios" else _ANDROID_ATTRS
+    if len(joins) > 1 or any(attr not in known for attr, _ in conds):
+        return None
+    combine = any if joins == {"or"} else all
+    return [e for e in elements if combine(_attributes(e, platform).get(a) == v for a, v in conds)]
+
+
+def resolve(selector: Selector, elements: List[CrawlElement], platform: str) -> Optional[List[CrawlElement]]:
+    """The elements ``selector`` (its primary tier only) matches among ``elements``, in
+    document order — or None when the form is unchecked."""
+    v, s = selector.value, selector.strategy
+    ios = platform == "ios"
+    if s is SelectorStrategy.ID:
+        return [e for e in elements if e.resource_id == v]
+    if s is SelectorStrategy.ACCESSIBILITY_ID:
+        return [e for e in elements if (e.resource_id if ios else e.content_desc) == v]
+    if s is SelectorStrategy.TEXT:
+        if ios:  # rendered as //*[@label=v or @name=v]
+            return [e for e in elements if v in (e.content_desc, e.resource_id)]
+        return [e for e in elements if e.text == v]
+    if s is SelectorStrategy.CLASS_NAME:
+        return [e for e in elements if (f"XCUIElementType{e.class_name}" if ios else e.class_name) == v]
+    if s is SelectorStrategy.XPATH:
+        return _xpath_matches(v, elements, platform)
+    return None
+
+
+def resolves_to(
+    selector: Selector, element: CrawlElement, elements: List[CrawlElement], platform: str
+) -> Optional[bool]:
+    """Whether ``selector`` matches exactly ``element`` and nothing else in ``elements``
+    (None when unchecked)."""
+    hits = resolve(selector, elements, platform)
+    if hits is None:
+        return None
+    return len(hits) == 1 and hits[0] == element
+
+
+def ambiguous_locators(result: "CrawlResult", app_package: str = "") -> List[str]:
+    """Every generated locator tier (primary and fallbacks) that matches more than one
+    element in the recorded state it was generated for — the locators that would tap or
+    assert a different element than the one the crawl recorded. Unchecked forms are skipped."""
+    # Imported here: to_codegen imports this module to pick exact locators.
+    from framework.crawler.to_codegen import _owned, selector_for
+
+    findings: List[str] = []
+    for fp, screen in result.screens.items():
+        owned = _owned(screen, app_package)
+        for element in owned:
+            sel = selector_for(element, owned, screen.platform)
+            for tier in [sel, *sel.fallbacks] if sel is not None else []:
+                hits = resolve(tier, owned, screen.platform)
+                if hits is not None and len(hits) > 1:
+                    findings.append(
+                        f"{fp}: {tier.strategy.value} {tier.value!r} for {element.label!r} matches {len(hits)} elements"
+                    )
+    return findings
