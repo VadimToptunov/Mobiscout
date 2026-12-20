@@ -54,10 +54,10 @@ def _typed_value(step: Step) -> str:
     return kotlin_str(step.text)
 
 
-def _element_action(step: Step) -> str:
+def _element_action(step: Step, toolkit: str) -> str:
     """One Espresso statement for a tap, type, long press or scroll-to on an element."""
     a = step.action
-    matcher = matcher_expr(step.selector)
+    matcher = matcher_expr(step.selector, toolkit)
     if matcher is None and step.hints:
         matcher = _hinted_field(step.hints)
     if matcher is None:
@@ -71,8 +71,9 @@ def _element_action(step: Step) -> str:
     return f"onView({matcher}).perform(typeText({_typed_value(step)}), closeSoftKeyboard())"
 
 
-def _render_case(case: TestCase) -> List[str]:
-    """Render a case's steps to Espresso Kotlin statements (no indentation)."""
+def _render_case(case: TestCase, toolkit: str) -> List[str]:
+    """Render a case's steps to Espresso Kotlin statements (no indentation); ``toolkit`` is the
+    model's, which says whether a bare id is a View id or a Compose testTag."""
     lines: List[str] = []
     for step in case.steps:
         if step.description:
@@ -93,7 +94,7 @@ def _render_case(case: TestCase) -> List[str]:
         elif a is ActionType.WAIT:
             lines.append("// (Espresso auto-synchronizes with the UI thread; explicit wait omitted)")
         elif a in (ActionType.TAP, ActionType.TYPE, ActionType.LONG_PRESS, ActionType.SCROLL_TO):
-            lines.append(_element_action(step))
+            lines.append(_element_action(step, toolkit))
         elif a is ActionType.PRESS_KEY:
             # Espresso drives views, not the device: pressBack() is the only key it
             # exposes. Anything else needs UiAutomator, so say so instead of
@@ -107,7 +108,7 @@ def _render_case(case: TestCase) -> List[str]:
         elif a is ActionType.SWITCH_CONTEXT:
             lines.append("// SKIPPED — Espresso drives the native hierarchy; WebView content needs Espresso-Web")
         elif a is ActionType.ASSERT:
-            matcher = matcher_expr(step.selector)
+            matcher = matcher_expr(step.selector, toolkit)
             if matcher is None:
                 lines.append("// SKIPPED — Espresso has no XPath locator for this assertion")
             elif step.assertion is AssertionType.VISIBLE:
@@ -127,7 +128,7 @@ class KotlinEspressoEmitter(Emitter):
 
     def emit(self, model: TestModel) -> Dict[str, str]:
         class_name = f"{pascal(model.name)}Test"
-        cases = [{"name": camel(c.name), "lines": _render_case(c)} for c in model.cases]
+        cases = [{"name": camel(c.name), "lines": _render_case(c, model.toolkit)} for c in model.cases]
         content = self.env.get_template("test_file.kt.j2").render(
             model=model,
             class_name=class_name,

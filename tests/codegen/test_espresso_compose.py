@@ -107,12 +107,95 @@ def test_a_compose_test_tag_is_refused_with_why_and_what_instead():
     [
         ("com.x:id/accounts", "withId(R.id.accounts)"),  # a crawled View id
         ("android:id/button1", "withId(R.id.button1)"),
-        ("user_field", "withId(R.id.user_field)"),  # a bare R.id name (source analysis, hand IR)
+        ("user_field", "withId(R.id.user_field)"),  # a bare R.id name (hand IR, a recorded model)
         ("id/ok", "withId(R.id.ok)"),
     ],
 )
 def test_a_view_id_still_renders_as_with_id(rid, matcher):
     assert matcher_expr(Selector(SelectorStrategy.ID, rid)) == matcher
+
+
+@pytest.mark.parametrize("tag", ["loginButton", "login_button", "LoginScreen"])
+def test_an_identifier_shaped_test_tag_is_refused_in_a_compose_app(tag):
+    # A testTag usually looks like an R.id name; in a Compose app a bare id is one all the same
+    # (uiautomator reports every View id as <package>:id/<name>), and R.id.loginButton does not exist.
+    with pytest.raises(ValueError, match="Jetpack Compose testTag"):
+        matcher_expr(Selector(SelectorStrategy.ID, tag), "compose")
+    assert matcher_expr(Selector(SelectorStrategy.ID, tag)) == f"withId(R.id.{tag})"  # a View app's bare R.id
+
+
+def test_a_view_id_inside_a_compose_app_still_renders_as_with_id():
+    # A View the Compose app hosts (AndroidView interop) is crawled with its package prefix.
+    assert matcher_expr(Selector(SelectorStrategy.ID, "com.x:id/map"), "compose") == "withId(R.id.map)"
+
+
+@pytest.mark.parametrize("tag", ["loginButton", "login_button", "LoginScreen"])
+def test_a_compose_crawl_with_identifier_shaped_tags_is_refused_and_reported(tag, tmp_path):
+    from framework.crawler.pipeline import build_kit
+
+    login = CrawlScreen(
+        "login",
+        [_el("android.view.View", "Login", "login_title", clk=False), _el("android.view.View", "Sign in", tag)],
+        toolkit="compose",
+    )
+    home = CrawlScreen("home", [_el("android.view.View", "Home", "home_title", clk=False)], toolkit="compose")
+    summary = build_kit(
+        _result(login, home, edges=[("login", login.elements[1], "home")]),
+        {"package": "com.x", "output": str(tmp_path), "targets": ["kotlin_espresso"], "scaffold": True},
+    )
+    assert "Jetpack Compose testTag" in summary["errors"]["kotlin_espresso"], summary
+    assert (tmp_path / "kotlin_espresso" / "GENERATION_ERROR.md").exists()
+    assert not any("R.id." in p.read_text(encoding="utf-8") for p in tmp_path.rglob("*.kt"))
+
+
+def test_generate_tests_from_a_compose_source_refuses_the_espresso_target(tmp_path):
+    # The source path locates a control by id only through Modifier.testTag("open_details").
+    from click.testing import CliRunner
+
+    from framework.cli.generate_commands import generate
+
+    app = tmp_path / "app"
+    app.mkdir()
+    shutil.copy(Path(__file__).parents[1] / "fixtures" / "source_navigation" / "App.kt", app / "App.kt")
+    out = tmp_path / "out"
+    args = [
+        "tests",
+        "--source",
+        str(app),
+        "--app-package",
+        "com.x",
+        "--target",
+        "kotlin_espresso",
+        "--output",
+        str(out),
+    ]
+    result = CliRunner().invoke(generate, args)
+    assert result.exit_code != 0 and "Jetpack Compose testTag" in result.output, result.output
+    assert not any("R.id." in p.read_text(encoding="utf-8") for p in out.rglob("*.kt"))
+
+
+def test_the_source_toolkit_is_compose_only_for_an_android_source_located_by_test_tag():
+    from framework.codegen.source_app_model import NavigationPaths, source_toolkit
+    from framework.model.app_model import AppModel, AppModelMeta
+    from framework.model.element import Element
+    from framework.model.enums import ElementType, Platform
+    from framework.model.screen import Screen
+    from framework.model.selector import Selector as ModelSelector
+
+    def model(platform, *locators):
+        elements = [
+            Element(id=f"e{i}", type=ElementType.BUTTON, selector=ModelSelector(android=raw))
+            for i, raw in enumerate(locators)
+        ]
+        return AppModel(
+            meta=AppModelMeta(app_version="1", platform=platform),
+            screens={"s": Screen(name="s", elements=elements)},
+        )
+
+    paths = NavigationPaths(entry=None)
+    assert source_toolkit(model(Platform.ANDROID, "text:Sign in", "id:loginButton"), paths) == "compose"
+    assert source_toolkit(model(Platform.ANDROID, "text:Sign in"), paths) == "native"
+    assert source_toolkit(model(Platform.IOS, "id:loginButton"), paths) == "native"
 
 
 def test_the_espresso_emitter_refuses_a_compose_crawl():
