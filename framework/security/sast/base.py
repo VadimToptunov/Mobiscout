@@ -105,7 +105,7 @@ VULN_TYPE_DEFAULTS: Dict[VulnerabilityType, tuple] = {
     VulnerabilityType.CLIPBOARD_DATA: (Severity.LOW, "CWE-200"),
     VulnerabilityType.SCREENSHOT_ENABLED: (Severity.LOW, "CWE-200"),
     VulnerabilityType.BACKUP_ENABLED: (Severity.MEDIUM, "CWE-530"),
-    VulnerabilityType.DEBUGGABLE: (Severity.CRITICAL, "CWE-489"),
+    VulnerabilityType.DEBUGGABLE: (Severity.HIGH, "CWE-489"),
     VulnerabilityType.DANGEROUS_PERMISSION: (Severity.INFO, "CWE-250"),
     # Deserialization / traversal / xss
     VulnerabilityType.UNSAFE_DESERIALIZATION: (Severity.HIGH, "CWE-502"),

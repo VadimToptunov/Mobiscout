@@ -13,6 +13,15 @@ from framework.security.sast.base import (
 logger = logging.getLogger(__name__)
 
 
+def _line_of(source: List[str], text: str) -> int:
+    """The 1-based line of the first ``text`` in an XML plist, so a finding points at its key
+    (and lines up with the same key's insecure-API finding); 1 for a binary plist."""
+    for number, line in enumerate(source, 1):
+        if text in line:
+            return number
+    return 1
+
+
 class IOSPlistAnalyzer:
     """
     iOS Info.plist Security Analyzer
@@ -29,6 +38,7 @@ class IOSPlistAnalyzer:
 
             with open(plist_path, "rb") as f:
                 plist = plistlib.load(f)
+            source = plist_path.read_text(encoding="utf-8", errors="ignore").splitlines()
 
             # Check ATS settings
             ats = plist.get("NSAppTransportSecurity", {})
@@ -41,7 +51,7 @@ class IOSPlistAnalyzer:
                         title="App Transport Security disabled",
                         description="NSAllowsArbitraryLoads allows cleartext HTTP traffic",
                         file_path=str(plist_path),
-                        line_number=1,
+                        line_number=_line_of(source, "<key>NSAllowsArbitraryLoads</key>"),
                         recommendation="Remove NSAllowsArbitraryLoads and use HTTPS",
                         cwe_id="CWE-319",
                         owasp_category="M5: Insecure Communication",
@@ -61,7 +71,7 @@ class IOSPlistAnalyzer:
                                 title=f"Custom URL scheme: {scheme}",
                                 description="Custom URL schemes should validate input carefully",
                                 file_path=str(plist_path),
-                                line_number=1,
+                                line_number=_line_of(source, f"<string>{scheme}</string>"),
                                 recommendation="Validate all data received via URL scheme",
                                 cwe_id="CWE-939",
                             )
@@ -77,7 +87,7 @@ class IOSPlistAnalyzer:
                         title="Background execution enabled",
                         description=f"App can execute in background: {background_modes}",
                         file_path=str(plist_path),
-                        line_number=1,
+                        line_number=_line_of(source, "<key>UIBackgroundModes</key>"),
                         recommendation="Ensure background tasks handle sensitive data securely",
                         cwe_id="CWE-200",
                     )

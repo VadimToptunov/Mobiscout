@@ -137,6 +137,22 @@ def test_binary_android_high_only_exits_one(runner, tmp_path, monkeypatch):
     assert result.exit_code == 1
 
 
+def test_binary_android_shows_the_debug_build_note_and_exits_zero(runner, tmp_path, monkeypatch):
+    apk = tmp_path / "app.apk"
+    apk.write_text("x", encoding="utf-8")
+    adv = importlib.import_module("framework.cli.security.advanced")
+
+    class _FakeBin:
+        def analyze_android_apk(self, path):
+            return [_vuln(RiskLevel.INFO, "Debuggable: debug build (expected)", "BIN-DEBUGGABLE")]
+
+    monkeypatch.setattr(adv, "BinarySecurityAnalyzer", _FakeBin)
+    result = runner.invoke(security, ["binary", str(apk), "-p", "android"])
+    _no_crash(result)
+    assert result.exit_code == 0
+    assert "INFO" in result.output and "Debuggable" in result.output
+
+
 def test_binary_android_no_findings_exits_zero(runner, tmp_path, monkeypatch):
     apk = tmp_path / "app.apk"
     apk.write_text("x", encoding="utf-8")

@@ -3,7 +3,7 @@
 import logging
 import re
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from framework.security.sast._scan import regex_hits
 from framework.security.sast.base import (
@@ -85,6 +85,77 @@ _TRUST_ALL = (
         "HostnameVerifier accepts every hostname",
     ),
 )
+
+
+# OS command execution: the call that starts a command, per rule key. A command built only
+# from string literals takes no input, so it cannot be injected.
+_COMMAND_CALLS = {
+    "os.system(": re.compile(r"\bos\.system\s*\("),
+    "subprocess.call.*shell=True": re.compile(r"\bsubprocess\.call\s*\("),
+    "Runtime.exec": re.compile(r"\.exec\s*\("),
+    "ProcessBuilder": re.compile(r"\bProcessBuilder\s*\("),
+}
+# Runtime.exec / ProcessBuilder run the program directly, with no shell parsing the command.
+_NO_SHELL = frozenset({"Runtime.exec", "ProcessBuilder"})
+_SHELLS = frozenset({"sh", "bash", "zsh", "ksh", "dash", "su", "cmd", "cmd.exe", "powershell", "pwsh"})
+_STRING_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+# What may sit between the literals of a constant command: `+`, `,`, brackets, array/list
+# builders and keyword arguments (``shell=True``).
+_COMMAND_SYNTAX = re.compile(
+    r"\bnew\s+String\s*\[\s*\]|\b(?:arrayOf|listOf|mutableListOf|Arrays\.asList|List\.of)\b|\b\w+\s*=\s*\w+|[\s+,(){}\[\]]"
+)
+_IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
+# A string template is not a constant: Kotlin "$x" / "${x}", Swift "\(x)".
+_INTERPOLATION = re.compile(r"\$\{|\$[A-Za-z_]|\\\(")
+
+
+def _call_arguments(line: str, call: "re.Match[str]") -> str:
+    """The text between the parentheses of the call that ``call`` matched (to the end of the
+    line when they do not close on it)."""
+    depth, start = 0, call.end() - 1
+    for i in range(start, len(line)):
+        depth += {"(": 1, ")": -1}.get(line[i], 0)
+        if depth == 0:
+            return line[start + 1 : i]
+    return line[start + 1 :]
+
+
+def _assigned_value(lines: List[str], line_number: int, name: str) -> Optional[str]:
+    """The expression last assigned to local ``name`` above ``line_number`` (``String cmd = ...``,
+    ``val cmd = ...``, ``cmd = ...``), or None."""
+    assignment = re.compile(rf"(?:^|[^\w.]){re.escape(name)}\s*(?::\s*[\w.<>?]+\s*)?=(?!=)\s*(.+?);?\s*$")
+    for line in reversed(lines[max(0, line_number - 30) : line_number - 1]):
+        m = assignment.search(line)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _constant_command(rule: str, lines: List[str], line_number: int) -> Optional[str]:
+    """Why the command run on ``line_number`` cannot be injected, or None when it might be:
+    "constant" when only string literals make it up, "fixed program" when a literal names a
+    program that is not a shell and Runtime.exec / ProcessBuilder runs it with no shell (so
+    the dynamic part can only add arguments)."""
+    line = lines[line_number - 1]
+    call = _COMMAND_CALLS[rule].search(line)
+    if not call:
+        return None
+    expr = _call_arguments(line, call).strip()
+    if _IDENTIFIER.fullmatch(expr):
+        expr = _assigned_value(lines, line_number, expr) or expr
+    literals = _STRING_LITERAL.findall(expr)
+    if not literals:
+        return None
+    templated = any(_INTERPOLATION.search(literal) for literal in literals)
+    if not templated and not _COMMAND_SYNTAX.sub("", _STRING_LITERAL.sub("", expr)):
+        return "constant"
+    leading = _COMMAND_SYNTAX.sub("", expr.split(literals[0], 1)[0])
+    words = literals[0][1:-1].split()
+    program = words[0].rsplit("/", 1)[-1] if words else ""
+    fixed = program and not _INTERPOLATION.search(program) and program not in _SHELLS
+    if rule in _NO_SHELL and not leading and fixed:
+        return "fixed program"
+    return None
 
 
 class InsecureAPIAnalyzer:
@@ -239,8 +310,9 @@ class InsecureAPIAnalyzer:
         _pats, metas = self._rules()
         suffix = Path(file_path).suffix.lower()
         trust_all = self._trust_all(file_path, content)
+        lines = content.splitlines()
         findings: List[SASTFinding] = []
-        for i, line in enumerate(content.splitlines(), 1):
+        for i, line in enumerate(lines, 1):
             stripped = line.strip()
             if stripped.startswith(("#", "//", "/*", "*", '"""', "'''")):
                 continue  # comment line — no findings
@@ -253,20 +325,42 @@ class InsecureAPIAnalyzer:
                     if suffix not in extensions:
                         continue
                     default_severity, default_cwe = default_severity_and_cwe(vuln_type)
-                    findings.append(
-                        SASTFinding(
-                            vulnerability_type=vuln_type,
-                            severity=severity_override or default_severity,
-                            title=f"Insecure API usage: {pattern.split('(')[0] if '(' in pattern else pattern}",
-                            description=desc,
-                            file_path=file_path,
-                            line_number=i,
-                            code_snippet=line.strip(),
-                            cwe_id=cwe_override or default_cwe,
-                        )
+                    finding = SASTFinding(
+                        vulnerability_type=vuln_type,
+                        severity=severity_override or default_severity,
+                        title=f"Insecure API usage: {pattern.split('(')[0] if '(' in pattern else pattern}",
+                        description=desc,
+                        file_path=file_path,
+                        line_number=i,
+                        code_snippet=line.strip(),
+                        cwe_id=cwe_override or default_cwe,
                     )
+                    if pattern in _COMMAND_CALLS:
+                        self._grade_command(finding, pattern, lines, i)
+                    findings.append(finding)
             findings.extend(trust_all.get(i, ()))
         return findings
+
+    @staticmethod
+    def _grade_command(finding: SASTFinding, rule: str, lines: List[str], line_number: int) -> None:
+        """Lower an OS-command finding whose command cannot be injected: low for a constant
+        command, medium for a fixed non-shell program with dynamic arguments (no shell parses
+        them, but an argument can still change what the program does)."""
+        why = _constant_command(rule, lines, line_number)
+        if why == "constant":
+            finding.severity = Severity.LOW
+            finding.description += ": the command is a constant (only string literals), so no input reaches it"
+            finding.recommendation = "Nothing to fix unless the command later takes outside input"
+        elif why == "fixed program":
+            finding.severity = Severity.MEDIUM
+            finding.description += (
+                ": the program is a fixed literal and no shell parses the command, so the dynamic part "
+                "can only add arguments to it"
+            )
+            finding.recommendation = "Make sure the dynamic arguments cannot come from outside the app"
+        else:
+            return
+        finding.metadata = {"confidence": "possible"}
 
     def analyze(self, file_path: Path) -> List[SASTFinding]:
         """Analyze one file for insecure API usage."""

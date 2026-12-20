@@ -42,16 +42,45 @@ class CryptoAnalyzer:
         "kCCAlgorithm3DES": ("CWE-327", "CommonCrypto Triple DES is deprecated"),
         "kCCAlgorithmRC4": ("CWE-327", "CommonCrypto RC4 has multiple vulnerabilities"),
         "kCCOptionECBMode": ("CWE-327", "CommonCrypto ECB mode doesn't provide semantic security"),
+        "HmacSHA1": ("CWE-327", "HMAC-SHA1"),
+        "HmacMD5": ("CWE-327", "HMAC-MD5"),
     }
 
-    # Match-pattern overrides for algorithms whose written form varies. Without
-    # this, `\bSHA1\b` misses the common "SHA-1" / "SHA_1" / "SHA 1" spellings.
+    # Match-pattern overrides. MD5 / SHA1 / DES / 3DES match only where the code USES the
+    # algorithm — the name as a whole string literal (``getInstance("MD5")``,
+    # ``Cipher.getInstance("DES/CBC/PKCS5Padding")``, ``createHash('sha1')``) or a library API
+    # (``hashlib.md5``, ``Insecure.MD5``, ``DES.new(``) — not the word anywhere on a line: the
+    # case-insensitive ``\bDES\b`` matched the French/Catalan "des" in every translated
+    # strings.xml, and ``\bMD5\b`` a method or variable merely named ``md5``.
     ALGO_PATTERN_OVERRIDES = {
-        "SHA1": r"\bSHA[-_ ]?1\b",
+        "MD5": r"[\"']md5(?:with\w+)?[\"']|\bhashlib\.md5\b|\bhashes\.MD5\s*\(|\bInsecure\.MD5\b|\bMD5\.new\s*\("
+        r"|\bCryptoJS\.MD5\b|\bHashing\.md5\s*\(|\bDigestUtils\.md5\w*\s*\(",
+        "SHA1": r"[\"']sha[-_]?1(?:with\w+)?[\"']|\bhashlib\.sha1\b|\bhashes\.SHA1\s*\(|\bInsecure\.SHA1\b"
+        r"|\bSHA1?\.new\s*\(|\bCryptoJS\.SHA1\b|\bHashing\.sha1\s*\(|\bDigestUtils\.sha1?(?:Hex)?\s*\(",
+        "DES": r"[\"']des(?:/[^\"'\s]*)?[\"']|[\"']des-(?:cbc|ecb|cfb\d*|ofb)[\"']|\bDES\.new\s*\(|\bCryptoJS\.DES\b"
+        r"|\bDESKeySpec\b",
+        "3DES": r"[\"'](?:desede|tripledes|3des)(?:/[^\"'\s]*)?[\"']|[\"']des-ede3?(?:-\w+)?[\"']|\bDES3\.new\s*\("
+        r"|\bTripleDES\s*\(|\bCryptoJS\.TripleDES\b|\bDESedeKeySpec\b",
         # Also the CC_MD5_Init / _Update / _Final / _DIGEST_LENGTH family.
         "CC_MD5": r"\bCC_MD5\w*",
         "CC_SHA1": r"\bCC_SHA1\w*",
+        # HMAC built on MD5 / SHA1 (also caught by the hash rules when the hash is named alone).
+        "HmacSHA1": r"[\"']hmac-?sha-?1[\"']|\bkCCHmacAlgSHA1\b|\bCryptoJS\.HmacSHA1\b",
+        "HmacMD5": r"[\"']hmac-?md5[\"']|\bkCCHmacAlgMD5\b|\bCryptoJS\.HmacMD5\b",
     }
+
+    # Hashes, unlike ciphers, are also used for plain fingerprints (cache keys, file names,
+    # ETags, change detection), where MD5 / SHA1 are fine. They are high only next to a
+    # password / signature / token / secret; otherwise low, "possible".
+    _HASH_ALGOS = frozenset({"MD5", "SHA1", "CC_MD5", "CC_SHA1", "HmacSHA1", "HmacMD5"})
+    # Words that make a hash a security use, looked for on the use line and two lines around it.
+    _SECURITY_CONTEXT = re.compile(
+        r"\w*(?:passw|passphrase|\bpwd\b|secret|token|signature|\bsign(?:ed|er|ing)?\b|credential|"
+        r"\bauth(?:entic|oriz|_|\b)|with(?:rsa|dsa|ecdsa)\b|\bsalt)\w*",
+        re.IGNORECASE,
+    )
+    # Markup holds prose and configuration, not crypto calls (translated strings.xml, plists).
+    _MARKUP_SUFFIXES = frozenset({".xml", ".plist"})
 
     # Insecure random. NB: arc4random / arc4random_uniform are intentionally
     # excluded — on Apple platforms they are backed by a CSPRNG, so flagging
@@ -103,32 +132,20 @@ class CryptoAnalyzer:
         in line order — so the batched path yields exactly the same findings as ``analyze``."""
         _pats, meta = self._rules()
         n_algo = len(meta)
+        markup = Path(file_path).suffix.lower() in self._MARKUP_SUFFIXES
+        lines = content.splitlines()
         findings: List[SASTFinding] = []
-        for i, line in enumerate(content.splitlines(), 1):
+        for i, line in enumerate(lines, 1):
             line_hits = hits.get(i, ())
             lower_line = line.lower()
 
-            # Weak algorithms (word-boundary regex). A match inside a comment is not a real use.
+            # Weak algorithms. A match inside a comment, or in markup, is not a real use.
             for ai in range(n_algo):
-                if ai in line_hits:
+                if ai in line_hits and not markup:
                     stripped = line.strip()
                     if stripped.startswith(("#", "//", "/*", "*")):
                         continue
-                    algo, cwe, desc = meta[ai]
-                    findings.append(
-                        SASTFinding(
-                            vulnerability_type=VulnerabilityType.WEAK_CRYPTO,
-                            severity=Severity.HIGH,
-                            title=f"Weak cryptographic algorithm: {algo}",
-                            description=desc,
-                            file_path=file_path,
-                            line_number=i,
-                            code_snippet=line.strip(),
-                            recommendation=f"Replace {algo} with a stronger algorithm (AES-256, SHA-256, etc.)",
-                            cwe_id=cwe,
-                            owasp_category="M5: Insufficient Cryptography",
-                        )
-                    )
+                    findings.append(self._weak_algorithm(file_path, lines, i, *meta[ai]))
 
             # Insecure random (case-insensitive substring — kept inline, not a regex rule).
             for pattern in self.INSECURE_RANDOM:
@@ -153,6 +170,66 @@ class CryptoAnalyzer:
                 if (n_algo + ki) in line_hits and (confirm is None or confirm.search(line)):
                     findings.append(self._hardcoded_key(file_path, i, line))
         return findings
+
+    @classmethod
+    def _weak_algorithm(
+        cls, file_path: str, lines: List[str], line_number: int, algo: str, cwe: str, desc: str
+    ) -> SASTFinding:
+        """A weak-algorithm finding. Ciphers (DES, RC4, ECB, ...) are always high. A hash is high
+        only next to a password / signature / token / secret; elsewhere it is a fingerprint
+        (cache key, file name, checksum) and low, "possible". HMAC on MD5 / SHA1 is low: SHA-1
+        and MD5 collisions do not break HMAC."""
+        line = lines[line_number - 1]
+        finding = SASTFinding(
+            vulnerability_type=VulnerabilityType.WEAK_CRYPTO,
+            severity=Severity.HIGH,
+            title=f"Weak cryptographic algorithm: {algo}",
+            description=desc,
+            file_path=file_path,
+            line_number=line_number,
+            code_snippet=line.strip(),
+            recommendation=f"Replace {algo} with a stronger algorithm (AES-256, SHA-256, etc.)",
+            cwe_id=cwe,
+            owasp_category="M5: Insufficient Cryptography",
+        )
+        if algo not in cls._HASH_ALGOS:
+            return finding
+        name = "SHA1" if "SHA1" in algo else "MD5"
+        if "hmac" in line.lower():
+            finding.severity = Severity.LOW
+            finding.description = (
+                f"HMAC-{name}: still secure as a message authentication code ({name} collisions do not "
+                "break HMAC), but deprecated for new designs"
+            )
+            finding.recommendation = "Prefer HMAC-SHA256 where the other side allows it"
+            finding.metadata = {"confidence": "possible"}
+            return finding
+        context = None if "usedforsecurity=false" in line.lower() else cls._security_context(lines, line_number)
+        if context:
+            finding.description = f"{desc}; used next to '{context.group()}', so it protects something"
+            finding.recommendation = (
+                "Use SHA-256 for signatures and tokens, and a password KDF (Argon2, scrypt, PBKDF2) for passwords"
+            )
+            return finding
+        finding.severity = Severity.LOW
+        finding.description = (
+            f"{name} with no password, signature, token or secret nearby: a fingerprint use (cache key, "
+            "file name, checksum) is fine. It is a problem only if it protects something."
+        )
+        finding.recommendation = f"If this {name} protects a password, signature or token, use SHA-256 or a KDF"
+        finding.metadata = {"confidence": "possible"}
+        return finding
+
+    @classmethod
+    def _security_context(cls, lines: List[str], line_number: int) -> "re.Match[str] | None":
+        """The security word (password, signature, token, ...) nearest the use: on its line,
+        then one line away, then two."""
+        for offset in (0, -1, 1, -2, 2):
+            index = line_number - 1 + offset
+            match = cls._SECURITY_CONTEXT.search(lines[index]) if 0 <= index < len(lines) else None
+            if match:
+                return match
+        return None
 
     @staticmethod
     def _hardcoded_key(file_path: str, line_number: int, line: str) -> SASTFinding:

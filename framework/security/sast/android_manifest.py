@@ -6,6 +6,7 @@ from typing import Dict, List, Tuple
 import xml.etree.ElementTree as ET
 from xml.parsers import expat
 
+from framework.security import build_type
 from framework.security.sast.base import (
     VulnerabilityType,
     Severity,
@@ -93,18 +94,28 @@ class AndroidManifestAnalyzer:
             # Check application attributes
             app = root.find(".//application")
             if app is not None:
-                # Debuggable
+                # Debuggable: expected in a debug build's manifest (AGP sets it), high otherwise.
                 debuggable = app.get("{http://schemas.android.com/apk/res/android}debuggable")
                 if debuggable == "true":
+                    debug = build_type.manifest_debug_reason("\n".join(source), manifest_path)
                     findings.append(
                         SASTFinding(
                             vulnerability_type=VulnerabilityType.DEBUGGABLE,
-                            severity=Severity.CRITICAL,
-                            title="Application is debuggable",
-                            description="android:debuggable='true' allows debugging in production",
+                            severity=Severity.INFO if debug else Severity.HIGH,
+                            title=build_type.DEBUG_BUILD_TITLE if debug else "Application is debuggable",
+                            description=(
+                                f"The app is debuggable because this is a debug build: {debug}"
+                                if debug
+                                else "android:debuggable='true' in a manifest that is not a debug build's: "
+                                "the app it builds can be debugged"
+                            ),
                             file_path=str(manifest_path),
                             line_number=_attr_line(source, lines.get(app, 1), "debuggable"),
-                            recommendation="Set android:debuggable='false' for production builds",
+                            recommendation=(
+                                build_type.DEBUG_BUILD_ADVICE
+                                if debug
+                                else "Remove android:debuggable from the manifest; the build type sets it"
+                            ),
                             cwe_id="CWE-489",
                             owasp_category="M8: Security Misconfiguration",
                         )

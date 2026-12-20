@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from xml.parsers.expat import ExpatError
 
-from framework.security import patterns
+from framework.security import build_type, patterns
 from framework.security.types import Severity
 
 # Canonical severity vocabulary; kept under the historical name for callers.
@@ -147,7 +147,7 @@ class AndroidSecurityScanner:
         obfuscated = self._is_code_obfuscated(apk_path)
 
         findings: List[SecurityFinding] = []
-        findings.extend(self._check_manifest(manifest))
+        findings.extend(self._check_manifest(manifest, apk_path))
         findings.extend(self._check_hardcoded_secrets(apk_path))
         findings.extend(self._check_obfuscation(obfuscated))
         findings.extend(self._coverage_notes(apk_path, manifest, obfuscated))
@@ -179,23 +179,40 @@ class AndroidSecurityScanner:
             )
         ]
 
-    def _check_manifest(self, manifest_content: str) -> List[SecurityFinding]:
+    def _check_manifest(self, manifest_content: str, apk_path: Optional[Path] = None) -> List[SecurityFinding]:
         """Check the (apktool-decoded) AndroidManifest.xml for security issues.
         Empty when the manifest could not be decoded — see the coverage finding."""
         findings = []
 
-        # Check debuggable flag
+        # Check debuggable flag: expected on a debug build, high otherwise.
         if 'android:debuggable="true"' in manifest_content:
-            findings.append(
-                SecurityFinding(
-                    category=SecurityCheckCategory.CLIENT_CODE_QUALITY,
-                    severity=SeverityLevel.HIGH,
-                    title="Debuggable Flag Enabled",
-                    description="Application is debuggable in production",
-                    location="AndroidManifest.xml",
-                    recommendation='Set android:debuggable="false" for release builds',
-                )
+            debug = (
+                build_type.apk_debug_reason(apk_path, manifest_content)
+                if apk_path
+                else build_type.manifest_debug_reason(manifest_content)
             )
+            if debug:
+                findings.append(
+                    SecurityFinding(
+                        category=SecurityCheckCategory.CLIENT_CODE_QUALITY,
+                        severity=SeverityLevel.INFO,
+                        title=build_type.DEBUG_BUILD_TITLE,
+                        description=f"The app is debuggable because this is a debug build: {debug}",
+                        location="AndroidManifest.xml",
+                        recommendation=build_type.DEBUG_BUILD_ADVICE,
+                    )
+                )
+            else:
+                findings.append(
+                    SecurityFinding(
+                        category=SecurityCheckCategory.CLIENT_CODE_QUALITY,
+                        severity=SeverityLevel.HIGH,
+                        title="Debuggable Flag Enabled",
+                        description="Application is debuggable, and nothing shows this is a debug build",
+                        location="AndroidManifest.xml",
+                        recommendation='Set android:debuggable="false" for release builds',
+                    )
+                )
 
         # Check backup flag
         if 'android:allowBackup="true"' in manifest_content:

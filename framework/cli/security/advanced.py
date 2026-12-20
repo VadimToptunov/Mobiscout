@@ -169,6 +169,7 @@ def binary(binary_path: Path, platform: str) -> None:
     high = [f for f in findings if f.risk_level == RiskLevel.HIGH]
     medium = [f for f in findings if f.risk_level == RiskLevel.MEDIUM]
     low = [f for f in findings if f.risk_level == RiskLevel.LOW]
+    info = [f for f in findings if f.risk_level == RiskLevel.INFO]
 
     console.print()
     table = Table(title="Binary Security Findings")
@@ -184,6 +185,8 @@ def binary(binary_path: Path, platform: str) -> None:
         table.add_row("[blue]MEDIUM[/blue]", finding.title, finding.remediation[:50])
     for finding in low:
         table.add_row("[dim]LOW[/dim]", finding.title, finding.remediation[:50])
+    for finding in info:
+        table.add_row("[dim]INFO[/dim]", finding.title, finding.remediation[:50])
 
     console.print(table)
 

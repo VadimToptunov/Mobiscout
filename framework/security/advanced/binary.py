@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 from typing import List, Optional
 
+from framework.security import build_type
 from framework.security.advanced.base import (
     OWASPMobileTop10,
     RiskLevel,
@@ -63,24 +64,9 @@ class BinarySecurityAnalyzer:
             if manifest_path.exists():
                 manifest = manifest_path.read_text(encoding="utf-8")
 
-                # Check for debuggable flag
+                # Check for debuggable flag: expected on a debug build, high otherwise.
                 if 'android:debuggable="true"' in manifest:
-                    vulnerabilities.append(
-                        SecurityVulnerability(
-                            id="BIN-DEBUGGABLE",
-                            title="Application is Debuggable",
-                            description="The android:debuggable flag is set to true, allowing "
-                            "attackers to attach a debugger to the application.",
-                            owasp_category=OWASPMobileTop10.M7_INSUFFICIENT_BINARY_PROTECTION,
-                            risk_level=RiskLevel.HIGH,
-                            cvss_score=7.5,
-                            cwe_ids=[489],  # CWE-489: Active Debug Code
-                            location="AndroidManifest.xml",
-                            evidence='android:debuggable="true"',
-                            remediation="Set android:debuggable to false in release builds.",
-                            references=[],
-                        )
-                    )
+                    vulnerabilities.append(self._debuggable(apk_path, manifest))
 
                 # Check for backup flag
                 if 'android:allowBackup="true"' in manifest:
@@ -134,6 +120,40 @@ class BinarySecurityAnalyzer:
             shutil.rmtree(out_dir, ignore_errors=True)
 
         return vulnerabilities
+
+    @staticmethod
+    def _debuggable(apk_path: Path, manifest: str) -> SecurityVulnerability:
+        """The debuggable finding: info on a debug build (where AGP sets the flag on purpose),
+        high when nothing shows the APK is a debug build."""
+        debug = build_type.apk_debug_reason(apk_path, manifest)
+        if debug:
+            return SecurityVulnerability(
+                id="BIN-DEBUGGABLE",
+                title=build_type.DEBUG_BUILD_TITLE,
+                description=f"The app is debuggable because this is a debug build: {debug}.",
+                owasp_category=OWASPMobileTop10.M7_INSUFFICIENT_BINARY_PROTECTION,
+                risk_level=RiskLevel.INFO,
+                cvss_score=0.0,
+                cwe_ids=[489],
+                location="AndroidManifest.xml",
+                evidence='android:debuggable="true"',
+                remediation=build_type.DEBUG_BUILD_ADVICE + ".",
+                references=[],
+            )
+        return SecurityVulnerability(
+            id="BIN-DEBUGGABLE",
+            title="Application is Debuggable",
+            description="The android:debuggable flag is set to true, allowing "
+            "attackers to attach a debugger to the application.",
+            owasp_category=OWASPMobileTop10.M7_INSUFFICIENT_BINARY_PROTECTION,
+            risk_level=RiskLevel.HIGH,
+            cvss_score=7.5,
+            cwe_ids=[489],  # CWE-489: Active Debug Code
+            location="AndroidManifest.xml",
+            evidence='android:debuggable="true"',
+            remediation="Set android:debuggable to false in release builds.",
+            references=[],
+        )
 
     def analyze_native_libraries(self, lib_path: Path) -> List[SecurityVulnerability]:
         """Analyze native libraries (.so files) for security features"""
