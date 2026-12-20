@@ -28,7 +28,6 @@ from framework.codegen.ir import (
 )
 from framework.crawler.app_crawler import CrawlElement, CrawlResult, CrawlScreen
 from framework.crawler.locator_check import resolve, resolves_to
-from framework.crawler.models import is_generic_error
 
 
 def _auth_field_selector(hints: List[str], platform: str) -> Selector:
@@ -414,6 +413,97 @@ def _owned(screen: CrawlScreen, app_package: str) -> Owned:
     return owned
 
 
+# What every screen shows whatever it is, so seeing it proves nothing about which screen is up:
+# the framework's own containers (Android ``android:id/content``/``statusBarBackground``, the
+# iOS application, window, status bar, tab bar and keyboard), a Back control (``nav.back``, an
+# iOS ``BackButton``, "Navigate up") and a build badge (``build.badge`` reading
+# ``sandbox · 1.0 · clean``). Asserting one passes on the wrong screen. Only the window's own
+# containers: the rest of ``android:id/*`` is a dialog's title, message and buttons, or a
+# settings row — a screen's own content.
+_FRAMEWORK_IDS = {
+    f"android:id/{name}"
+    for name in (
+        "content",
+        "statusBarBackground",
+        "navigationBarBackground",
+        "action_bar_root",
+        "action_bar_container",
+        "decor_content_parent",
+        "home",  # the action bar's Up control
+    )
+}
+_FRAMEWORK_CLASSES = {"Application", "Window", "StatusBar", "TabBar", "Keyboard"}
+# Of those, the bars whose items are on every screen too (a tab, a key, the clock).
+_BAR_CLASSES = {"StatusBar", "TabBar", "Keyboard"}
+# A Back control's id is "back" and words that say where it sits or what it is (``nav.back``,
+# ``btn_back``, ``BackButton``, ``toolbarBack``) — never another word with it: ``cashBack``,
+# ``card.chargeBack``, ``feedBack`` and ``btn_feed_back`` are the app's own.
+_BACK_WORDS = {"nav", "navigation", "toolbar", "header", "appbar", "go", "btn", "button", "ic", "icon"}
+_BACK_LABELS = {"back", "navigate up"}
+_BADGE_ID = re.compile(r"(?:^|[._:/-])(?:build|version|env|environment)[._-]?(?:badge|stamp)$", re.I)
+# A build stamp is made of nothing but build facts: an environment, a version, a build number,
+# a commit, its state — ``sandbox · 1.0 · clean``, ``v2.3.1 (45) debug``. A label with any other
+# word ("Interest 2.5% (beta)", "Release 2.4 notes") is the app's, and so is a bare "Beta 1.2".
+_STAMP_ENVS = {"sandbox", "staging", "stage", "debug", "dev", "qa", "uat", "beta", "alpha", "release", "prod"}
+_STAMP_WORDS = _STAMP_ENVS | {"build", "clean", "dirty", "snapshot"}
+_STAMP_VERSION = re.compile(r"v?\d+(?:\.\d+)+(?:[-+][0-9a-z.]+)?", re.I)
+_STAMP_OTHER = re.compile(r"#?\d+|[0-9a-f]{7,40}", re.I)
+
+
+def _is_back_id(rid: str) -> bool:
+    """Whether ``rid`` names a Back control (see ``_BACK_WORDS``)."""
+    last = re.split(r"[.:/]", rid)[-1]
+    words = [
+        w.lower() for part in re.split(r"[_-]", last) for w in re.findall(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])", part)
+    ]
+    return words.count("back") == 1 and set(words) <= _BACK_WORDS | {"back"}
+
+
+def _is_build_stamp(label: str) -> bool:
+    """Whether ``label`` reads like a build badge (see ``_STAMP_WORDS``)."""
+    tokens = [t for t in re.split(r"[\s·•|/,()\[\]]+", label.lower()) if t]
+    if len(tokens) < 3 or len(label) > 40:
+        return False
+    versions = [t for t in tokens if _STAMP_VERSION.fullmatch(t)]
+    others = [t for t in tokens if t not in versions and t not in _STAMP_WORDS and not _STAMP_OTHER.fullmatch(t)]
+    return bool(versions) and not others and any(t in _STAMP_ENVS for t in tokens)
+
+
+def _is_universal_chrome(e: CrawlElement) -> bool:
+    """Whether ``e`` is on every screen (see ``_FRAMEWORK_IDS``), so asserting it can never
+    tell one screen from another."""
+    rid = (e.resource_id or "").strip()
+    label = (e.content_desc or e.text or "").strip()
+    return (
+        rid in _FRAMEWORK_IDS
+        or e.class_name.removeprefix("XCUIElementType") in _FRAMEWORK_CLASSES
+        or _is_back_id(rid)
+        or label.lower() in _BACK_LABELS
+        or bool(_BADGE_ID.search(rid))
+        or _is_build_stamp(label)
+    )
+
+
+def _assertable(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> Callable[[CrawlElement], bool]:
+    """Whether an element of this screen may carry an assertion: not on every screen
+    (:func:`_is_universal_chrome`, or an item of such a bar — the "Markets" tab), not in the
+    screen beneath an overlay, and not crawl chrome (:func:`_chrome`). An element with an id of
+    its own is chrome by that id, when the id is what locates it: a "Card" quick action is not
+    the "Card" tab, but a settings row is found by its text, whatever id every row shares."""
+    own = _own(owned, chrome)
+    not_beneath = _own(owned, frozenset(key for key in chrome if key[0] == _SCREEN_ROOT))
+    bars = [b for b in owned if b.class_name.removeprefix("XCUIElementType") in _BAR_CLASSES]
+
+    def assertable(e: CrawlElement) -> bool:
+        if _is_universal_chrome(e) or any(_contains(b, e) for b in bars):
+            return False
+        if e.resource_id and e.resource_id not in (e.text, e.content_desc) and not _shares_resource_id(e, owned):
+            return ("id", e.resource_id) not in chrome and not_beneath(e)
+        return own(e)
+
+    return assertable
+
+
 # Semantic types worth asserting on a screen — the things a user acts on. Static
 # text, images, prices and decoration are left to the inventory, not the tests.
 _MEANINGFUL_TYPES = {"button", "input", "checkbox", "switch", "radio"}
@@ -534,10 +624,12 @@ def _chrome_key(e: CrawlElement, controls: List[CrawlElement]) -> tuple[str, str
 
 
 def _screen_keys(owned: List[CrawlElement]) -> tuple[set, set]:
-    """The screen's chrome keys (:func:`_chrome_key`) and, apart, its root's: ``("root", id)``
-    and every key inside that root under :data:`_IN_ROOT`."""
+    """The screen's chrome keys (:func:`_chrome_key`, and ``("id", id)`` for each id that is no
+    label — see :func:`_shape`) and, apart, its root's: ``("root", id)`` and every key inside
+    that root under :data:`_IN_ROOT`."""
     controls = _controls(owned)
     keys = {key for key in (_chrome_key(e, controls) for e in owned) if key[1]}
+    keys |= {("id", rid) for rid in _shape(owned)}
     in_root: set = set()
     root = _screen_root(owned)
     if root is not None:
@@ -732,14 +824,16 @@ def _unique(name: str, used: set) -> str:
     return candidate
 
 
-def _significant(owned: List[CrawlElement]) -> List[CrawlElement]:
+def _significant(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> List[CrawlElement]:
     """The elements worth a state assertion: one title landmark (so the screen is
-    identifiable) plus the actionable elements — not every label."""
+    identifiable) plus the actionable elements — not every label, and nothing that would be
+    shown on another screen just the same (:func:`_assertable`)."""
     from framework.crawler.classify import classify
 
-    landmark = _title_element(owned)  # a real title, not the first (maybe paragraph) text
-    actionable = [e for e in owned if classify(e)[0] in _MEANINGFUL_TYPES]
-    return ([landmark] if landmark else []) + actionable[:_MAX_SCREEN_ELEMENTS]
+    assertable = _assertable(owned, chrome)
+    landmark = _title_element(owned, chrome)  # a real title, not the first (maybe paragraph) text
+    actionable = [e for e in owned if classify(e)[0] in _MEANINGFUL_TYPES and assertable(e)]
+    return ([landmark] if landmark and assertable(landmark) else []) + actionable[:_MAX_SCREEN_ELEMENTS]
 
 
 def _value_elements(owned: List[CrawlElement]) -> List[CrawlElement]:
@@ -805,7 +899,7 @@ def _screen_cases(
     web_prefix_len = len(steps)  # asserts appended below get wrapped in a web context switch
     seen = set()
     owned = _owned(screen, app_package)
-    for element in _significant(owned):
+    for element in _significant(owned, chrome):
         selector = selector_for(element, owned, screen.platform)
         if selector is None or selector.value in seen:
             continue
@@ -831,7 +925,8 @@ def _screen_cases(
         # very thing a behavioural defect corrupts. Dedup on locator so we don't
         # pin the same element twice (e.g. a value that is also the landmark).
         pinned = set()
-        for element in _value_elements(owned):
+        assertable = _assertable(owned, chrome)
+        for element in filter(assertable, _value_elements(owned)):
             selector = selector_for(element, owned, screen.platform)
             if selector is None or selector.value in pinned:
                 continue
@@ -878,7 +973,9 @@ def _screen_cases(
 
 def _navigation_cases(result: CrawlResult, app_package: str) -> List[TestCase]:
     """Functional flows: from the start screen, tap an element and assert we
-    reached the destination screen (a distinctive element there is visible)."""
+    reached the destination screen (an element only it shows is visible)."""
+    from framework.crawler.graph import _locator_values, _unique_anchor  # lazy: graph imports this module
+
     if not result.screens:
         return []
     start_fp = next(iter(result.screens))
@@ -888,6 +985,7 @@ def _navigation_cases(result: CrawlResult, app_package: str) -> List[TestCase]:
     from_screen = result.screens.get(start_fp)
     from_elements = _owned(from_screen, app_package) if from_screen else []
     from_platform = from_screen.platform if from_screen else "android"
+    locator_values = _locator_values(result, app_package)
     for t in result.transitions:
         if getattr(t, "kind", "tap") in ("probe", "gate"):
             # a negative-data probe isn't a navigation; a synthetic gate edge (e.g.
@@ -902,33 +1000,12 @@ def _navigation_cases(result: CrawlResult, app_package: str) -> List[TestCase]:
             continue
         target = result.screens.get(to_fp)
         target_elements = _owned(target, app_package) if target else []
-        target_platform = target.platform if target else "android"
-        # Prefer a landmark that is *distinctive* to the destination — one whose
-        # identity isn't also on the start screen — so the assertion proves we
-        # actually navigated, not that shared chrome (a tab bar, a header) is still
-        # on screen. Fall back to any locatable element if nothing is unique.
-        start_keys = {(e.content_desc or e.text or e.resource_id) for e in from_elements}
-
-        def _distinctive(e: "CrawlElement") -> bool:
-            key = e.content_desc or e.text or e.resource_id
-            return bool(key) and key not in start_keys
-
-        # Never prove arrival by a generic error message: it is a bug, so once fixed and gone
-        # the navigation test would break for no reason.
-        provable = [e for e in target_elements if not is_generic_error(f"{e.text} {e.content_desc}")]
-        ranked_targets = sorted(provable, key=lambda e: 0 if _distinctive(e) else 1)
-        # The landmark must also clear the assertion score bar. A fully unlabelled
-        # destination (Compose/Flutter/game UI) otherwise lands on the positional
-        # XPath _structural_selector mints, which matches "the Nth View of that class"
-        # on the SOURCE screen too — so the navigation test passes without navigating.
-        landmark = next(
-            (
-                s
-                for s in (selector_for(e, target_elements, target_platform) for e in ranked_targets)
-                if s and s.score >= _ASSERTABLE_SCORE
-            ),
-            None,
-        )
+        # Arrival is proven by what only the destination shows — a locator that resolves on no
+        # other screen the crawl saw, its fallbacks stripped — never by what any screen could
+        # show (shared chrome, a Back control, a build badge) or a generic error message (a
+        # bug: once fixed and gone, the test would break for no reason). A fully unlabelled
+        # destination's positional XPath scores below the bar and never qualifies either.
+        landmark = _unique_anchor(to_fp, target, app_package, locator_values) if target else None
         if landmark is None:
             continue  # nothing on the destination can prove arrival — don't emit a case that cannot fail
         seen_taps.add(tap.value)
@@ -959,6 +1036,16 @@ def _navigation_cases(result: CrawlResult, app_package: str) -> List[TestCase]:
         )
         cases.append(TestCase(name=name, steps=steps, description=human))
     return cases
+
+
+def _trim_trailing_actions(steps: List[Step]) -> List[Step]:
+    """``steps`` without the actions after the last assertion — nothing checks what they did,
+    so a test ending on one claims more than it verifies. The switch back to the native
+    context that closes a WebView screen's checks stays."""
+    last = max((i for i, s in enumerate(steps) if s.action is ActionType.ASSERT), default=None)
+    if last is None:
+        return steps
+    return steps[: last + 1] + [s for s in steps[last + 1 :] if s.action is ActionType.SWITCH_CONTEXT]
 
 
 def _dedupe_cases(cases: List[TestCase]) -> List[TestCase]:
@@ -1095,6 +1182,10 @@ def build_test_model(
         from framework.crawler.graph import fuzz_form_cases
 
         cases.extend(fuzz_form_cases(result, app_package, graph=graph))
+
+    # A test ends on a check: an action after the last one is never verified.
+    for case in cases:
+        case.steps = _trim_trailing_actions(case.steps)
 
     # Collapse the near-duplicate cases overlapping crawl paths produce (a screen tested
     # via several routes, the same walk found twice) before naming — so the suite is a set
