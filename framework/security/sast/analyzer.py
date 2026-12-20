@@ -291,7 +291,7 @@ class SASTAnalyzer:
             except (OSError, UnicodeDecodeError):
                 loaded.append((path, None))
         scan_input = [(p, c) for p, c in loaded if c is not None]
-        crypto_by = _group_by_path(self.crypto_analyzer.analyze_files(scan_input)) if enable_crypto else {}
+        crypto_by = _group_by_path(self.crypto_analyzer.analyze_files(scan_input, root)) if enable_crypto else {}
         api_by = _group_by_path(self.api_analyzer.analyze_files(scan_input))
 
         mobile = _is_mobile_project(file_paths)

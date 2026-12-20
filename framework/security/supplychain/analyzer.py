@@ -40,18 +40,32 @@ class SupplyChainAnalyzer:
         self.gradle_parser = GradleDependencyParser()
         self.cocoapods_parser = CocoaPodsDependencyParser()
 
+    # What scan_directory reads, named in the "Not analysed" reason when it finds none of them.
+    READS = (
+        "requirements*.txt, pyproject.toml, package.json, "
+        "Gradle build files (with gradle/libs.versions.toml), Podfile.lock"
+    )
+
     def scan_directory(self, directory: Path) -> Tuple[List[Dependency], List[SupplyChainFinding]]:
         """Scan directory for dependencies and vulnerabilities"""
+        dependencies, findings, _, _ = self._scan(directory)
+        return dependencies, findings
+
+    def _scan(self, directory: Path) -> Tuple[List[Dependency], List[SupplyChainFinding], List[Path], List[str]]:
+        """Dependencies, findings, the manifest files read, and the build-file references left unresolved."""
         dependencies = []
         findings = []
+        manifests: List[Path] = []
 
         # Python
         for req_file in directory.rglob("requirements*.txt"):
+            manifests.append(req_file)
             deps = self.python_parser.parse_requirements(req_file)
             dependencies.extend(deps)
             findings.extend(self._check_python_vulnerabilities(deps))
 
         for pyproject in directory.rglob("pyproject.toml"):
+            manifests.append(pyproject)
             deps = self.python_parser.parse_pyproject(pyproject)
             dependencies.extend(deps)
             findings.extend(self._check_python_vulnerabilities(deps))
@@ -59,18 +73,20 @@ class SupplyChainAnalyzer:
         # JavaScript
         for package_json in directory.rglob("package.json"):
             if "node_modules" not in str(package_json):
+                manifests.append(package_json)
                 deps = self.js_parser.parse_package_json(package_json)
                 dependencies.extend(deps)
                 findings.extend(self._check_js_vulnerabilities(deps))
 
-        # Gradle
-        for gradle_file in directory.rglob("build.gradle*"):
-            deps = self.gradle_parser.parse_build_gradle(gradle_file)
-            dependencies.extend(deps)
-            findings.extend(self._check_gradle_vulnerabilities(deps))
+        # Gradle: Groovy and Kotlin DSL build files, resolved against the version catalogs.
+        gradle = self.gradle_parser.scan_project(directory)
+        manifests.extend(gradle.files_read)
+        dependencies.extend(gradle.dependencies)
+        findings.extend(self._check_gradle_vulnerabilities(gradle.dependencies))
 
         # CocoaPods
         for podfile_lock in directory.rglob("Podfile.lock"):
+            manifests.append(podfile_lock)
             deps = self.cocoapods_parser.parse_podfile_lock(podfile_lock)
             dependencies.extend(deps)
             findings.extend(self._check_cocoapods_vulnerabilities(deps))
@@ -78,7 +94,7 @@ class SupplyChainAnalyzer:
         # Check licenses
         findings.extend(self._check_licenses(dependencies))
 
-        return dependencies, findings
+        return dependencies, findings, manifests, gradle.unresolved
 
     def _check(
         self,
@@ -206,16 +222,20 @@ class SupplyChainAnalyzer:
                 "timestamp": datetime.now().isoformat(),
                 "tools": [{"name": "Mobiscout Framework", "version": "1.0.0"}],
             },
-            "components": [
-                {
-                    "type": "library",
-                    "name": dep.name,
-                    "version": dep.version,
-                    "purl": f"pkg:{dep.dep_type.value}/{dep.name}@{dep.version}",
-                }
-                for dep in dependencies
-            ],
+            "components": [self._sbom_component(dep) for dep in dependencies],
         }
+
+    @staticmethod
+    def _sbom_component(dep: Dependency) -> Dict[str, Any]:
+        """One CycloneDX component. A module whose version a BOM sets carries no version (none is
+        invented); a BOM is marked with a property, since it pins other components' versions."""
+        component: Dict[str, Any] = {"type": "library", "name": dep.name}
+        if dep.version:
+            component["version"] = dep.version
+        component["purl"] = f"pkg:{dep.dep_type.value}/{dep.name}" + (f"@{dep.version}" if dep.version else "")
+        if dep.bom:
+            component["properties"] = [{"name": "mobiscout:gradle:platform", "value": "BOM"}]
+        return component
 
     def get_summary(self, findings: List[SupplyChainFinding]) -> Dict[str, Any]:
         """Get analysis summary"""
@@ -262,10 +282,23 @@ class SupplyChainAnalyzer:
 
         This is the main entry point for CLI compatibility.
         """
-        dependencies, findings = self.scan_directory(project_path)
+        dependencies, findings, manifests, unresolved = self._scan(project_path)
 
         # Convert to CLI-compatible format
-        result = SupplyChainResult()
+        result = SupplyChainResult(unresolved=unresolved)
+        if not dependencies:
+            # Nothing resolved means nothing checked: say why instead of reporting a clean empty inventory.
+            if manifests:
+                example = manifests[0]
+                if example.is_relative_to(project_path):
+                    example = example.relative_to(project_path)
+                result.not_analysed = (
+                    f"read {len(manifests)} dependency manifest(s) in {project_path} (e.g. {example}) "
+                    "but resolved no dependency from them"
+                    + (f"; {len(unresolved)} unresolved reference(s), e.g. {unresolved[0]}" if unresolved else "")
+                )
+            else:
+                result.not_analysed = f"no dependency manifest it can read in {project_path} (reads {self.READS})"
 
         # Group dependencies by name and convert
         deps_by_name: Dict[str, DependencyWithVulns] = {}
@@ -276,6 +309,7 @@ class SupplyChainAnalyzer:
                     name=dep.name,
                     version=dep.version,
                     ecosystem=dep.dep_type.value,
+                    bom=dep.bom,
                 )
         result.dependencies = list(deps_by_name.values())
 
@@ -322,6 +356,7 @@ class SupplyChainAnalyzer:
                     if d.ecosystem in [e.value for e in DependencyType]
                     else DependencyType.PYTHON
                 ),
+                bom=d.bom,
             )
             for d in result.dependencies
         ]
