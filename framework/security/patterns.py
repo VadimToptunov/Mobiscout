@@ -233,25 +233,52 @@ STRUCTURAL_FP_PATTERNS = [
 ]
 
 
-# A value that NAMES a stored setting rather than being key material: lowercase words joined by
-# "." "_" "-" ("user_password_pref", "chaosbank.session.token") or a letters-only camelCase
-# identifier ("authTokenPref"). `PASSWORD_KEY = "user_password_pref"` is a preference-key
-# constant, not a hardcoded password: such a match is reported at low, "possible".
-_KEY_NAME = re.compile(r"[a-z]+\d*(?:[._-][a-z]+\d*)+|[a-z]+(?:[A-Z][a-z]+)+")
-# The quoted value assigned in a match or line: `NAME = "value"` / `name: "value"` (a secret
-# pattern's match may stop before the closing quote).
-_ASSIGNED_VALUE = re.compile(r"[=:]\s*[\"']([^\"']+)")
+# A preference-key constant NAMES a stored setting (`PASSWORD_KEY = "user_password_pref"`); it is
+# not a hardcoded password. The identifier is the signal, never the value alone: a real password
+# can look like a name ("correct-horse-battery-staple"). Such a match is reported at low,
+# "possible", only when the value is name-shaped AND the identifier says it is a setting name:
+#   - it starts or ends with pref/prefs/preference(s): PREF_PASSWORD, authTokenPref;
+#   - it is a stored field + "key": PASSWORD_KEY, TOKEN_KEY, passwordKey (not AES_KEY, secretKey);
+#   - an UPPER_SNAKE constant whose value restates it: SECRET_KEY = "secret_key",
+#     KEY_PASSWORD = "password" (a leading KEY_/PREF_/EXTRA_/ARG_ dropped).
+_ASSIGNMENT = re.compile(r"""["']?([A-Za-z_$][\w$]*)["']?\s*(?::\s*[\w.<>?\[\], ]+?\s*)?[=:]\s*@?["']([^"'\n]*)["']""")
+_NAME_SHAPED = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:[._-][A-Za-z0-9]+)*")
+_IDENTIFIER_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
+_PREF_WORDS = {"pref", "prefs", "preference", "preferences"}
+_STORED_FIELDS = {"password", "passwd", "pwd", "passcode", "pin", "token", "username", "user", "login", "email"}
+_NAME_PREFIXES = {"key", "pref", "prefs", "extra", "arg"}
 
 
-def looks_like_key_name(value: str) -> bool:
-    """Whether ``value`` reads as the name of a stored setting, not as a secret."""
-    return bool(_KEY_NAME.fullmatch(value))
+def _words(name: str) -> List[str]:
+    """``name`` split into lowercase words (snake, kebab, dotted and camelCase)."""
+    return [w.lower() for w in _IDENTIFIER_WORD.findall(name)]
 
 
-def assigned_value(text: str) -> str:
-    """The first quoted value assigned in ``text`` (``""`` when there is none)."""
-    m = _ASSIGNED_VALUE.search(text)
-    return m.group(1) if m else ""
+def assignment(text: str) -> Tuple[str, str]:
+    """The first ``identifier = "value"`` (or ``"key": "value"``) in ``text``; ``("", "")`` if none."""
+    m = _ASSIGNMENT.search(text)
+    return (m.group(1), m.group(2)) if m else ("", "")
+
+
+def names_a_setting(text: str) -> bool:
+    """Whether the assignment in ``text`` is a constant naming a stored setting (see above)."""
+    identifier, value = assignment(text)
+    words = _words(identifier)
+    if not words or not _NAME_SHAPED.fullmatch(value):
+        return False
+    if words[0] in _PREF_WORDS or words[-1] in _PREF_WORDS:
+        return True
+    if len(words) > 1 and words[-1] == "key" and words[-2] in _STORED_FIELDS:
+        return True
+    if not identifier.isupper():
+        return False
+    stated = words[1:] if words[0] in _NAME_PREFIXES else words
+    return _words(value) in (words, stated)
+
+
+def is_google_api_key(value: str) -> bool:
+    """Whether ``value`` is a Google/Firebase API key (``AIza...``), public by design."""
+    return bool(re.fullmatch(GOOGLE_API_KEY, value))
 
 
 def is_placeholder_value(value: str) -> bool:

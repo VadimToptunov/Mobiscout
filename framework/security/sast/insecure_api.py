@@ -29,14 +29,36 @@ _PLIST = frozenset({".plist"})
 # type is not a finding: TrustManagerFactory is how correct pinning code is written. These match
 # only an override that trusts every certificate/hostname, across lines.
 _COMMENTS = r"(?:\s*(?://[^\n]*|/\*.*?\*/))*"
+# A checkServerTrusted declaration: `{` opens a body checked by ``_does_nothing``; `= Unit` is empty.
+_CHECK_SERVER_TRUSTED = re.compile(
+    r"\bcheckServerTrusted\s*\([^)]*\)\s*(?::\s*Unit\s*)?(?:throws\s+[\w.,\s]+?)?\s*(?:\{|=\s*Unit\b)", re.S
+)
+# What a body that accepts every certificate may still hold: comments, strings, log calls, `;`
+# and a bare `return`. Anything else (a throw, a delegate call, a helper) may validate.
+_STRIPPED = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"', re.S)
+_LOG_CALL = re.compile(
+    r"\b(?:(?:android\.util\.)?Log|Timber|System\.(?:out|err)|log|logger|LOG|LOGGER)\.\w+\s*"
+    r"\((?:[^()]|\([^()]*\))*\)|\bprintln\s*\((?:[^()]|\([^()]*\))*\)"
+)
+_NO_OP = re.compile(r"[\s;]*(?:return\b[\s;]*)?")
+
+
+def _does_nothing(content: str, open_brace: int) -> bool:
+    """Whether the ``{...}`` body opening at ``open_brace`` only logs (or is empty)."""
+    depth = 0
+    for i in range(open_brace, len(content)):
+        depth += {"{": 1, "}": -1}.get(content[i], 0)
+        if depth == 0:
+            body = _LOG_CALL.sub("", _STRIPPED.sub("", content[open_brace + 1 : i]))
+            return bool(_NO_OP.fullmatch(body))
+    return False
+
+
 _TRUST_ALL = (
     (
-        # checkServerTrusted with an empty body ({}, a comment, a bare return) or Kotlin `= Unit`.
-        re.compile(
-            r"\bcheckServerTrusted\s*\([^)]*\)\s*(?::\s*Unit\s*)?(?:throws\s+[\w.,\s]+?)?"
-            r"(?:\{" + _COMMENTS + r"\s*(?:return\s*;?\s*)?\}|=\s*Unit\b)",
-            re.S,
-        ),
+        # checkServerTrusted whose body does nothing but log ({}, comments, `;`, a bare return,
+        # Log.d(...)) or Kotlin `= Unit`.
+        _CHECK_SERVER_TRUSTED,
         "X509TrustManager",
         "Custom X509TrustManager accepts every server certificate (checkServerTrusted does nothing)",
     ),
@@ -55,7 +77,7 @@ _TRUST_ALL = (
         # OkHttp `hostnameVerifier { _, _ -> true }`, Java `setHostnameVerifier((h, s) -> true)`;
         # or a library verifier that accepts all hostnames.
         re.compile(
-            r"(?i:hostnameverifier)\s*[({]\s*\(?[^(){};]*?\)?\s*->\s*\{?\s*(?:return\s+)?true\b"
+            r"(?i:hostnameverifier)\s*[({]\s*\(?[^(){};]*?\)?\s*->\s*\{?\s*(?:return(?:@\w+)?\s+)?true\b"
             r"|\b(?:AllowAllHostnameVerifier\s*\(|NoopHostnameVerifier(?:\.INSTANCE|\s*\())",
             re.S,
         ),
@@ -90,7 +112,10 @@ class InsecureAPIAnalyzer:
         "subprocess.call.*shell=True": (_PY, VT.COMMAND_INJECTION, None, None, "Shell injection with shell=True"),
         "tempfile.mktemp": (_PY, VT.RACE_CONDITION, None, "CWE-377", "Race condition in temp file creation"),
         "assert ": (_PY, VT.DEAD_CODE, Severity.LOW, "CWE-617", "Assert can be disabled in production"),
-        # Android/Java
+        # Android/Java. Running an OS command (CWE-78): command injection when an argument is
+        # user-controlled.
+        "Runtime.exec": (_JVM, VT.COMMAND_INJECTION, None, None, "OS command execution via Runtime.exec"),
+        "ProcessBuilder": (_JVM, VT.COMMAND_INJECTION, None, None, "OS command execution via ProcessBuilder"),
         "setJavaScriptEnabled(true)": (_JVM, VT.INSECURE_WEBVIEW, None, "CWE-79", "JavaScript enabled in WebView"),
         "setAllowFileAccess(true)": (_JVM, VT.INSECURE_WEBVIEW, None, "CWE-200", "File access enabled in WebView"),
         "addJavascriptInterface": (
@@ -158,6 +183,8 @@ class InsecureAPIAnalyzer:
         "exec(": r"(?:^|[^\w.])exec\(",
         "compile(": r"(?:^|[^\w.])compile\(",
         "subprocess.call.*shell=True": r"subprocess\.call.*shell=True",
+        "Runtime.exec": r"Runtime\.getRuntime\(\)\s*\.exec\(",
+        "ProcessBuilder": r"\bProcessBuilder\s*\(",
     }
 
     # Regex rules as ordered pattern STRINGS, so the whole set matches in ONE case-sensitive
@@ -186,6 +213,8 @@ class InsecureAPIAnalyzer:
         lines = content.splitlines()
         for rx, name, desc in _TRUST_ALL:
             for m in rx.finditer(content):
+                if rx is _CHECK_SERVER_TRUSTED and m.group().endswith("{") and not _does_nothing(content, m.end() - 1):
+                    continue
                 line_no = content.count("\n", 0, m.start()) + 1
                 severity, cwe = default_severity_and_cwe(VT.IMPROPER_CERT_VALIDATION)
                 out.setdefault(line_no, []).append(

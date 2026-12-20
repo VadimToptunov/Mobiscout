@@ -156,14 +156,30 @@ class CryptoAnalyzer:
 
     @staticmethod
     def _hardcoded_key(file_path: str, line_number: int, line: str) -> SASTFinding:
-        """A hardcoded-key finding; ``low`` and "possible" when the value names a stored setting
-        (``PASSWORD_KEY = "user_password_pref"``), not key material."""
-        if patterns.looks_like_key_name(patterns.assigned_value(line)):
+        """A hardcoded-key finding; ``low`` for a Google API key (public by design, protected by
+        its restrictions) and ``low``, "possible" for a constant naming a stored setting
+        (``PASSWORD_KEY = "user_password_pref"``, see ``patterns.names_a_setting``)."""
+        if patterns.is_google_api_key(patterns.assignment(line)[1]):
             return SASTFinding(
                 vulnerability_type=VulnerabilityType.HARDCODED_KEY,
                 severity=Severity.LOW,
-                title="Possible hardcoded key: the value looks like a storage key name",
-                description="The value reads as the name of a stored setting (a preferences / UserDefaults "
+                title="Google API key in code (public by design)",
+                description="A Google API key (AIza...) is designed to ship inside apps; what protects it "
+                "is its API-key restrictions, not secrecy.",
+                file_path=file_path,
+                line_number=line_number,
+                code_snippet=line.strip()[:100],
+                recommendation="In the Google Cloud console, restrict this key to your app (Android package "
+                "name + signing-certificate SHA-1, or iOS bundle id) and to only the APIs it needs",
+                cwe_id="CWE-321",
+                owasp_category="M10: Insufficient Cryptography",
+            )
+        if patterns.names_a_setting(line):
+            return SASTFinding(
+                vulnerability_type=VulnerabilityType.HARDCODED_KEY,
+                severity=Severity.LOW,
+                title="Possible hardcoded key: the constant looks like a storage key name",
+                description="The constant reads as the name of a stored setting (a preferences / UserDefaults "
                 "key), not as key material. Check that it is not used as a key or password.",
                 file_path=file_path,
                 line_number=line_number,

@@ -5,7 +5,9 @@
 - The TLS rules fire on an override that accepts everything, not on naming a TrustManager type
   (``TrustManagerFactory`` is how correct pinning code is written).
 - A Google API key (``AIza...``) is low: it ships in apps by design, restrictions protect it.
-- A preference-key constant (``PASSWORD_KEY = "user_password_pref"``) is low, "possible".
+- A preference-key constant (``PASSWORD_KEY = "user_password_pref"``) is low, "possible"; the
+  identifier decides, never the value alone (a real password can look like a name).
+- Java/Kotlin OS command execution (``Runtime.exec``, ``ProcessBuilder``) is command injection.
 - Non-Python taint is a line heuristic: at most low, "possible".
 - SARIF ``security-severity`` comes from our severity scale, not 7.0 for everything.
 """
@@ -160,6 +162,85 @@ def test_accept_all_hostname_verifiers_are_flagged(tmp_path):
     assert lines == [3, 6, 7]
 
 
+def test_trust_all_body_that_only_logs_or_holds_a_semicolon_is_flagged(tmp_path):
+    kt = _write(
+        tmp_path,
+        "Trust1.kt",
+        """
+        val tm = object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+            @SuppressLint("TrustAllX509TrustManager")
+            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                Log.d("TLS", "trusting ${authType.orEmpty()}") // accept
+            }
+            override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
+        }
+        """,
+    )
+    java = _write(
+        tmp_path,
+        "Trust2.java",
+        """
+        public void checkServerTrusted(final X509Certificate[] chain, final String authType) throws CertificateException {
+            ;
+        }
+        """,
+    )
+    assert [(f.line_number, f.severity) for f in _sast(kt)] == [(5, Severity.HIGH)]
+    assert [(f.line_number, f.severity) for f in _sast(java)] == [(2, Severity.HIGH)]
+
+
+def test_check_server_trusted_that_can_throw_is_not_a_finding(tmp_path):
+    src = _write(
+        tmp_path,
+        "Pinned.kt",
+        """
+        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+            Log.d("TLS", "checking")
+            if (chain.isNullOrEmpty()) throw CertificateException("empty chain")
+        }
+        """,
+    )
+    assert _sast(src) == []
+
+
+def test_labelled_return_true_hostname_verifier_is_flagged(tmp_path):
+    src = _write(
+        tmp_path,
+        "Trust3.kt",
+        """
+        val client = OkHttpClient.Builder()
+            .hostnameVerifier(HostnameVerifier { hostname, session -> return@HostnameVerifier true })
+            .build()
+        """,
+    )
+    assert [(f.line_number, f.cwe_id) for f in _sast(src)] == [(3, "CWE-297")]
+
+
+# --------------------------------------------------------------------------- JVM command execution
+
+
+def test_jvm_runtime_exec_and_process_builder_are_command_injection(tmp_path):
+    java = _write(
+        tmp_path,
+        "Cmd.java",
+        """
+        public class Cmd { void run(String userInput) throws Exception {
+            Process p = Runtime.getRuntime().exec("sh -c " + userInput);
+            new ProcessBuilder("sh", "-c", userInput).start(); } }
+        """,
+    )
+    kt = _write(
+        tmp_path, "Cmd.kt", 'fun run(userInput: String) { Runtime.getRuntime().exec(arrayOf("sh", "-c", userInput)) }\n'
+    )
+    expected = (Severity.HIGH, VulnerabilityType.COMMAND_INJECTION, "CWE-78")
+    assert [(f.line_number, f.severity, f.vulnerability_type, f.cwe_id) for f in _sast(java)] == [
+        (3, *expected),
+        (4, *expected),
+    ]
+    assert [(f.line_number, f.severity, f.vulnerability_type, f.cwe_id) for f in _sast(kt)] == [(1, *expected)]
+
+
 # --------------------------------------------------------------------------- secrets
 
 
@@ -175,6 +256,14 @@ def test_google_api_key_is_one_low_with_restrictions_advice(tmp_path):
     assert [f.risk_level for f in findings] == [RiskLevel.LOW]
     assert "restrict" in findings[0].remediation.lower()
     assert "designed to ship inside apps" in findings[0].description
+
+
+def test_google_key_on_an_api_key_name_is_one_low_in_both_scanners(tmp_path):
+    kt = _write(tmp_path, "Keys.kt", 'object Keys {\n    const val MAPS_API_KEY = "%s"\n}\n' % _google_key())
+    swift = _write(tmp_path, "Keys.swift", 'let googleApiKey = "%s"\n' % _google_key())
+    for src in (kt, swift):
+        assert [f.severity for f in _sast(src)] == [Severity.LOW]
+        assert [s.risk_level for s in HardcodedSecretsScanner().scan_file(src)] == [RiskLevel.LOW]
 
 
 def test_preference_key_constant_is_low_possible_in_both_scanners(tmp_path):
@@ -193,6 +282,49 @@ def test_preference_key_constant_is_low_possible_in_both_scanners(tmp_path):
 
     secrets = HardcodedSecretsScanner().scan_directory(tmp_path)
     assert secrets and all(s.risk_level == RiskLevel.LOW and s.metadata == {"confidence": "possible"} for s in secrets)
+
+
+def test_preference_key_constants_named_by_the_identifier_are_low(tmp_path):
+    src = _write(
+        tmp_path,
+        "Prefs.kt",
+        """
+        const val PREF_KEY_PASSWORD = "password"
+        const val KEY_PASSWORD = "KEY_PASSWORD"
+        private const val SECRET_KEY = "secret_key"
+        const val PASSWORD_KEY = "user_password_pref"
+        const val TOKEN_KEY = "com.bank.app.AUTH_TOKEN"
+        """,
+    )
+    keys = [f for f in _sast(src) if f.vulnerability_type == VulnerabilityType.HARDCODED_KEY]
+    assert sorted({f.line_number for f in keys}) == [2, 3, 4, 5, 6]
+    assert all(f.severity == Severity.LOW and f.metadata == {"confidence": "possible"} for f in keys)
+    secrets = HardcodedSecretsScanner().scan_file(src)
+    assert secrets and all(s.risk_level == RiskLevel.LOW for s in secrets)
+
+
+def test_name_shaped_password_on_a_non_key_identifier_keeps_its_severity(tmp_path):
+    # The value alone never downgrades: a real password can be words joined by - . _ or camelCase.
+    src = _write(
+        tmp_path,
+        "Creds.kt",
+        """
+        const val DB_PASSWORD = "correct-horse-battery-staple"
+        val password = "superSecretPassword"
+        private val secretKey = "my_super_secret_signing_key"
+        val adminPassword: String = "admin.root.toor"
+        val AES_KEY = "thisismysecretkey.v2"
+        """,
+    )
+    keys = [f for f in _sast(src) if f.vulnerability_type == VulnerabilityType.HARDCODED_KEY]
+    # (neither scanner reads past the `: String` annotation on line 5: not covered here)
+    assert sorted({f.line_number for f in keys}) == [2, 3, 4, 6]
+    assert all(f.severity == Severity.CRITICAL for f in keys)
+    secrets = HardcodedSecretsScanner().scan_file(src)
+    assert [(s.location.rsplit(":", 1)[1], s.risk_level) for s in secrets] == [
+        ("2", RiskLevel.HIGH),
+        ("3", RiskLevel.HIGH),
+    ]
 
 
 def test_real_key_material_keeps_its_severity(tmp_path):

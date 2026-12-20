@@ -124,6 +124,10 @@ class HardcodedSecretsScanner:
                 # Check for false positives
                 if self.is_false_positive(matched_text, context):
                     continue
+                # A Google API key is reported once, by its own spec: a generic label pattern
+                # (`MAPS_API_KEY = "AIza..."`) matching the same key would report it again, at high.
+                if pattern.name != "Google API Key" and re.search(patterns.GOOGLE_API_KEY, matched_text):
+                    continue
 
                 # Entropy check (if threshold > 0)
                 if pattern.entropy_threshold > 0:
@@ -139,16 +143,24 @@ class HardcodedSecretsScanner:
                 line_num = content[: match.start()].count("\n") + 1
 
                 vuln_id = hashlib.sha256(f"{filename}:{line_num}:{pattern.name}".encode()).hexdigest()[:12]
-                vulnerabilities.append(self._vulnerability(pattern, matched_text, filename, line_num, vuln_id))
+                # The whole assignment (`const val PASSWORD_KEY = "..."`): the identifier decides
+                # whether the value names a stored setting.
+                line_start = content.rfind("\n", 0, match.start()) + 1
+                line_end = content.find("\n", match.end())
+                statement = content[line_start : line_end if line_end != -1 else len(content)]
+                vulnerabilities.append(
+                    self._vulnerability(pattern, matched_text, statement, filename, line_num, vuln_id)
+                )
 
         return vulnerabilities
 
     @staticmethod
     def _vulnerability(
-        pattern: SecretPattern, matched_text: str, filename: str, line_num: int, vuln_id: str
+        pattern: SecretPattern, matched_text: str, statement: str, filename: str, line_num: int, vuln_id: str
     ) -> SecurityVulnerability:
         """The finding for one match: low for a public-by-design Google key, low and "possible" for
-        a labelled value that names a stored setting, otherwise at the pattern's severity."""
+        a labelled value whose ``statement`` is a constant naming a stored setting, otherwise at the
+        pattern's severity."""
         risk_level = pattern.severity
         title = f"Hardcoded {pattern.name} Detected"
         description = (
@@ -165,11 +177,11 @@ class HardcodedSecretsScanner:
         metadata = {}
         if pattern.name in _PUBLIC_BY_DESIGN:
             description, remediation = _PUBLIC_KEY_DESCRIPTION, _PUBLIC_KEY_REMEDIATION
-        elif pattern.name in _NAMEABLE and patterns.looks_like_key_name(patterns.assigned_value(matched_text)):
+        elif pattern.name in _NAMEABLE and patterns.names_a_setting(statement):
             risk_level = RiskLevel.LOW
-            title = f"Possible {pattern.name}: the value looks like a storage key name"
+            title = f"Possible {pattern.name}: the constant looks like a storage key name"
             description = (
-                "The value reads as the name of a stored setting (a preferences / UserDefaults key), "
+                "The constant reads as the name of a stored setting (a preferences / UserDefaults key), "
                 "not as a secret. Check that it is not used as a password or key."
             )
             remediation = "If this is only a setting name, nothing to do; otherwise move the secret out of the code."
