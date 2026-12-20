@@ -33,17 +33,17 @@ def _screen(fp, els):
 def _result():
     res = CrawlResult(
         screens={
-            "A": _screen("A", [_btn("Login", "id/login"), _btn("Help", "id/help")]),
-            "B": _screen("B", [_btn("Catalog", "id/cat"), _btn("Back", "id/back")]),
-            "C": _screen("C", [_btn("Buy", "id/buy")]),
-            "D": _screen("D", [_btn("Profile", "id/prof")]),
+            "A": _screen("A", [_btn("Login", "com.example:id/login"), _btn("Help", "com.example:id/help")]),
+            "B": _screen("B", [_btn("Catalog", "com.example:id/cat"), _btn("Back", "com.example:id/back")]),
+            "C": _screen("C", [_btn("Buy", "com.example:id/buy")]),
+            "D": _screen("D", [_btn("Profile", "com.example:id/prof")]),
         }
     )
     res.transitions = [
-        ("A", _btn("Login", "id/login"), "B"),
-        ("B", _btn("Catalog", "id/cat"), "C"),
-        ("B", _btn("Back", "id/back"), "A"),  # A<->B cycle
-        ("A", _btn("Help", "id/help"), "D"),
+        ("A", _btn("Login", "com.example:id/login"), "B"),
+        ("B", _btn("Catalog", "com.example:id/cat"), "C"),
+        ("B", _btn("Back", "com.example:id/back"), "A"),  # A<->B cycle
+        ("A", _btn("Help", "com.example:id/help"), "D"),
     ]
     return res
 
@@ -64,7 +64,7 @@ def test_edges_are_typed_and_locatable():
     g = G.build_graph(_result(), "com.x")
     e = next(e for e in g.edges if e.label == "Login")
     assert e.element_type == "button"
-    assert e.locator == "id=id/login"
+    assert e.locator == "id=com.example:id/login"
 
 
 def test_shortest_paths_and_edge_coverage():
@@ -90,16 +90,16 @@ def _linear_result():
     """A -> B -> C -> D chain (a login->catalog->cart->pay style flow)."""
     res = CrawlResult(
         screens={
-            "A": _screen("A", [_btn("Login", "id/login")]),
-            "B": _screen("B", [_btn("Catalog", "id/cat")]),
-            "C": _screen("C", [_btn("AddToCart", "id/add")]),
-            "D": _screen("D", [_btn("Pay", "id/pay")]),
+            "A": _screen("A", [_btn("Login", "com.example:id/login")]),
+            "B": _screen("B", [_btn("Catalog", "com.example:id/cat")]),
+            "C": _screen("C", [_btn("AddToCart", "com.example:id/add")]),
+            "D": _screen("D", [_btn("Pay", "com.example:id/pay")]),
         }
     )
     res.transitions = [
-        ("A", _btn("Login", "id/login"), "B"),
-        ("B", _btn("Catalog", "id/cat"), "C"),
-        ("C", _btn("AddToCart", "id/add"), "D"),
+        ("A", _btn("Login", "com.example:id/login"), "B"),
+        ("B", _btn("Catalog", "com.example:id/cat"), "C"),
+        ("C", _btn("AddToCart", "com.example:id/add"), "D"),
     ]
     return res
 
@@ -148,13 +148,13 @@ def test_paths_fill_forms_with_typed_samples():
     res = CrawlResult(
         screens={
             "A": login,
-            "B": _screen("B", [_btn("Catalog", "id/cat")]),
-            "C": _screen("C", [_btn("Buy", "id/buy")]),
+            "B": _screen("B", [_btn("Catalog", "com.example:id/cat")]),
+            "C": _screen("C", [_btn("Buy", "com.example:id/buy")]),
         }
     )
     res.transitions = [
         ("A", _el("android.widget.Button", text="Login", rid="com.x:id/login"), "B"),
-        ("B", _btn("Catalog", "id/cat"), "C"),
+        ("B", _btn("Catalog", "com.example:id/cat"), "C"),
     ]
     case = G.multi_step_cases(res, "com.x")[0]
     types = [s for s in case.steps if s.action.value == "type"]
@@ -170,19 +170,19 @@ def test_cycles_found_when_reachable_only_through_shared_node():
     Tarjan SCC pass finds it."""
     res = CrawlResult(
         screens={
-            "A": _screen("A", [_btn("toB", "id/b"), _btn("toC", "id/c")]),
-            "B": _screen("B", [_btn("toC", "id/c2")]),
-            "C": _screen("C", [_btn("toD", "id/d")]),
-            "D": _screen("D", [_btn("toC", "id/c3")]),
+            "A": _screen("A", [_btn("toB", "com.example:id/b"), _btn("toC", "com.example:id/c")]),
+            "B": _screen("B", [_btn("toC", "com.example:id/c2")]),
+            "C": _screen("C", [_btn("toD", "com.example:id/d")]),
+            "D": _screen("D", [_btn("toC", "com.example:id/c3")]),
         }
     )
     # A->B->C, A->C (so C is visited via the A->C branch first), then C<->D.
     res.transitions = [
-        ("A", _btn("toB", "id/b"), "B"),
-        ("A", _btn("toC", "id/c"), "C"),
-        ("B", _btn("toC", "id/c2"), "C"),
-        ("C", _btn("toD", "id/d"), "D"),
-        ("D", _btn("toC", "id/c3"), "C"),
+        ("A", _btn("toB", "com.example:id/b"), "B"),
+        ("A", _btn("toC", "com.example:id/c"), "C"),
+        ("B", _btn("toC", "com.example:id/c2"), "C"),
+        ("C", _btn("toD", "com.example:id/d"), "D"),
+        ("D", _btn("toC", "com.example:id/c3"), "C"),
     ]
     g = G.build_graph(res, "com.x")
     cyclic_nodes = {n for comp in g.cycles() for n in comp}
@@ -194,10 +194,10 @@ def test_cycles_found_when_reachable_only_through_shared_node():
 def test_cycles_deep_chain_does_not_recursionerror():
     """A long chain must not overflow the stack — the old recursive DFS did."""
     n = 3000
-    screens = {str(i): _screen(str(i), [_btn("next", f"id/{i}")]) for i in range(n)}
+    screens = {str(i): _screen(str(i), [_btn("next", f"com.example:id/{i}")]) for i in range(n)}
     res = CrawlResult(screens=screens)
-    res.transitions = [(str(i), _btn("next", f"id/{i}"), str(i + 1)) for i in range(n - 1)]
-    res.transitions.append((str(n - 1), _btn("next", f"id/{n - 1}"), "0"))  # close the loop
+    res.transitions = [(str(i), _btn("next", f"com.example:id/{i}"), str(i + 1)) for i in range(n - 1)]
+    res.transitions.append((str(n - 1), _btn("next", f"com.example:id/{n - 1}"), "0"))  # close the loop
     g = G.build_graph(res, "com.x")
     assert g.metrics()["cycles"] == 1  # the whole chain is one big SCC
 
@@ -206,19 +206,19 @@ def test_paths_prioritised_deepest_first():
     """With a shallow and a deep path, the deep one ranks first (survives the cap)."""
     res = CrawlResult(
         screens={
-            "A": _screen("A", [_btn("Deep", "id/deep"), _btn("Shallow", "id/sh")]),
-            "B": _screen("B", [_btn("On", "id/on")]),
-            "C": _screen("C", [_btn("Buy", "id/buy")]),
-            "D": _screen("D", [_btn("End", "id/end")]),
-            "E": _screen("E", [_btn("Leaf", "id/leaf")]),
+            "A": _screen("A", [_btn("Deep", "com.example:id/deep"), _btn("Shallow", "com.example:id/sh")]),
+            "B": _screen("B", [_btn("On", "com.example:id/on")]),
+            "C": _screen("C", [_btn("Buy", "com.example:id/buy")]),
+            "D": _screen("D", [_btn("End", "com.example:id/end")]),
+            "E": _screen("E", [_btn("Leaf", "com.example:id/leaf")]),
         }
     )
     res.transitions = [
-        ("A", _btn("Deep", "id/deep"), "B"),
-        ("B", _btn("On", "id/on"), "C"),
-        ("C", _btn("Buy", "id/buy"), "D"),  # deep path A->B->C->D
-        ("A", _btn("Shallow", "id/sh"), "E"),
-        ("E", _btn("Leaf", "id/leaf"), "A"),  # shallow branch
+        ("A", _btn("Deep", "com.example:id/deep"), "B"),
+        ("B", _btn("On", "com.example:id/on"), "C"),
+        ("C", _btn("Buy", "com.example:id/buy"), "D"),  # deep path A->B->C->D
+        ("A", _btn("Shallow", "com.example:id/sh"), "E"),
+        ("E", _btn("Leaf", "com.example:id/leaf"), "A"),  # shallow branch
     ]
     cases = G.multi_step_cases(res, "com.x", max_cases=1)
     assert len(cases) == 1

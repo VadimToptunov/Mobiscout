@@ -13,6 +13,7 @@ be serialized as JSON fixtures for golden-file tests (no device required).
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional
@@ -133,6 +134,19 @@ class Selector:
             description=data.get("description", ""),
             fallbacks=[cls.from_dict(f) for f in data.get("fallbacks", [])],
         )
+
+
+_RESOURCE_ID_XPATH = re.compile(r"""//\*\[@resource-id=(?:"([^"]*)"|'([^']*)')\]""")
+
+
+def bare_resource_id(sel: Selector) -> Optional[str]:
+    """The bare resource-id (no ``:id/``: a Compose testTag or React Native testID) an
+    Android ``//*[@resource-id="..."]`` locator names, or None for any other selector.
+    A bare id is located by that XPath because UiAutomator2 rewrites a bare ID lookup to
+    ``<pkg>:id/<id>`` and never finds it."""
+    m = _RESOURCE_ID_XPATH.fullmatch(sel.value) if sel.strategy is SelectorStrategy.XPATH else None
+    rid = None if m is None else (m.group(1) if m.group(1) is not None else m.group(2))
+    return rid if rid is not None and ":id/" not in rid else None
 
 
 @dataclass

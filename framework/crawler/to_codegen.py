@@ -160,6 +160,11 @@ def _xpath_literal(value: str) -> str:
     return "concat(" + ", '\"', ".join(f'"{p}"' for p in pieces) + ")"
 
 
+def _resource_id_xpath(rid: str) -> str:
+    """The Android XPath that locates a bare resource-id (a Compose testTag) as-is."""
+    return f"//*[@resource-id={_xpath_literal(rid)}]"
+
+
 def _xpath_by_label(value: str) -> str:
     """An iOS-safe XPath that locates an element by its visible label / name."""
     lit = _xpath_literal(value)
@@ -242,8 +247,13 @@ def _selector_for(element: CrawlElement, platform: str = "android") -> Optional[
         if cd:
             candidates.append(Selector(SelectorStrategy.ACCESSIBILITY_ID, cd, score=0.95, description=label))
         rid = (element.resource_id or "").strip()
-        if rid:
+        if rid and ":id/" in rid:
             candidates.append(Selector(SelectorStrategy.ID, rid, score=0.90, description=label))
+        elif rid:
+            # A bare resource-id is a Compose testTag (testTagsAsResourceId) or a React
+            # Native testID. UiAutomator2 rewrites a bare ID lookup to "<pkg>:id/<id>" and
+            # never finds it, but an XPath on @resource-id matches it as-is.
+            candidates.append(Selector(SelectorStrategy.XPATH, _resource_id_xpath(rid), score=0.90, description=label))
         txt = (element.text or "").strip()
         if txt:
             # A text locator is already the least-stable tier; if the text itself
@@ -379,7 +389,7 @@ def _exact_among_siblings(
     label = label.strip()
     if not label or _has_data_digits(label):
         return own
-    id_score = max(s.score for s in [own, *own.fallbacks] if s.value == rid)
+    id_score = max(s.score for s in [own, *own.fallbacks] if s.value in (rid, _resource_id_xpath(rid)))
     combined = Selector(
         SelectorStrategy.XPATH,
         f"//*[@{id_attr}={_xpath_literal(rid)} and @{attr}={_xpath_literal(label)}]",

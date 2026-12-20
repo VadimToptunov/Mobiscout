@@ -187,7 +187,7 @@ def _wrong_destination(app: dict, result: CrawlResult) -> dict:
 
 def _tests_tapping_eur(kit):
     """Names of the kit's tests that tap EUR (flat: a click on its locator; POM: its tap method)."""
-    tap = re.compile(r'"home\.currencySegment\.EUR"\),[^\n]*e\.click\(\)|\.tap_eur\(\)')
+    tap = re.compile(r'"home\.currencySegment\.EUR\\"\]"\),[^\n]*e\.click\(\)|\.tap_eur\(\)')
     names = set()
     for path in kit.rglob("test_*.py"):
         for body in re.split(r"\n(?=def test_)", path.read_text(encoding="utf-8"))[1:]:
@@ -384,8 +384,8 @@ def test_a_banking_screen_named_by_a_back_word_is_reached_and_checked():
     result.transitions = [Transition("home", rewards_btn, "rewards"), Transition("home", dispute_btn, "dispute")]
     model = build_test_model(result, APP, app_activity=".Main")
     by_name = {c.name: c for c in model.cases}
-    assert _asserted(by_name["tapping_rewards_opens_wallet"]) == {"rewards.cashBack"}
-    assert _asserted(by_name["tapping_dispute_a_payment_opens_wallet"]) == {"card.chargeBack"}
+    assert _asserted(by_name["tapping_rewards_opens_wallet"]) == {'//*[@resource-id="rewards.cashBack"]'}
+    assert _asserted(by_name["tapping_dispute_a_payment_opens_wallet"]) == {'//*[@resource-id="card.chargeBack"]'}
     fm = build_framework_model(result, model, APP)
     assert all(p.identity for p in fm.pages), [(p.name, p.identity) for p in fm.pages]
     assert not fm.skipped, [(s.name, s.skip) for s in fm.skipped]

@@ -10,8 +10,9 @@ surface here, and some IR concepts have no Espresso equivalent:
                   emitter can skip/annotate it.
   * fallbacks  -> Espresso resolves a single matcher; the primary is used and
                   fallbacks are not expressed at runtime.
-  * a Jetpack Compose testTag (a bare id that is no R.id name, or any bare id
-                  in a Compose app) -> refused: it names a Compose node, which no
+  * a Jetpack Compose testTag (a bare id that is no R.id name, any bare id in
+                  a Compose app, or the ``//*[@resource-id="<tag>"]`` XPath a crawl
+                  locates a bare id by) -> refused: it names a Compose node, which no
                   View matcher reaches.
 
 This is the honest "separate model" the Espresso flavour requires.
@@ -22,7 +23,14 @@ from __future__ import annotations
 from typing import Optional
 
 from framework.codegen.emitters._kotlin_common import kotlin_str
-from framework.codegen.ir import FLUTTER_STRATEGIES, Selector, SelectorStrategy, TestModel, unsupported_flutter
+from framework.codegen.ir import (
+    FLUTTER_STRATEGIES,
+    Selector,
+    SelectorStrategy,
+    TestModel,
+    bare_resource_id,
+    unsupported_flutter,
+)
 
 
 def resource_id_segment(value: str) -> str:
@@ -43,7 +51,8 @@ def unsupported_compose_tag(tag: str) -> ValueError:
         f"The Espresso kit refuses this app: {tag!r} is a Jetpack Compose testTag, not an Android "
         f"View id, and Espresso's View matchers (withId(R.id...)) can neither name nor find a Compose "
         f"node, so the tests would not compile. Generate an Appium kit instead (python_pytest, "
-        f"java_testng, kotlin_appium, ...): it locates testTags exposed with testTagsAsResourceId. "
+        f"java_testng, kotlin_appium, ...): it locates testTags exposed with testTagsAsResourceId by "
+        f"XPath on @resource-id. "
         f"Mobiscout has no Compose test target (createComposeRule / onNodeWithTag) yet."
     )
 
@@ -76,6 +85,10 @@ def matcher_expr(sel: Optional[Selector], toolkit: str = "native") -> Optional[s
     if s is SelectorStrategy.CLASS_NAME:
         return f"withClassName(equalTo({kotlin_str(sel.value)}))"
     if s is SelectorStrategy.XPATH:
+        # A bare resource-id is located by ``//*[@resource-id="<tag>"]``: still a testTag.
+        tag = bare_resource_id(sel)
+        if tag is not None:
+            raise unsupported_compose_tag(tag)
         return None
     raise ValueError(f"Unsupported selector strategy for Espresso: {s}")
 

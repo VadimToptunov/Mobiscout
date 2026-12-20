@@ -17,7 +17,7 @@ def test_inventory_json_lists_screens_elements_flows():
     # each element carries a recommended locator
     assert all("locator" in e for e in s1["elements"])
     # login button element exposes a usable locator
-    assert any(e["locator"]["value"] == "id/login" for e in s1["elements"])
+    assert any(e["locator"]["value"] == "com.example.app:id/login" for e in s1["elements"])
     # flows reference screen indices
     assert data["flows"] and all("from" in f and "to" in f and "tap" in f for f in data["flows"])
     # json serialisable
