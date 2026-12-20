@@ -98,11 +98,32 @@ public abstract class BasePage({{ driver }} driver)
         throw new NoSuchElementException($"'{name}' not found on the {Screen} screen within {Timeout.TotalSeconds}s");
     }
 
+    /// <summary>
+    /// <paramref name="action"/> applied to the element. A screen that re-renders between finding the
+    /// element and acting on it leaves a stale reference: find it afresh and retry, until the timeout
+    /// runs out — then the stale error stands.
+    /// </summary>
+    private T OnElement<T>(string name, Func<IWebElement, T> action)
+    {
+        var deadline = DateTime.UtcNow + Timeout;
+        while (true)
+        {
+            try
+            {
+                return action(Find(name));
+            }
+            catch (StaleElementReferenceException) when (DateTime.UtcNow <= deadline)
+            {
+                // the screen re-rendered under the reference — find the element afresh
+            }
+        }
+    }
+
     protected bool IsVisible(string name)
     {
         try
         {
-            return Find(name).Displayed;
+            return OnElement(name, element => element.Displayed);
         }
         catch (NoSuchElementException)
         {
@@ -123,21 +144,28 @@ public abstract class BasePage({{ driver }} driver)
         }
     }
 
-    protected string TextOf(string name) => Find(name).Text;
+    protected string TextOf(string name) => OnElement(name, element => element.Text);
 
-    protected bool IsEnabledElement(string name) => Find(name).Enabled;
+    protected bool IsEnabledElement(string name) => OnElement(name, element => element.Enabled);
 
     protected void Tap(string name)
     {
-        Find(name).Click();
+        OnElement(name, element =>
+        {
+            element.Click();
+            return true;
+        });
         Settle();
     }
 
     protected void Type(string name, string value)
     {
-        var field = Find(name);
-        field.Clear(); // replace, don't append to whatever the field held
-        field.SendKeys(value);
+        OnElement(name, field =>
+        {
+            field.Clear(); // replace, don't append to whatever the field held
+            field.SendKeys(value);
+            return true;
+        });
         Settle();
     }
 

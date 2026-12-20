@@ -12,6 +12,7 @@ import mobiscout.support.Platform
 {% endif %}
 import org.openqa.selenium.By
 import org.openqa.selenium.NoSuchElementException
+import org.openqa.selenium.StaleElementReferenceException
 import org.openqa.selenium.TimeoutException
 import org.openqa.selenium.WebElement
 import org.openqa.selenium.support.ui.WebDriverWait
@@ -67,9 +68,25 @@ abstract class BasePage(protected val driver: AppiumDriver) {
         throw NoSuchElementException("'$name' not found on the $screen screen within ${TIMEOUT.seconds}s")
     }
 
+    /**
+     * [action] applied to the element. A screen that re-renders between finding the element and
+     * acting on it leaves a stale reference: find it afresh and retry, until TIMEOUT runs out —
+     * then the stale error stands.
+     */
+    private fun <T> onElement(name: String, action: (WebElement) -> T): T {
+        val deadline = System.nanoTime() + TIMEOUT.toNanos()
+        while (true) {
+            try {
+                return action(find(name))
+            } catch (e: StaleElementReferenceException) {
+                if (System.nanoTime() > deadline) throw e
+            }
+        }
+    }
+
     protected fun isVisible(name: String): Boolean =
         try {
-            find(name).isDisplayed
+            onElement(name) { it.isDisplayed }
         } catch (e: NoSuchElementException) {
             false
         }
@@ -82,9 +99,9 @@ abstract class BasePage(protected val driver: AppiumDriver) {
             false
         }
 
-    protected fun textOf(name: String): String = find(name).text
+    protected fun textOf(name: String): String = onElement(name) { it.text }
 
-    protected fun isEnabled(name: String): Boolean = find(name).isEnabled
+    protected fun isEnabled(name: String): Boolean = onElement(name) { it.isEnabled }
 
     /** Press the system Back. */
     fun goBack() {
@@ -93,14 +110,14 @@ abstract class BasePage(protected val driver: AppiumDriver) {
     }
 
     protected fun tap(name: String) {
-        find(name).click()
+        onElement(name) { it.click() }
         settle()
     }
 
     protected fun type(name: String, value: String) {
-        find(name).apply {
-            clear() // replace, don't append to whatever the field held
-            sendKeys(value)
+        onElement(name) {
+            it.clear() // replace, don't append to whatever the field held
+            it.sendKeys(value)
         }
         settle()
     }

@@ -15,6 +15,8 @@ Model JSON: {"start": int, "screens": [[[by, value], ...], ...],
              "reveals": [[screen_idx, by, value], ...],  # revealed only after a scroll
              "crashes": [[screen_idx, by, value], ...],  # tapping it kills the app
              "back_works": bool,  # false: Back does nothing (a broken back stack)
+             "stale_once": [[by, value], ...],  # a re-rendering element: the first action on
+                                                # it in a session fails stale; a re-find works
              "session_killers": [[screen_idx, by, value], ...]}  # tapping it kills the SESSION
                                                                 # (an Appium/driver crash): every
                                                                 # command fails until a new one opens
@@ -39,6 +41,12 @@ class WebDriverException(Exception):
     """Selenium's base driver error. The kit catches it to ride out a transient
     "Timed out waiting for the root AccessibilityNodeInfo" from an animating screen, so
     the stub has to expose it or the emitted module won't even import."""
+
+    pass
+
+
+class StaleElementReferenceException(WebDriverException):
+    """The screen re-rendered between finding an element and acting on it."""
 
     pass
 
@@ -72,22 +80,27 @@ class _Element:
 
     def click(self):
         self._driver._check()
+        self._driver._go_stale(self._by, self._value)
         self._driver._apply_transition(self._by, self._value)
 
     def send_keys(self, *args, **_k):
+        self._driver._go_stale(self._by, self._value)
         self._driver._typed[(self._by, self._value)] = str(args[0]) if args else ""
 
     def clear(self):
-        pass
+        self._driver._go_stale(self._by, self._value)
 
     def is_displayed(self):
+        self._driver._go_stale(self._by, self._value)
         return True
 
     def is_enabled(self):
+        self._driver._go_stale(self._by, self._value)
         return True
 
     @property
     def text(self):
+        self._driver._go_stale(self._by, self._value)
         return ""
 
 
@@ -107,6 +120,7 @@ class _Driver:
         self._start = model.get("start", 0)
         self._revealed = set()  # (screen, by, value) unlocked by a scroll
         self._typed = {}  # (by, value) -> text, to model input validation
+        self._stale_once = {tuple(loc) for loc in model.get("stale_once", [])}
         self.current = self._start
 
     # navigation
@@ -125,6 +139,12 @@ class _Driver:
     def _check(self):
         if self._dead:
             raise WebDriverException("invalid session id: the session is gone")
+
+    def _go_stale(self, by, value):
+        """The first action on a re-rendering element finds the reference expired."""
+        if (by, value) in self._stale_once:
+            self._stale_once.discard((by, value))
+            raise StaleElementReferenceException(f"{by}={value} has expired from the internal cache")
 
     def _apply_transition(self, by, value):
         if (self.current, by, value) in self._killers:
@@ -232,6 +252,7 @@ def _install(model):
     sel_exc.NoSuchElementException = NoSuchElementException
     sel_exc.TimeoutException = TimeoutException
     sel_exc.WebDriverException = WebDriverException
+    sel_exc.StaleElementReferenceException = StaleElementReferenceException
     sel_wd = types.ModuleType("selenium.webdriver")
     sel_support = types.ModuleType("selenium.webdriver.support")
     sel_ui = types.ModuleType("selenium.webdriver.support.ui")

@@ -717,3 +717,24 @@ def test_without_the_health_check_the_dead_session_would_fail_everything_after_i
     app["session_killers"] = [[0, by, value] for by, value in _element_chain(result, "home", -1)]
     out = _run_pytest(kit, app, verbose=True).stdout
     assert not any("home" in ln and " PASSED" in ln for ln in out.splitlines()), out
+
+
+def _re_rendering(app: dict) -> dict:
+    """The app with every element re-rendering under the kit: the first action on each in a
+    session — a visibility check, a tap, a read, typing — finds the reference expired."""
+    app["stale_once"] = sorted({tuple(loc) for screen in app["screens"] for loc in screen})
+    return app
+
+
+@pytest.mark.parametrize("flavour", ["pytest", "pytest_bdd", "behave"])
+def test_kit_survives_a_screen_that_re_renders_under_it(tmp_path, flavour):
+    # Live on an iOS simulator: a tap re-rendered the screen, so has_x() found the element
+    # and then is_displayed() hit "stale element reference" — red on an element in plain
+    # view. The base page must find it afresh and retry, not fail.
+    if flavour != "pytest":
+        pytest.importorskip("behave" if flavour == "behave" else "pytest_bdd")
+    result = _shared_chrome()
+    kit = _emit_pom_kit(result, tmp_path) if flavour == "pytest" else _emit_python_bdd_kit(result, tmp_path, flavour)
+    app = _re_rendering(_fake_app(result, "com.x"))
+    proc = _run_pytest(kit, app, verbose=True) if flavour == "pytest" else _run_python_bdd(kit, app, flavour)
+    assert proc.returncode == 0, f"{flavour} kit failed on a re-rendering app:\n{proc.stdout}\n{proc.stderr}"
