@@ -48,13 +48,13 @@ plotly>=6.9.0
 # Pin black exactly: formatting changes between black releases, so an
 # unpinned version makes `black --check` in CI fail against code formatted
 # with a different version. Bump deliberately (and reformat) when upgrading.
-black==26.10.1
+black==26.12.0
 flake8>=6.0.0
 mypy>=1.5.0
 pytest-cov>=4.1.0
 
 # Phase 5: Enterprise Integration
-pytest-xdist>=3.8.0          # Parallel test execution
+pytest-xdist>=3.9.0          # Parallel test execution
 pytest-rerunfailures>=16.7   # Retry failed tests
 allure-pytest>=2.16.2        # Allure reporting
 pytest-html>=4.2.0           # HTML reports
