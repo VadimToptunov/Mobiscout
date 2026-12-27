@@ -226,7 +226,7 @@ def test_a_blocked_tab_is_dropped_but_the_rest_of_the_bar_is_still_learned():
     )  # fmt: skip
     c = _crawler(FakeApp({"home": home}, {}, "home"))
     c._learn_nav_bar(parse_screen(home))
-    assert sorted(text for _cls, _desc, text in c._nav_keys) == ["Cards", "Home", "Profile"]
+    assert sorted(text for _cls, _desc, text, _rid in c._nav_keys) == ["Cards", "Home", "Profile"]
 
 
 def test_a_labelled_control_is_judged_by_its_label_not_by_the_flow_its_id_names():
