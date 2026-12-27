@@ -139,6 +139,12 @@ def _control_name(element: CrawlElement) -> str:
     return element.label.strip() or _id_words(element.resource_id) or "an unlabelled control"
 
 
+def _last_restart(result: CrawlResult) -> str:
+    """The crawl's last restart of the app so far (CrawlResult.restarts), or "" before any: a way
+    back lost after it is put down to the restart, one lost before it is not."""
+    return result.restarts[-1] if result.restarts else ""
+
+
 def note_empty_screens(result: CrawlResult, app_package: str) -> None:
     """Put every screen the crawl could read nothing on in the "not reached" ledger: no
     control of the app to tap and no text of it to check. That is a WebView, Flutter or game
@@ -1321,7 +1327,11 @@ class AppCrawler:
                 if left:
                     reason = "keyboard_over_tabs" if self._bar_covered else "lost_navigation"
                     result.note_gap(
-                        reason, _control_name(section_tab) if section_tab else "", section.fingerprint, left
+                        reason,
+                        _control_name(section_tab) if section_tab else "",
+                        section.fingerprint,
+                        left,
+                        after_restart=_last_restart(result),
                     )
                 continue
             self._dfs(
@@ -1877,4 +1887,4 @@ class AppCrawler:
             money = self._money_screen(result.screens[fingerprint]) if fingerprint in result.screens else False
             left = sum(1 for e in parked if self._own(e) and not self._blocked(e, money_context=money))
             if left:
-                result.note_gap("lost_navigation", where=fingerprint, count=left)
+                result.note_gap("lost_navigation", where=fingerprint, count=left, after_restart=_last_restart(result))

@@ -178,6 +178,8 @@ BUDGET_STOPS = ("step_budget", "time_budget", "novelty_plateau")
 # a screen the device returned nothing for, a control leading past the depth limit, a control
 # opening a terminal obstacle the crawl never goes past (see obstacles.terminal_obstacle),
 # controls a budget left untried, or the rest of the app after the device stopped answering.
+# The kit's reports add two the walk does not note (coverage_report.with_untried_interactions):
+# a pager the crawl does not swipe, and a first screen no tap of the crawl got off.
 NOT_EXPLORED_REASONS = (
     "moves_money",
     "destructive",
@@ -196,6 +198,8 @@ NOT_EXPLORED_REASONS = (
     "integrity_block",
     *BUDGET_STOPS,
     "device_error",
+    "swipe_only",
+    "no_way_on",
 )
 
 
@@ -208,13 +212,16 @@ class NotExplored:
     on, in the order met, with how many controls it left there (those a budget left untried,
     those on a screen the crawl lost its way back to; 1 for a single control). ``leads_to``:
     the screen the control opens, when the crawl saw it but did not map it (past the depth
-    limit) — the line is dropped once that screen is mapped another way.
+    limit) — the line is dropped once that screen is mapped another way. ``after_restart``: the
+    crawl's last restart of the app (CrawlResult.restarts) before it noted the line, or "" when it
+    had not restarted the app by then.
     """
 
     reason: str  # one of NOT_EXPLORED_REASONS
     what: str = ""
     where: Dict[str, int] = field(default_factory=dict)
     leads_to: str = ""
+    after_restart: str = ""
 
     @property
     def count(self) -> int:
@@ -294,16 +301,18 @@ class CrawlResult:
     # structural invariants need before they call a screen a trap or one-way.
     back_failed: List[str] = field(default_factory=list)
 
-    def note_gap(self, reason: str, what: str = "", where: str = "", count: int = 1, leads_to: str = "") -> None:
+    def note_gap(
+        self, reason: str, what: str = "", where: str = "", count: int = 1, leads_to: str = "", after_restart: str = ""
+    ) -> None:
         """Add to the "not reached" ledger: ``count`` controls left on screen ``where`` ("" for
-        none in particular). One line per (reason, what, leads_to): the same blocked control met
-        on another screen adds that screen to its line, and controls a budget left untried on
-        several screens add up on one line. A screen the line already names keeps its first
-        count, so a control met twice on one screen counts once."""
-        key = (reason, what, leads_to)
-        gap = next((g for g in self.not_explored if (g.reason, g.what, g.leads_to) == key), None)
+        none in particular). One line per (reason, what, leads_to, after_restart): the same blocked
+        control met on another screen adds that screen to its line, and controls a budget left
+        untried on several screens add up on one line. A screen the line already names keeps its
+        first count, so a control met twice on one screen counts once."""
+        key = (reason, what, leads_to, after_restart)
+        gap = next((g for g in self.not_explored if (g.reason, g.what, g.leads_to, g.after_restart) == key), None)
         if gap is None:
-            gap = NotExplored(reason, what, leads_to=leads_to)
+            gap = NotExplored(reason, what, leads_to=leads_to, after_restart=after_restart)
             self.not_explored.append(gap)
         if where:
             gap.where.setdefault(where, count)

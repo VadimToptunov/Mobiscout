@@ -132,16 +132,17 @@ def deeplinks_markdown(uris: List[str], package: str, checked: bool = True, plat
     lines += [f"- `{u}`" for u in uris]
     if not checked:
         lines += ["", f"These were given to the crawl. {unread}"]
-    lines += [
-        "",
-        "Open one with:",
-        "",
-        "```bash",
-        "# Android",
-        "adb shell am start -W -a android.intent.action.VIEW -d '<uri>' " + package,
-        "# iOS simulator",
-        "xcrun simctl openurl booted '<uri>'",
-        "```",
-        "",
-    ]
+    lines += ["", "Open one with:", "", "```bash", *_open_command(platform, package), "```", ""]
     return "\n".join(lines)
+
+
+def _open_command(platform: str, package: str) -> List[str]:
+    """How to open a deeplink on the kit's own platform — an adb command means nothing for an
+    iOS bundle id — or both platforms', each under its name, when the platform is unknown."""
+    android = f"adb shell am start -W -a android.intent.action.VIEW -d '<uri>' {package}"
+    ios = "xcrun simctl openurl booted '<uri>'"
+    if platform == "android":
+        return [android]
+    if platform == "ios":
+        return [ios]
+    return ["# Android", android, "# iOS simulator", ios]

@@ -323,7 +323,7 @@ def _write_coverage(out: Path, package: str, result: Any, graph: Any, model: Any
         # With a "not reached" ledger, both numbers are of the screens mapped, not of the app.
         mapped = " of the screens the crawl mapped, not the whole app" if coverage.not_explored else ""
         lines = [
-            f"Coverage{mapped}: {coverage.screens_tested}/{coverage.screens_reachable} screens, "
+            f"Coverage{mapped}: {coverage.screens_tested}/{coverage.screens_total} screens, "
             f"{coverage.element_coverage_pct()}% of elements (see {out / 'coverage.md'})",
             f"Targetable: {coverage.targetability_pct()}% of interactive elements carry a stable id "
             f"({coverage.elements_targetable}/{coverage.elements_total}); the rest are located by text",

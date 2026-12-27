@@ -344,6 +344,7 @@ def write_kit_docs(
         credentials=kit_credentials(rendered),
         launch_args=launch_args,
         tests=tests_per_target(rendered, framework_targets, fm, coverage.cases if cases is None else cases),
+        transitions=len(graph.edges),
     )
     _write(out / "README.md", readme)
     return defects, primary_test(rendered, fm)
@@ -377,12 +378,14 @@ def kit_readme(
     credentials: Optional[Dict[str, List[str]]] = None,
     launch_args: Sequence[str] = (),
     tests: Optional[Dict[str, int]] = None,
+    transitions: Optional[int] = None,
 ) -> str:
     """The kit's ``README.md`` for a single-platform crawl. ``defect_tests``: how many defect
     tests each target holds (see :func:`defect_tests`); ``udid``: the device the crawl ran on;
     ``credentials``: the sign-in variables each target reads (see :func:`kit_credentials`);
     ``launch_args``: the launch arguments the crawl started the app with; ``tests``: how many
-    tests each target holds (see :func:`tests_per_target`; default: ``coverage.cases`` each)."""
+    tests each target holds (see :func:`tests_per_target`; default: ``coverage.cases`` each);
+    ``transitions``: the transitions the graph holds, each once (default: the crawl's records)."""
     stop = getattr(result, "stop_reason", None)
     found = []
     if stop:
@@ -391,7 +394,8 @@ def kit_readme(
         found.append(f"Ended early: {result.ended_early}.")
     for note in getattr(result, "restarts", []):
         found.append(f"The crawl {note}.")
-    found.append(f"**{len(result.screens)}** screen(s) and **{len(result.transitions)}** transition(s) mapped.")
+    mapped = len(result.transitions) if transitions is None else transitions
+    found.append(f"**{len(result.screens)}** screen(s) and **{mapped}** transition(s) mapped.")
     if not tests_elsewhere:  # this platform's cases are merged with the other's: the top README counts them
         found.append(_tests_line(coverage.cases, targets, tests))
     found.append(_defects_line(len(defects)))
@@ -759,8 +763,8 @@ def _not_covered_section(coverage: Any, not_generated: int) -> List[str]:
     gaps = []
     if coverage.screens_untested:
         gaps.append(f"{len(coverage.screens_untested)} reachable screen(s) that no test exercises")
-    if coverage.unreachable:
-        gaps.append(f"{len(coverage.unreachable)} screen(s) seen but with no path from the entry screen")
+    if coverage.no_path:
+        gaps.append(f"{len(coverage.no_path)} screen(s) mapped with no recorded path from the entry screen")
     if not gaps and not not_generated:
         return []
     lines = ["## Not covered", ""]

@@ -78,15 +78,40 @@ def _write_kit_env(out: Path, rendered: Dict[str, Dict[str, str]], waypoints: Li
         _write(out / ENV_FILE, content)
 
 
-def _framework_model(result: CrawlResult, model: Any, package: str) -> Any:
-    """The Page-Object framework model, for the generation report — None if it cannot be
-    built (the targets already reported that failure)."""
+def _framework_model(result: CrawlResult, model: Any, package: str, pom: bool = True) -> Any:
+    """The Page-Object framework model, for the coverage and generation reports — None for a
+    flat kit (``pom`` False), a model with no case, or if it cannot be built (the targets already
+    reported that failure)."""
     from framework.codegen.framework_model import build_framework_model
 
+    if not (pom and model.cases):
+        return None
     try:
         return build_framework_model(result, model, package)
     except Exception:
         return None
+
+
+def _kit_coverage(
+    result: CrawlResult,
+    graph: Any,
+    model: Any,
+    fm: Any,
+    written: List[str],
+    framework_targets: set,
+    tests_elsewhere: bool,
+) -> Any:
+    """The coverage artifact — what the crawl reached vs what the kit's own tests exercise: a
+    Page-Object target's tests are the framework model's scenarios (read screen by screen), a
+    flat one's the cases; with both kinds, what every target exercises. With the tests written
+    elsewhere (a cross-platform kit renders them from the framework model), read off the model
+    they come from."""
+    from framework.crawler.coverage_report import build_coverage
+
+    if tests_elsewhere:
+        return build_coverage(result, graph, model, fm)
+    flat_targets = [t for t in written if t not in framework_targets]
+    return build_coverage(result, graph, model, fm if framework_targets else None, bool(flat_targets))
 
 
 def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
@@ -106,6 +131,11 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
     from framework.crawler.credentials import credential_free_har, without_credentials
 
     result = without_credentials(result, config.get("waypoints"))
+    # What the crawl's record shows it could not try (a pager it does not swipe, a first screen
+    # it never got off) goes into its ledger before any report reads it.
+    from framework.crawler.coverage_report import locator_advice, with_untried_interactions
+
+    result = with_untried_interactions(result, package)
 
     # Build the interaction graph once and thread it through every consumer
     # (inventory, graph writers, and the test model, which would otherwise rebuild
@@ -140,12 +170,13 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
         fuzz=bool(config.get("fuzz")),  # opt-in: adversarial-input tests per form
     )
 
-    # Coverage artifact — what the crawl reached vs what the kit tests. Full model, before
-    # any diff/only-new filtering, so it describes the whole crawl.
-    from framework.crawler.coverage_report import build_coverage, locator_advice
+    # Page-object layout (``style: "pom"``, the default; the CLI's --style): each target is
+    # its own framework project (page objects, base test/fixtures, tests, build file). A
+    # target with no page-object renderer yet gets its flat tests; a page-object-only target
+    # (Behave, ...) is always a framework.
+    pom = config.get("style", "pom") == "pom"
 
-    coverage = build_coverage(result, graph, model)
-    advice = locator_advice(model.toolkit, model.platform.value, result)  # written once the targets are
+    advice = locator_advice(model.toolkit, model.platform.value, result)  # for coverage.md, below
 
     # Diff-aware regeneration: compare this crawl's cases against a baseline manifest
     # (a prior kit's manifest.json) and write a CHANGES.md of what was added/changed/
@@ -209,11 +240,6 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
     written: List[str] = []
     rendered: Dict[str, Dict[str, str]] = {}  # what each written target consists of, for the README
 
-    # Page-object layout (``style: "pom"``, the default; the CLI's --style): each target is
-    # its own framework project (page objects, base test/fixtures, tests, build file). A
-    # target with no page-object renderer yet gets its flat tests; a page-object-only target
-    # (Behave, ...) is always a framework.
-    pom = config.get("style", "pom") == "pom"
     framework_targets: set = set()
     errors: Dict[str, str] = {}
     for target in targets:
@@ -233,9 +259,13 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
             framework_targets.add(target)
         written.append(target)
         rendered[target] = files
-    fm = _framework_model(result, model, package) if pom and model.cases else None
+    # The kit's own model: its cases after the only-new / only-changed filters and the quota.
+    fm = _framework_model(result, model, package, pom)
     _write(out / "generation-report.md", generation_report(fm, errors))
+    coverage = _kit_coverage(result, graph, model, fm, written, framework_targets, config.get("tests") is False)
     coverage.tests = tests_per_target(rendered, sorted(framework_targets), fm, len(model.cases))
+    coverage.skipped = len(fm.skipped) if fm is not None and framework_targets else 0
+    coverage.skipped_in = sorted(framework_targets)
     _write(out / "coverage.md", coverage.to_markdown(package, advice))
     _write(out / "coverage.json", coverage.to_json())
 
@@ -314,7 +344,8 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
         "package": package,
         "platform": model.platform.value,
         "screens": len(result.screens),
-        "transitions": len(result.transitions),
+        # As the graph and every report count them: a tap recorded twice is one transition.
+        "transitions": len(graph.edges),
         # The crawl's test cases (what the test quota counts); each target's own number of tests,
         # which a Page-Object kit assembles per page, is ``tests``.
         "cases": len(model.cases),
@@ -535,9 +566,9 @@ def _merge_results(into: CrawlResult, extra: CrawlResult) -> CrawlResult:
     for gap in extra.not_explored:
         if gap.reason in BUDGET_STOPS:
             continue
-        into.note_gap(gap.reason, gap.what, leads_to=gap.leads_to)
+        into.note_gap(gap.reason, gap.what, leads_to=gap.leads_to, after_restart=gap.after_restart)
         for where, count in gap.where.items():
-            into.note_gap(gap.reason, gap.what, where, count, gap.leads_to)
+            into.note_gap(gap.reason, gap.what, where, count, gap.leads_to, gap.after_restart)
     # A seed exists to reach what the tap walk could not: what it mapped is no longer a gap.
     into.forget_reached()
     if into.stop_reason == "explored" and into.not_explored:

@@ -99,11 +99,13 @@ def inventory_json(result: CrawlResult, app_package: str = "") -> Dict[str, Any]
                 ],
             }
         )
-    flows = [
-        {"from": fps.index(f) + 1, "tap": el.label or el.class_name, "to": fps.index(t) + 1}
-        for f, el, t in result.transitions
-        if f in fps and t in fps
-    ]
+    flows: List[Dict[str, Any]] = []
+    for f, el, t in result.transitions:
+        if f not in fps or t not in fps:
+            continue
+        flow = {"from": fps.index(f) + 1, "tap": el.label or el.class_name, "to": fps.index(t) + 1}
+        if flow not in flows:  # a tap the crawl recorded twice is one flow
+            flows.append(flow)
     return {"app_package": app_package, "screen_count": len(screens), "screens": screens, "flows": flows}
 
 
@@ -144,7 +146,7 @@ def inventory_markdown(result: CrawlResult, app_package: str = "", graph: Option
         out.append("## Interaction graph")
         out.append(
             f"_{m['screens']} screens · {m['transitions']} transitions · max depth {m['max_depth']} · "
-            f"{m['cycles']} cycle(s) · {m['dead_ends']} dead-end(s) · {m['unreachable']} unreachable_\n"
+            f"{m['cycles']} cycle(s) · {m['dead_ends']} dead-end(s) · {m['unreachable']} with no recorded path_\n"
         )
         if graph.dead_ends():
             out.append(
@@ -152,7 +154,8 @@ def inventory_markdown(result: CrawlResult, app_package: str = "", graph: Option
                 f"{', '.join(name[i] for i in graph.dead_ends())}"
             )
         if graph.unreachable():
-            out.append(f"- **Unreachable**: {', '.join(name[i] for i in graph.unreachable())}")
+            # Mapped, so reached: what is missing is the path from the entry in the crawl's record.
+            out.append(f"- **No recorded path from the entry**: {', '.join(name[i] for i in graph.unreachable())}")
         out.append("")
         out.append(mermaid_block(graph))
         out.append("")

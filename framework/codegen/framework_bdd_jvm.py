@@ -232,7 +232,12 @@ def render_java_cucumber(fm: FrameworkModel) -> Dict[str, str]:
         ios=ios, app_package=fm.app_package, app_activity=fm.app_activity, launch_args=fm.launch_args, **ctx
     )
     files[f"{src}/support/Hooks.java"] = env.get_template("Hooks.java.j2").render(
-        ios=ios, app_package=fm.app_package, app_activity=fm.app_activity, launch_args=fm.launch_args, **ctx
+        ios=ios,
+        app_package=fm.app_package,
+        app_activity=fm.app_activity,
+        launch_args=fm.launch_args,
+        skips=bm.skips,
+        **ctx,
     )
     files.update(_features(bm))
     for p in _step_pages(bm):
@@ -256,6 +261,7 @@ def render_kotlin_cucumber(fm: FrameworkModel) -> Dict[str, str]:
         app_package=fm.app_package,
         app_activity=fm.app_activity,
         launch_args=fm.launch_args,
+        skips=bm.skips,
         **platform_context(fm),
     )
     files.update(_features(bm))

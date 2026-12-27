@@ -224,8 +224,9 @@ def render_python_pages(fm: FrameworkModel, step_modules: Sequence[str] = ()) ->
     return files
 
 
-def render_behave_environment(fm: FrameworkModel) -> str:
-    """Behave's ``environment.py`` — the same session setup as the pytest fixtures, as hooks."""
+def render_behave_environment(fm: FrameworkModel, skips: bool = False) -> str:
+    """Behave's ``environment.py`` — the same session setup as the pytest fixtures, as hooks.
+    ``skips``: a feature holds a scenario the kit could not build (``@skip``), which a hook skips."""
     return (
         _env()
         .get_template("environment.py.j2")
@@ -234,6 +235,7 @@ def render_behave_environment(fm: FrameworkModel) -> str:
             app_package=fm.app_package,
             app_activity=fm.app_activity,
             launch_args=fm.launch_args,
+            skips=skips,
             **_platforms(fm),
         )
     )
