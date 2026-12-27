@@ -447,8 +447,9 @@ def _ios_login_catalog() -> CrawlResult:
     resource_id, no Android package — the iOS POM kit must drive it just as well."""
 
     def ios(cls, text="", ident="", clk=True):
+        # XCUITest shows the visible text as the accessibility label (content-desc).
         return CrawlElement(
-            resource_id=ident, text=text, content_desc="", class_name=cls, clickable=clk, bounds=(0, 0, 300, 60)
+            resource_id=ident, text=text, content_desc=text, class_name=cls, clickable=clk, bounds=(0, 0, 300, 60)
         )
 
     home = CrawlScreen(

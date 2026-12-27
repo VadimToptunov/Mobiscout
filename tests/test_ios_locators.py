@@ -26,9 +26,18 @@ def test_text_selector_is_uiautomator_on_android():
 
 
 def test_text_selector_is_xpath_by_label_on_ios():
-    sel = selector_for(_text_element(), platform="ios")
+    # On iOS the visible label is the accessibility label (content-desc); `text` is the value.
+    labelled = CrawlElement(
+        resource_id="", text="", content_desc="Log In", class_name="Button", clickable=True, bounds=(0, 0, 100, 40)
+    )
+    sel = selector_for(labelled, platform="ios")
     assert sel.strategy is SelectorStrategy.XPATH
     assert sel.value == '//*[@label="Log In" or @name="Log In"]'
+
+
+def test_an_ios_value_never_keys_a_label_locator():
+    # An XPath on @label/@name never sees the XCUI value: keyed on it, it matches nothing.
+    assert selector_for(_text_element(), platform="ios") is None
 
 
 def test_ios_crawl_builds_ios_model_without_uiautomator():
