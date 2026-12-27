@@ -321,10 +321,9 @@ class IOSCrawlerDriver:
     def restart_app(self) -> bool:
         """Terminate the app under test and launch it again with the crawl's launch args.
 
-        Only for a state the crawl cannot leave any other way: a keyboard that nothing
-        dismisses, covering the tab bar. Kept apart from a ``relaunch`` on purpose, so it
-        never turns on the crawler's relaunch-on-start for iOS. Returns whether the app
-        came back to the foreground."""
+        The crawler's cold launch on iOS: the crawl starts with it, gets back to its start screen
+        with it, and uses it to get rid of a keyboard that nothing dismisses over the tab bar.
+        Returns whether the app came back to the foreground."""
         try:
             self._driver.execute_script("mobile: terminateApp", {"bundleId": self.bundle_id})
         except Exception:

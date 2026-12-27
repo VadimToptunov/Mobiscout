@@ -190,6 +190,9 @@ class _Frame:
     # the frame's queued element coordinates are then stale, so the loop re-checks the live
     # screen before tapping rather than hitting whatever pixels those coordinates now point at.
     synced: bool = True
+    # The control tapped on the frame below to open this screen (None on the walk's root):
+    # replaying these taps from the root is how the crawl gets back here (see _replay_to).
+    via: Optional["CrawlElement"] = None
 
 
 class AppCrawler:
@@ -217,11 +220,12 @@ class AppCrawler:
     ) -> None:
         self.driver = driver
         self.app_package = app_package
-        # The caller configured launch args (intent extras that skip a gate, a test mode):
-        # they only reach a FRESH start, so a crawl begun with the app already open would
-        # silently explore it without them. Restart it once, through the driver's
-        # ``relaunch`` (which carries the args), before the first read. Off for seed crawls,
-        # whose deeplinked screen a restart would throw away.
+        # Start from a cold launch (the app stopped and started again, with the crawl's launch
+        # args), through the driver's ``relaunch`` or ``restart_app``, before the first read: a
+        # crawl begun on whatever screen the app was left on has another entry and other results
+        # each run, and launch args only reach a fresh start. Also what lets the crawl get back
+        # to its start screen later (see _back_to_root). Off for seed crawls, whose deeplinked
+        # screen a restart would throw away.
         self.relaunch_on_start = relaunch_on_start
         self.max_steps = max_steps
         self.max_depth = max_depth
@@ -275,6 +279,12 @@ class AppCrawler:
         self._back_landed = ""
         # Whether the last _reanchor gave up because a keyboard covered the tab bar.
         self._bar_covered = False
+        # Fingerprints of the root screens: the start screen (and the one behind its gate) and
+        # every tab's section root. Back on a root leaves the app, so the crawl never presses
+        # it there to return somewhere (see _back_leaves). _start_fps are the ones a cold
+        # launch opens.
+        self._start_fps: set = set()
+        self._roots: set = set()
         # The waypoints that fired, in execution order (login -> OTP -> passcode),
         # deduped — codegen emits the auth prefix in this order.
         self._fired_waypoints: List["Waypoint"] = []
@@ -547,10 +557,16 @@ class AppCrawler:
         dialog (ANR/permission) that Back can't, else press Back. If the app has
         drifted away entirely (backgrounded, a foreign app took over), re-launch it
         to the foreground as a last resort. Capricious devices make this the
-        difference between a real crawl and an empty one."""
+        difference between a real crawl and an empty one.
+
+        On the home screen (the app was closed) Back does nothing, so the app is launched
+        straight away."""
         for _ in range(tries):
-            if self._on_app():
+            package = (self.driver.current_package() or "").lower()
+            if package == self.app_package.lower():
                 return True
+            if any(home in package for home in self._HOME_SCREENS):
+                break
             if not self._clear_blocking_dialog():
                 self.driver.back()
         if not self._on_app():
@@ -577,8 +593,12 @@ class AppCrawler:
         and every later tap lands on the wrong screen.
 
         Returns whether we actually ended up back on ``parent_fp`` — the caller marks
-        the frame unsynced on False so it won't tap that frame's stale coordinates."""
+        the frame unsynced on False so it won't tap that frame's stale coordinates.
+
+        Back that closed the app gets nothing more: the screen the relaunch opened is not the
+        modal, and its own Close/Cancel/Done (an onboarding "Done") is not a way back."""
         self.driver.back()
+        left_app = not self._on_app()
         self._recover()
         self._plain_back = False
         if not parent_fp:
@@ -587,6 +607,8 @@ class AppCrawler:
         if self._back_landed == parent_fp:
             self._plain_back = True
             return True
+        if left_app:
+            return False
         # Still off the parent — likely a modal. Try an explicit dismissal control: an exact
         # "Close"/"Cancel"/"Done" first, a label merely containing close/cancel only after,
         # and never a blocked one — "Close account and delete all data" contains "close".
@@ -725,9 +747,16 @@ class AppCrawler:
 
     def _shows_bar(self, screen: CrawlScreen) -> bool:
         """Whether the screen carries the app's tab bar. The bar persists across the sections
-        it opens, so a tab tap that lands on a screen without it did not land on a section."""
+        it opens, so a tab tap that lands on a screen without it did not land on a section.
+
+        A learned tab that is not clickable while selected (Compose, ChaosBank Android) still
+        counts once another tab on the screen is clickable: on a three-tab bar whose start tab
+        was not learned, every other section shows only one clickable learned tab."""
         nav = [e for e in screen.interactive() if self._own(e) and self._is_primary_nav(e, screen)]
-        return len(nav) >= self._MIN_NAV_ENTRIES
+        selected = [
+            e for e in screen.elements if not e.clickable and self._own(e) and self._element_key(e) in self._nav_keys
+        ]
+        return bool(nav) and len(nav) + len(selected) >= self._MIN_NAV_ENTRIES
 
     def _on_screen(self, screen: CrawlScreen, control: CrawlElement) -> Optional[CrawlElement]:
         """``control`` as it sits on ``screen`` (same identity), or None when it is not there.
@@ -841,10 +870,9 @@ class AppCrawler:
         # the crawl before its first device action — the budget checks come later.
         if self._cancelled(result):
             return
-        relaunch = getattr(self.driver, "relaunch", None)
-        if self.relaunch_on_start and callable(relaunch):
-            logger.info("restarting %s so it starts with the configured launch args", self.app_package)
-            relaunch(self.app_package)
+        if self.relaunch_on_start:
+            logger.info("cold-launching %s so the crawl starts on its start screen", self.app_package)
+            self._cold_launch()
         # Only crawl if we actually start on the app under test — recover first from
         # any launch-time drift or blocking dialog (capricious devices are common).
         if not self._on_app():
@@ -861,6 +889,7 @@ class AppCrawler:
         if not screen.fingerprint:
             return self._never_reached(result, "the app showed no screen the crawl could read")
         result.screens[screen.fingerprint] = screen
+        self._start_fps.add(screen.fingerprint)
         # Learn the persistent bottom bar here, from the app's own entry screen, before any
         # exploration: every later screen is judged against it.
         self._learn_nav_bar(screen)
@@ -886,6 +915,7 @@ class AppCrawler:
                 self._learn_nav_bar(screen)
                 result.screens.setdefault(screen.fingerprint, screen)
                 self._note_screen(result, screen.fingerprint)
+                self._start_fps.add(screen.fingerprint)  # a cold launch gets here through the gate
                 # Connect the entry to the post-auth screen so it — and everything
                 # reachable from it — is nav-reachable in the graph and gets test
                 # cases. The synthetic hop is trimmed by the gated nav re-rooting;
@@ -895,6 +925,7 @@ class AppCrawler:
 
         if self._cancelled(result):
             return
+        self._roots |= self._start_fps
         # Exercise this screen's form both ways (invalid→error, then valid) so
         # form-gated flows are reachable and validation states get discovered.
         self._handle_form(result, screen)
@@ -1011,6 +1042,125 @@ class AppCrawler:
             self._recover()
         return False
 
+    def _cold_launch(self) -> Optional[bool]:
+        """Stop the app and start it again with the crawl's launch args, through the driver's
+        ``relaunch`` (adb) or ``restart_app`` (iOS). Returns whether the app came back; None when
+        the driver has neither, so nothing was restarted."""
+        relaunch = getattr(self.driver, "relaunch", None)
+        if callable(relaunch):
+            return bool(relaunch(self.app_package))
+        restart = getattr(self.driver, "restart_app", None)
+        if callable(restart):
+            return bool(restart())
+        return None
+
+    def _back_to_root(self, result: CrawlResult, root_fp: str, root_tab: Optional[CrawlElement]) -> bool:
+        """Stand on a walk's root screen again. True when the crawl is there.
+
+        Never by Back, which on a root screen closes the app: a tab's root is re-anchored by
+        tapping its tab; the start screen (a root with no tab of its own, such as a start tab
+        that is not clickable while selected) by a cold launch, which opens on it — only when
+        this crawl itself began with one, so a seed crawl never throws its deeplinked screen
+        away. A gate the launch brings up (a login) is passed on the way. Each such restart is
+        recorded in ``result.restarts``: the walk was no longer one unbroken session."""
+        self._bar_covered = False
+        if self._current_fp() == root_fp:
+            return True
+        if root_tab is not None:
+            return self._reanchor(root_tab, root_fp, result)
+        if not (self.relaunch_on_start and root_fp in self._start_fps):
+            return False
+        launched = self._cold_launch()
+        if launched is None:
+            return False
+        result.steps += 1
+        result.restarts.append(
+            f"restarted the app at step {result.steps} to get back to its start screen, which no tab leads to"
+        )
+        if not launched:
+            return False
+        screen = self._read_content_screen()
+        if screen.fingerprint != root_fp and self._pass_gates(screen):
+            screen = self._read_content_screen()
+        return screen.fingerprint == root_fp
+
+    def _replay_to(self, result: CrawlResult, stack: List["_Frame"], root_tab: Optional[CrawlElement]) -> bool:
+        """Stand on the top frame's screen again by replaying the taps that first opened it.
+        True when the crawl is there.
+
+        From the deepest frame the crawl is standing on, or else from the walk's root (see
+        :meth:`_back_to_root`), each frame's ``via`` control is found on the screen by identity
+        and tapped; every tap must open the frame's own screen. A control no longer on screen
+        (it sat below the fold), a form's submit (see :meth:`_is_form_submit`) or a tap that opens
+        something else ends the replay: the caller then gives the frame up as before."""
+        here = self._current_fp()
+        start = next((i for i in range(len(stack) - 1, -1, -1) if stack[i].fingerprint == here), None)
+        if start is None:
+            if not self._back_to_root(result, stack[0].fingerprint, root_tab):
+                return False
+            start = 0
+        for frame in stack[start + 1 :]:
+            screen = parse_screen(self.driver.page_source())
+            control = self._on_screen(screen, frame.via) if frame.via else None
+            if control is None or self._is_form_submit(screen, control):
+                return False
+            self.driver.tap(*control.center)
+            result.steps += 1
+            if not self._on_app():
+                self._recover()
+                return False
+            landed = self._read_content_screen()
+            if landed.fingerprint != frame.fingerprint:
+                landed = self._await_content(landed)
+            if landed.fingerprint != frame.fingerprint:
+                return False
+        return True
+
+    def _is_form_submit(self, screen: CrawlScreen, control: CrawlElement) -> bool:
+        """Whether ``control`` commits the form on ``screen``. Never tapped only to move the crawl
+        somewhere (a replay, a way back): the form's typed input is gone by then, and a submit can
+        send a code or count toward a lockout."""
+        return self._has_input(screen) and control == self._submit_control(screen)
+
+    def _tap_way_back(self, result: CrawlResult, child_fp: str, parent_fp: str) -> Optional[bool]:
+        """Leave ``child_fp`` for ``parent_fp`` by a control of the app already seen to make that
+        move, when the child still shows the tab bar. Such a child is another state of its
+        section (a segment that flipped the list, a toggle), not a screen pushed over it, and
+        Back there closes the app or switches tabs. A form's submit is not such a control (see
+        :meth:`_is_form_submit`). None when that does not apply (the caller presses Back); else
+        whether the tap landed on the parent."""
+        child = result.screens.get(child_fp)
+        if child is None or not self._shows_bar(child):
+            return None
+        here = parse_screen(self.driver.page_source())
+        way = next(
+            (
+                control
+                for t in result.transitions
+                if t.kind == "tap" and t.src == child_fp and t.dst == parent_fp
+                if (control := self._on_screen(here, t.element)) is not None and not self._is_form_submit(here, control)
+            ),
+            None,
+        )
+        if way is None:
+            return None
+        self.driver.tap(*way.center)
+        result.steps += 1
+        if not self._on_app():
+            self._recover()
+            return False
+        return self._current_fp() == parent_fp
+
+    def _back_leaves(self, result: CrawlResult, fingerprint: str, stack: List["_Frame"]) -> bool:
+        """Whether Back from ``fingerprint`` is known not to return to the top frame: it is a
+        root (Back there closes the app or switches tabs), a screen already below on the stack
+        (a tap went back up, so Back would go further up still), or one Back already failed on."""
+        return (
+            fingerprint in self._roots
+            or any(f.fingerprint == fingerprint for f in stack)
+            or fingerprint in result.back_failed
+        )
+
     # How many times one pass-1 tab is tapped when a gate keeps coming up in its section's place.
     _TAB_TRIES = 2
 
@@ -1091,8 +1241,12 @@ class AppCrawler:
         Every pass-1 tap starts from the start screen (see :meth:`_stand_on_start`) and its
         edge names the screen the tap was really made on — never coordinates read on Home,
         tapped on whatever screen the previous tap left up, and credited to Home.
+
+        The start screen is a section too. When no tab tap opened it (its tab is not clickable
+        while selected, as on ChaosBank Android's Home), pass 2 still walks it — first, with no
+        tab to get back to it by (see :meth:`_back_to_root`).
         """
-        roots: List[Tuple[CrawlElement, CrawlScreen]] = []
+        roots: List[Tuple[Optional[CrawlElement], CrawlScreen]] = []
         seen_fps = set()
         money = self._money_screen(home)
         here, home_tab = home, None  # where the crawl stands; the tab whose root is the start screen
@@ -1145,8 +1299,11 @@ class AppCrawler:
             if self._has_input(section):
                 here = self._settled_screen()  # the form's submit may have moved the crawl on
             roots.append((tab, section))
+        self._roots |= seen_fps
+        if home.fingerprint not in seen_fps:
+            roots.insert(0, (None, home))
 
-        for index, (tab, section) in enumerate(roots):
+        for index, (section_tab, section) in enumerate(roots):
             if not self._within_budget(result):
                 for _tab, untried in roots[index:]:
                     self._note_untried(
@@ -1156,14 +1313,16 @@ class AppCrawler:
                         self._money_screen(untried),
                     )
                 break
-            if not self._reanchor(tab, section.fingerprint, result):
+            if not self._back_to_root(result, section.fingerprint, section_tab):
                 # Can't get back to this section: its root is mapped, nothing inside it is.
                 todo = self._own_interactive(section, exclude_nav=True)
                 money = self._money_screen(section)
                 left = sum(1 for e in todo if not self._blocked(e, money_context=money))
                 if left:
                     reason = "keyboard_over_tabs" if self._bar_covered else "lost_navigation"
-                    result.note_gap(reason, _control_name(tab), section.fingerprint, left)
+                    result.note_gap(
+                        reason, _control_name(section_tab) if section_tab else "", section.fingerprint, left
+                    )
                 continue
             self._dfs(
                 result,
@@ -1171,7 +1330,7 @@ class AppCrawler:
                 self._own_interactive(section, exclude_nav=True),
                 exclude_nav=True,
                 root_money=self._money_screen(section),
-                root_tab=tab,
+                root_tab=section_tab,
             )
 
     @staticmethod
@@ -1416,23 +1575,29 @@ class AppCrawler:
         stack: List["_Frame"],
         pending: Dict[str, Deque["CrawlElement"]],
         result: CrawlResult,
+        root_tab: Optional[CrawlElement] = None,
     ) -> bool:
         """Re-establish that we are standing on ``frame``'s screen. True when we are.
 
         A prior return-to-parent didn't land us back here, so the frame's queued coordinates
         are stale — tapping them would hit whatever is on screen now. If the screen did come
-        back, carry on; otherwise park what this frame still owed us (so a later visit can
-        finish it), drop the frame and head for its parent.
+        back, or replaying its path brings it back (see :meth:`_replay_to`), carry on;
+        otherwise park what this frame still owed us (so a later visit can finish it), drop the
+        frame and head for its parent: by Back where Back is a way back, else by replaying the
+        parent's path on the next turn.
         """
-        if self._current_fp() == frame.fingerprint:
+        if self._replay_to(result, stack, root_tab):
             frame.synced, self._relaunched = True, False
             return True
         if frame.todo:
             pending.setdefault(frame.fingerprint, deque()).extend(frame.todo)
         stack.pop()
         if stack:
-            result.steps += 1
-            stack[-1].synced = self._go_back(stack[-1].fingerprint)
+            if self._back_leaves(result, self._current_fp(), stack):
+                stack[-1].synced = False  # Back here closes the app or goes further up
+            else:
+                result.steps += 1
+                stack[-1].synced = self._go_back(stack[-1].fingerprint)
         return False
 
     def _refill(
@@ -1462,7 +1627,7 @@ class AppCrawler:
         return True
 
     def _resume_parked(
-        self, pending: Dict[str, Deque["CrawlElement"]], screen: CrawlScreen, depth: int
+        self, pending: Dict[str, Deque["CrawlElement"]], screen: CrawlScreen, depth: int, via: CrawlElement
     ) -> Optional["_Frame"]:
         """A frame to finish this screen's parked work, or None when there is none.
 
@@ -1478,6 +1643,7 @@ class AppCrawler:
             parked,
             {self._element_key(e) for e in parked},
             money=self._money_screen(screen),
+            via=via,
         )
 
     def _record_tap(
@@ -1582,17 +1748,23 @@ class AppCrawler:
             # with them; if we still can't get here, abandon the frame and head for its
             # parent instead of tapping (or scrolling) blind. Only runs when a go_back
             # reported failure, so the happy path pays no extra dump.
-            if not frame.synced and not self._resync(frame, stack, pending, result):
+            if not frame.synced and not self._resync(frame, stack, pending, result, root_tab):
                 continue
 
             if not todo:
                 if self._refill(frame, pending, result, exclude_nav):
                     continue
                 child_fp = stack.pop().fingerprint
-                if stack:  # return to the parent screen (dismissing any modal)
-                    result.steps += 1
-                    stack[-1].synced = self._go_back(stack[-1].fingerprint)
-                    self._note_back(result, child_fp, stack[-1].fingerprint, stack[-1].synced)
+                if not stack:
+                    continue
+                tapped = self._tap_way_back(result, child_fp, stack[-1].fingerprint)
+                if tapped is not None:
+                    stack[-1].synced = tapped
+                    continue
+                # return to the parent screen (dismissing any modal)
+                result.steps += 1
+                stack[-1].synced = self._go_back(stack[-1].fingerprint)
+                self._note_back(result, child_fp, stack[-1].fingerprint, stack[-1].synced)
                 continue
 
             element = todo.popleft()
@@ -1664,6 +1836,7 @@ class AppCrawler:
                         child,
                         {self._element_key(e) for e in child},
                         money=self._money_screen(new_screen),
+                        via=element,
                     )
                 )
             else:
@@ -1673,11 +1846,17 @@ class AppCrawler:
                 # Already seen — but if an earlier visit was cut short here, we are standing
                 # on that screen again, which is the one moment its parked work is reachable.
                 # Take it now instead of backing out and losing it a second time.
-                resumed = self._resume_parked(pending, new_screen, len(stack))
+                resumed = self._resume_parked(pending, new_screen, len(stack), element)
                 if resumed is not None:
                     stack.append(resumed)
                     continue
-                # Otherwise: don't re-explore, return to parent.
+                # Otherwise: don't re-explore, return to this screen. Back only where it goes
+                # back: on a root (the start screen, a tab) it closes the app, and on a screen
+                # below on the stack (an in-app back arrow, a segment that flips the list back)
+                # it goes further up. There the path to this screen is replayed instead.
+                if self._back_leaves(result, new_screen.fingerprint, stack):
+                    frame.synced = self._replay_to(result, stack, root_tab)
+                    continue
                 result.steps += 1
                 frame.synced = self._go_back(current_fp)
                 self._note_back(result, new_screen.fingerprint, current_fp, frame.synced)

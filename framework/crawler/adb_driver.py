@@ -415,18 +415,30 @@ class AdbCrawlerDriver:
         return started or self._foreground_within(package, tries)
 
     def relaunch(self, package: str, tries: int = 8) -> bool:
-        """Stop ``package`` and launch it again, so the launch args reach a fresh start.
+        """Stop ``package`` and launch it again: a cold start on the app's start screen, which
+        the launch args reach.
 
         ``am start`` on an app that is already running only brings its task to the front
-        and drops the intent extras; force-stopping it first makes the start a cold one.
-        Args that are not ``am start`` options (the IDE's iOS launch args, copied into the
-        Android config of a cross-platform kit) are rejected by ``am`` and the app would
-        never come back, so then the running app is left as it is.
+        (on whatever screen it was left) and drops the intent extras; force-stopping it first
+        makes the start a cold one. Args that are not ``am start`` options (the IDE's iOS
+        launch args, copied into the Android config of a cross-platform kit) are rejected by
+        ``am`` and the app would never come back, so then the running app is left as it is.
+
+        :meth:`launch` starts the app through its LAUNCHER entry. An app it cannot start that way
+        (a TV app with only a LEANBACK_LAUNCHER entry, one started through another activity,
+        launcher aliases that all refuse to start) is started again on the activity it was
+        showing, so stopping it does not end a crawl that could explore it as it ran.
         Returns whether the app reached the foreground."""
-        if not _are_am_start_options(self._launch_args):
+        if self._launch_args and not _are_am_start_options(self._launch_args):
             return self.current_package() == package
+        was = self.current_activity(package)
         self._try_run("shell", "am", "force-stop", package)
-        return self.launch(package, tries)
+        if self.launch(package, tries):
+            return True
+        if not was:
+            return False
+        self._try_run("shell", "am", "start", "-n", f"{package}/{was}", *self._launch_args)
+        return self._foreground_within(package, tries)
 
     def _foreground_within(self, package: str, tries: int) -> bool:
         """Poll until ``package`` is the foreground app, so a slow cold start isn't a failure."""

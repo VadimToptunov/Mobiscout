@@ -232,7 +232,8 @@ class ScaffoldResetDriver(ComposeBankDriver):
             self.state = self.tab = "home"
 
 
-@pytest.mark.parametrize("lock_on", [{19}, {21}, {23}])
+# Tap 27 is markets.search, 29 portfolio.sort, 31 card.freeze (after Home's own walk).
+@pytest.mark.parametrize("lock_on", [{27}, {29}, {31}])
 def test_a_lock_inside_a_tab_that_unlocks_onto_home_is_not_where_the_tap_leads(lock_on):
     """The lock lands on a tap inside Markets, Portfolio or Card; passing it shows Home, not the
     section. That is still the session locking, not the control opening the passcode screen: the
@@ -248,7 +249,7 @@ def test_a_lock_inside_a_tab_that_unlocks_onto_home_is_not_where_the_tap_leads(l
 def test_a_control_that_really_leads_to_the_gate_is_still_recorded():
     """The retry is what tells a lock from a real gate: a control that brings the passcode screen
     up again when tapped a second time does lead there, and its edge is kept."""
-    driver = ScaffoldResetDriver(lock_on={19, 21})
+    driver = ScaffoldResetDriver(lock_on={27, 29})  # markets.search, then its retry
     _crawler, result = _crawl(driver, waypoints=[_UNLOCK])
     assert ("markets", "markets.search", "passcode") in _tap_edges(result)
 
