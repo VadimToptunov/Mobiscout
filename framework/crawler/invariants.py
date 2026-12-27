@@ -73,8 +73,10 @@ def way_out_evidence(result: Any) -> Dict[str, Any]:
     for gap in getattr(result, "not_explored", None) or []:
         for fp in gap.where:
             unverified.setdefault(fp, _LEDGER_WHY.get(gap.reason, _UNTRIED))
-    # A control that opened another screen from somewhere (a tab, a "Home" link) is a way out of
-    # every other screen that carries it; one the crawl did not tap there is a way out it did not try.
+    # A control that opened a screen from somewhere (a tab, a "Home" link) is a way out of every
+    # other screen that carries it; one the crawl did not tap there is a way out it did not try. A
+    # tap that stayed put counts too: the tab of the screen it was tapped on (Home on Home) leads
+    # there from every other screen with the tab bar.
     opens: Dict[str, Tuple[str, Set[str]]] = {}
     tapped: Set[Tuple[str, str]] = set()
     for t in getattr(result, "transitions", None) or []:
@@ -83,7 +85,7 @@ def way_out_evidence(result: Any) -> Dict[str, Any]:
         if not key:
             continue
         tapped.add((src, key))
-        if src != dst and getattr(t, "kind", "tap") == "tap":
+        if getattr(t, "kind", "tap") == "tap":
             opens.setdefault(key, (element.label, set()))[1].add(dst)
     for fp, screen in result.screens.items():
         if fp in unverified or not hasattr(screen, "interactive"):

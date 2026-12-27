@@ -25,7 +25,7 @@ from framework.crawler.graph import build_graph
 from framework.crawler.invariants import check_invariants, way_out_evidence
 from framework.crawler.models import CrawlResult
 from framework.crawler.pipeline import _merge_results, build_kit
-from tests.test_crawler_tabs import _BUNDLE, FakeTabDriver
+from tests.test_crawler_tabs import _BUNDLE, FakeTabDriver, _el
 
 
 @pytest.fixture(autouse=True)
@@ -255,3 +255,198 @@ def test_a_seed_crawls_restart_reaches_the_readme(tmp_path):
     assert merged.restarts == seed.restarts and "seedfp" in merged.back_failed
     _, read = _kit(merged, tmp_path)
     assert "The crawl restarted the app before tapping Card: a keyboard over the tab bar" in read["README.md"]
+
+
+# ---- review fixes ---------------------------------------------------------------------------------
+
+_TWO_TABS = (("Home", 0), ("Card", 200))
+_TWO_TAB_SCREENS = {
+    "home": [_el("Button", "Overview", 0, 100), _el("Button", "OpenCard", 0, 300)],
+    "card": [_el("Button", "Freeze", 0, 100)],
+}
+
+
+class TwoTabDriver:
+    """A two-tab iOS app whose Home has a mid-screen OpenCard link to the Card tab. Back does
+    nothing on a tab root (real iOS), so the crawl, which reaches Card by the link first, sees
+    Back fail there: its only way out the crawl did not use is the Home tab."""
+
+    def __init__(self):
+        self.current = "home"
+
+    def _controls(self):
+        yield from ((name, x + 50, 820) for name, x in _TWO_TABS)
+        for src in _TWO_TAB_SCREENS[self.current]:
+            name = src.split('name="', 1)[1].split('"', 1)[0]
+            y = int(src.split('y="', 1)[1].split('"', 1)[0])
+            yield name, 50, y + 20
+
+    def page_source(self):
+        body = "".join(_TWO_TAB_SCREENS[self.current]) + "".join(_el("Button", n, x, 800) for n, x in _TWO_TABS)
+        return f'<XCUIElementTypeApplication type="XCUIElementTypeApplication" name="TabApp">{body}</XCUIElementTypeApplication>'
+
+    def tap(self, x, y):
+        name = next((n for n, cx, cy in self._controls() if abs(cx - x) <= 50 and abs(cy - y) <= 20), None)
+        if name in ("Home", "Card"):
+            self.current = name.lower()
+        elif name == "OpenCard":
+            self.current = "card"
+
+    def scroll(self, direction="down"):
+        pass
+
+    def refresh(self, wait=0):
+        return self.page_source()
+
+    def back(self):
+        pass
+
+    def current_package(self):
+        return _BUNDLE
+
+
+def test_the_home_tab_is_a_way_out_of_every_other_tab_root(tmp_path):
+    # The Home tab was only ever tapped on Home (Home -> Home), yet it leads there from Card.
+    result = AppCrawler(TwoTabDriver(), _BUNDLE, max_steps=60, max_depth=8).crawl()
+    card = next(fp for fp, s in result.screens.items() if any(e.label == "Freeze" for e in s.elements))
+    assert result.back_failed == [card] and not result.not_explored
+    assert "**Home**, which opens another screen" in way_out_evidence(result)["unverified"][card]
+    _, read = _kit(result, tmp_path)
+    md = read["invariants.md"]
+    assert "no_return_path" not in md and "tried every way out" not in md
+    assert "**Freeze** (it has **Home**, which opens another screen, and the crawl did not use it there)" in md
+
+
+_LIST_APP = "com.example.lists"
+
+
+def _node(cls, rid, text, clickable, bounds):
+    x1, y1, x2, y2 = bounds
+    return (
+        f'<node class="{cls}" package="{_LIST_APP}" resource-id="{_LIST_APP}:id/{rid}" text="{text}" '
+        f'content-desc="" clickable="{str(clickable).lower()}" bounds="[{x1},{y1}][{x2},{y2}]"/>'
+    )
+
+
+def _list_section(title, rows):
+    """One ListFragment layout: the same ids on every tab that uses it, each with its own data."""
+    return _node("android.widget.TextView", "toolbar_title", title, False, (0, 0, 1080, 150)) + "".join(
+        _node("android.widget.TextView", "item_title", row, True, (0, 200 + i * 150, 1080, 340 + i * 150))
+        for i, row in enumerate(rows)
+    )
+
+
+class SharedLayoutTabsDriver:
+    """A View-based Android app whose Favorites and History tabs show one list layout with their
+    own rows: the two sections share a structural fingerprint, but each tab reaches its own."""
+
+    _TABS = (("nav_home", "Home"), ("nav_fav", "Favorites"), ("nav_hist", "History"))
+    _SECTIONS = {
+        "Home": _node("android.widget.TextView", "home_header", "Welcome", False, (0, 0, 1080, 150))
+        + _node("android.widget.Button", "open_profile", "Profile", True, (0, 400, 1080, 550)),
+        "Favorites": _list_section("Favorites", ["Song A", "Song B"]),
+        "History": _list_section("History", ["Song C", "Song D"]),
+    }
+
+    def __init__(self):
+        self.current = "Home"
+
+    def page_source(self):
+        bar = "".join(
+            _node("android.widget.TextView", rid, text, True, (i * 360, 2200, i * 360 + 360, 2340))
+            for i, (rid, text) in enumerate(self._TABS)
+        )
+        return f'<hierarchy rotation="0">{self._SECTIONS[self.current]}{bar}</hierarchy>'
+
+    def tap(self, x, y):
+        if y >= 2200:
+            self.current = self._TABS[min(int(x // 360), 2)][1]
+
+    def back(self):
+        self.current = "Home"
+
+    def scroll(self, direction="down"):
+        pass
+
+    def refresh(self, wait=0):
+        return self.page_source()
+
+    def current_package(self):
+        return _LIST_APP
+
+
+def test_a_tab_in_an_earlier_tabs_layout_with_its_own_data_is_reached():
+    result = AppCrawler(SharedLayoutTabsDriver(), _LIST_APP, max_steps=60, max_depth=6).crawl()
+    assert not any(g.reason == "tab_not_reached" for g in result.not_explored), result.not_explored
+    assert result.stop_reason == "explored"
+    assert any(el.label == "History" for _, el, _ in result.transitions)
+
+
+def test_the_cli_kit_counts_the_tests_each_target_holds(tmp_path):
+    from framework.cli.crawl_service import write_kit
+    from tests.test_crawler import APP, FakeDriver
+
+    result = AppCrawler(FakeDriver(), APP, max_steps=100).crawl()
+    write_kit(
+        result=result,
+        output=str(tmp_path),
+        package=APP,
+        targets="python_pytest",
+        style="pom",
+        scaffold=False,
+        server="http://localhost:4723",
+        app_activity=None,
+        launch_args=(),
+    )
+    tests = sum(
+        len(re.findall(r"^def test_", f.read_text(encoding="utf-8"), re.M))
+        for f in (tmp_path / "python_pytest").rglob("test_*.py")
+    )
+    assert tests and f"Tests: **{tests}** in each target" in (tmp_path / "coverage.md").read_text(encoding="utf-8")
+
+
+def test_the_cli_coverage_line_says_it_covers_the_mapped_screens_only(tmp_path):
+    from framework.cli.crawl_service import _write_coverage
+    from framework.crawler.to_codegen import build_test_model
+
+    result = AppCrawler(DeadCardTabDriver(), _BUNDLE, max_steps=80, max_depth=8).crawl()
+    graph = build_graph(result, _BUNDLE)
+    lines, _ = _write_coverage(tmp_path, _BUNDLE, result, graph, build_test_model(result, app_package=_BUNDLE))
+    assert lines[0].startswith("Coverage of the screens the crawl mapped, not the whole app: "), lines[0]
+    assert ": (see" not in lines[0]
+
+
+def test_the_summary_counts_only_the_invariants_the_crawl_established(tmp_path):
+    result = AppCrawler(LostSectionsDriver(), _BUNDLE, max_steps=60, max_depth=8).crawl()
+    summary, read = _kit(result, tmp_path)
+    assert "navigation_not_verified" in read["invariants.md"]  # an info line, not a finding
+    assert summary["invariants"] == 0
+
+
+def test_a_screen_is_one_way_only_when_every_screen_it_leads_to_was_checked():
+    from tests.test_invariants import _btn, _graph, _screen
+
+    # A -> B -> C, no way back from B or C. Back failed on B; C has a way out the crawl did not try.
+    screens = {fp: _screen(fp, [_btn("Go", f"id/{fp}")]) for fp in "ABC"}
+    graph = _graph(screens, [("A", _btn("Go", "id/A"), "B"), ("B", _btn("Go", "id/B"), "C")])
+    found = {v.name: v for v in check_invariants(graph, back_failed=["B", "C"], unverified={"C": "untried"})}
+    assert "no_return_path" not in found
+    assert "a screen it leads to was not verified" in found["navigation_not_verified"].message
+
+
+def test_a_seed_crawls_ways_back_reach_the_invariants():
+    main = AppCrawler(FakeTabDriver(), _BUNDLE, max_steps=80, max_depth=8).crawl()
+    seed = CrawlResult(back_returns=[("child", "parent")], returns_by_dismiss=[("sheet", "parent")])
+    merged = _merge_results(main, seed)
+    assert ("child", "parent") in merged.back_returns and ("sheet", "parent") in merged.returns_by_dismiss
+
+
+def test_a_platforms_reports_do_not_count_the_merged_suites_tests(tmp_path):
+    from framework.crawler.pipeline import build_cross_platform_kit
+    from tests.test_cross_platform_kit import _results
+
+    summary = build_cross_platform_kit(_results(), str(tmp_path), ["python_pytest"])
+    assert f"**{summary['cases']}** test cases" in (tmp_path / "README.md").read_text(encoding="utf-8")
+    for platform in ("android", "ios"):
+        readme = (tmp_path / "platforms" / platform / "README.md").read_text(encoding="utf-8")
+        assert "test cases" not in readme, readme

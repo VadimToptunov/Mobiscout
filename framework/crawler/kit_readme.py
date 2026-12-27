@@ -392,7 +392,8 @@ def kit_readme(
     for note in getattr(result, "restarts", []):
         found.append(f"The crawl {note}.")
     found.append(f"**{len(result.screens)}** screen(s) and **{len(result.transitions)}** transition(s) mapped.")
-    found.append(_tests_line(coverage.cases, targets, tests))
+    if not tests_elsewhere:  # this platform's cases are merged with the other's: the top README counts them
+        found.append(_tests_line(coverage.cases, targets, tests))
     found.append(_defects_line(len(defects)))
 
     lines = [

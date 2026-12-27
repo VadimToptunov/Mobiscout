@@ -980,6 +980,9 @@ class AppCrawler:
                 for untapped in nav[index:]:
                     result.note_gap("keyboard_over_tabs", _control_name(untapped), home.fingerprint)
                 break
+            # What a tap that misses leaves up, to the last text: a fingerprint is structural, so two
+            # tabs showing one layout with their own data (Favorites, History) share one.
+            before = parse_screen(self.driver.page_source()).elements
             self.driver.tap(*tab.center)
             result.steps += 1
             if not self._on_app():
@@ -989,13 +992,16 @@ class AppCrawler:
             if not self._read_the_app(section):
                 result.note_gap("unreadable_screen", _control_name(tab), home.fingerprint)
                 continue
-            if section.fingerprint in seen_fps:
-                # The screen an earlier tab opened: this tap did not reach a section of its own (it
-                # missed, or the crawl took a control for a tab). Where it leads is unknown, so it
-                # is a gap, not a transition the kit would test as "tapping it opens <that screen>".
+            if section.fingerprint in seen_fps and section.elements == before:
+                # The tap changed nothing: the screen an earlier tab opened stayed up, so this tab
+                # did not reach a section of its own (it missed, or the crawl took a control for a
+                # tab). Where it leads is unknown, so it is a gap, not a transition the kit would
+                # test as "tapping it opens <that screen>".
                 result.note_gap("tab_not_reached", _control_name(tab), home.fingerprint)
                 continue
             result.transitions.append(Transition(home.fingerprint, tab, section.fingerprint))
+            if section.fingerprint in seen_fps:
+                continue  # its own section, in an earlier tab's layout: that screen is mapped already
             seen_fps.add(section.fingerprint)
             result.screens.setdefault(section.fingerprint, section)
             self._note_screen(result, section.fingerprint)

@@ -27,6 +27,28 @@ internal object KitReport {
     fun int(summary: JsonObject?, key: String): Int =
         summary?.get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asInt ?: 0
 
+    /** How many tests each target of the kit holds (`tests`); empty from an engine that does not
+     *  send it, or a kit with no target written. */
+    private fun testsPerTarget(summary: JsonObject?): List<Pair<String, Int>> =
+        summary?.get("tests")?.takeIf { it.isJsonObject }?.asJsonObject?.entrySet()
+            ?.mapNotNull { (target, n) -> n.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.let { target to it.asInt } }
+            .orEmpty()
+
+    /** The kit's tests as its README counts them: "6 test case(s)", or one count per target when
+     *  they differ ("4 test case(s) in python_pytest, 7 in maestro"). Not `cases`: a Page-Object
+     *  kit merges the crawl's cases per page, so that number is not what it holds — it is used
+     *  only from an engine that sends no `tests`. */
+    fun testsText(summary: JsonObject?): String {
+        val perTarget = testsPerTarget(summary)
+        if (perTarget.isEmpty()) return "${int(summary, "cases")} test case(s)"
+        perTarget.map { it.second }.distinct().singleOrNull()?.let { return "$it test case(s)" }
+        val (target, n) = perTarget.first()
+        return "$n test case(s) in $target" + perTarget.drop(1).joinToString("") { ", ${it.second} in ${it.first}" }
+    }
+
+    /** The most tests any target of the kit holds (`cases` from an engine without `tests`). */
+    fun testCount(summary: JsonObject?): Int = testsPerTarget(summary).maxOfOrNull { it.second } ?: int(summary, "cases")
+
     /** Set only when the crawl stopped on a device failure or a cancel: the counts are how far
      *  it got, not the app's shape. */
     fun endedEarly(summary: JsonObject?): String? = string(summary, "ended_early")
@@ -156,14 +178,14 @@ internal object KitReport {
 
     private val PLATFORM_NAMES = mapOf("android" to "Android", "ios" to "iOS")
 
-    /** "• Android — 12 screen(s), 30 case(s)" plus why it stopped: "stopped early: <reason>"
+    /** "• Android — 12 screen(s), 30 test case(s)" plus why it stopped: "stopped early: <reason>"
      *  for a partial crawl, else the stop reason when the engine gave one. */
     fun platformLine(name: String, summary: JsonObject?, maxSteps: Int?): String {
         val error = string(summary, "error")
         if (error != null) return "• $name — failed: $error"
         val counts = buildString {
             append("${int(summary, "screens")} screen(s)")
-            if (summary?.has("cases") == true) append(", ${int(summary, "cases")} case(s)")
+            if (summary?.has("tests") == true || summary?.has("cases") == true) append(", ${testsText(summary)}")
         }
         val why = endedEarly(summary)?.let { " — stopped early: $it" }
             ?: stopReasonText(summary, maxSteps)?.let { " — $it" }
