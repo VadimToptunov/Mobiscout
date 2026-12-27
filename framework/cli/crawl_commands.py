@@ -384,7 +384,7 @@ def crawl(
                 max_depth=max_depth,
                 allow_destructive=allow_destructive,
                 waypoints=_gate_waypoints(login_user, login_password, login_submit, otp_secret, otp_submit),
-                relaunch_on_start=bool(launch_args),
+                relaunch_on_start=True,  # a cold start, so the entry is the same each run
             ).crawl()
         if capture is not None:
             har = har or capture.captured

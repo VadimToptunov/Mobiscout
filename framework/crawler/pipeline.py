@@ -629,7 +629,9 @@ def _crawl(config: Dict[str, Any], driver: Any = None, cancel: Optional[threadin
             # that still skipped the controls they explicitly opted into.
             allow_destructive=bool(config.get("allow_destructive")),
             should_stop=cancel.is_set if cancel is not None else None,
-            relaunch_on_start=bool(config.get("process_args")),
+            # Always a cold start: a crawl begun on whatever screen the app was left on (a kit's
+            # last test) has another entry and other results each run.
+            relaunch_on_start=True,
         ).crawl()
         # Extra entry way: seed the graph from deeplinks the UI walk can't reach.
         return _seed_deeplinks(config, driver, result, waypoints, cancel)

@@ -46,7 +46,9 @@ def test_without_launch_args_the_open_app_is_not_relaunched():
     assert ("relaunch", APP) not in driver.events
 
 
-def test_run_kit_relaunches_only_when_launch_args_are_configured(tmp_path):
+def test_run_kit_always_starts_from_a_cold_launch(tmp_path):
+    # With launch args or without: a crawl begun on whatever screen the app was left on has
+    # another entry and other results each run (gate AP-11).
     with_args = _OpenAppDriver()
     run_kit(
         {"package": APP, "targets": ["python_pytest"], "output": str(tmp_path / "a"), "process_args": _EXTRAS},
@@ -56,7 +58,8 @@ def test_run_kit_relaunches_only_when_launch_args_are_configured(tmp_path):
 
     without = _OpenAppDriver()
     run_kit({"package": APP, "targets": ["python_pytest"], "output": str(tmp_path / "b")}, driver=without)
-    assert ("relaunch", APP) not in without.events
+    assert without.events.count(("relaunch", APP)) == 1
+    assert without.events[0] == ("relaunch", APP)
 
 
 def test_deeplink_seed_crawls_do_not_relaunch(tmp_path, monkeypatch):
