@@ -130,7 +130,9 @@ def _home_and_leaf():
 def test_a_leaf_left_by_back_is_neither_a_trap_nor_one_way():
     result = _home_and_leaf()
     graph = build_graph(result, PKG)
-    assert {v.name for v in check_invariants(graph)} == {"dead_ends", "no_return_path"}  # nothing seen: flagged
+    # Nothing seen either way: not verified (no Back was seen to fail), so not a trap either.
+    assert {v.name for v in check_invariants(graph)} == {"navigation_not_verified"}
+    assert {v.name for v in check_invariants(graph, back_failed=["leaf"])} == {"dead_ends", "no_return_path"}
     result.back_returns.append(("leaf", "home"))
     assert check_invariants(graph, result.back_returns) == []
     md = invariants_markdown(graph, result.back_returns)
@@ -158,8 +160,9 @@ def test_a_sheet_child_returns_through_its_cancel_edge_once_the_parent_has_a_way
         ],
     )
     graph = build_graph(result, PKG)
-    flagged = next(v for v in check_invariants(graph) if v.name == "no_return_path")
-    assert len(flagged.screens) == 2  # today's false finding: both screens
+    failed = ["notifications", "exchange"]  # without evidence nothing is claimed at all
+    flagged = next(v for v in check_invariants(graph, back_failed=failed) if v.name == "no_return_path")
+    assert len(flagged.screens) == 2  # the false finding before the way back was counted: both screens
     assert check_invariants(graph, [("notifications", "home")]) == []
 
 

@@ -62,8 +62,10 @@ def test_a_keyboard_that_will_not_go_is_never_tapped_through():
     result = AppCrawler(driver, _BUNDLE, max_steps=60, max_depth=8).crawl()
     assert driver.keyboard  # the form on Card did raise the pad
     assert driver.taps_on_keyboard == 0
-    # The sections it could not get back to are reported, not silently left out.
-    assert {"Home", "Markets"} <= _gaps(result, "lost_navigation")
+    # The sections it could not get back to are reported, not silently left out — as the
+    # keyboard's doing, not as a way back the app lacks.
+    assert {"Home", "Markets"} <= _gaps(result, "keyboard_over_tabs")
+    assert not _gaps(result, "lost_navigation")
 
 
 def test_a_keyboard_that_hides_leaves_the_crawl_unchanged():
@@ -165,7 +167,7 @@ def test_without_a_restart_the_stuck_keyboard_still_loses_the_sections():
     assert not hasattr(driver, "restart_app")
     result = AppCrawler(driver, _BUNDLE, max_steps=60, max_depth=8).crawl()
     assert not result.restarts
-    assert {"Home", "Markets"} <= _gaps(result, "lost_navigation")
+    assert {"Home", "Markets"} <= _gaps(result, "keyboard_over_tabs")
 
 
 def test_the_kit_readme_says_the_app_was_restarted(tmp_path, monkeypatch):

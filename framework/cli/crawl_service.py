@@ -320,9 +320,10 @@ def _write_coverage(out: Path, package: str, result: Any, graph: Any, model: Any
     if not coverage.elements_total:  # 0/0 is nothing to measure, not 0%
         lines = [f"Coverage: nothing to measure, the crawl found no interactive element (see {out / 'coverage.md'})"]
     else:
+        mapped = " of the screens mapped, not the whole app:" if coverage.not_explored else ""
         lines = [
             f"Coverage: {coverage.screens_tested}/{coverage.screens_reachable} screens, "
-            f"{coverage.element_coverage_pct()}% of elements (see {out / 'coverage.md'})",
+            f"{coverage.element_coverage_pct()}% of elements{mapped} (see {out / 'coverage.md'})",
             f"Targetable: {coverage.targetability_pct()}% of interactive elements carry a stable id "
             f"({coverage.elements_targetable}/{coverage.elements_total}); the rest are located by text",
         ]
@@ -571,6 +572,14 @@ def write_kit(
     framework_targets, fm, errors = _emit_targets(
         requested, target_ids, style, result, model, package, out, report, rendered
     )
+    # How many tests each target holds is known only now: coverage.md says that, not the case count.
+    from framework.crawler.coverage_report import locator_advice
+    from framework.crawler.kit_readme import tests_per_target
+
+    coverage.tests = tests_per_target(rendered, sorted(framework_targets), fm, len(model.cases))
+    advice = locator_advice(model.toolkit, model.platform.value, result)
+    (out / "coverage.md").write_text(coverage.to_markdown(package, advice), encoding="utf-8", newline="\n")
+    (out / "coverage.json").write_text(coverage.to_json(), encoding="utf-8", newline="\n")
 
     # 4) Optional: a runnable project shell (deps + runner config + README) so the
     # output is `install && test` away from running — a new framework in place.
@@ -646,6 +655,7 @@ def write_kit(
         scaffold_readme=scaffold_readme,
         udid=udid,
         launch_args=model.launch_args,
+        cases=len(model.cases),
     )
     report.info.append(f"How to run it: {out / 'README.md'}")
     return report

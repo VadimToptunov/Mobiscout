@@ -113,11 +113,15 @@ def inventory_markdown(result: CrawlResult, app_package: str = "", graph: Option
     ``graph`` may be a pre-built interaction graph for this same crawl; reused when
     given instead of rebuilt (deterministic, so the report is identical)."""
     data = inventory_json(result, app_package)
+    graph = graph if graph is not None else build_graph(result, app_package)
+    # Screens by the names their page objects and the other reports use (node id == index).
+    name = {n.id: n.name or f"Screen {n.id}" for n in graph.nodes}
     out: List[str] = [f"# Screen inventory — `{app_package or 'app'}`", ""]
     out.append(f"{data['screen_count']} screen(s) discovered by autonomous crawl.\n")
 
     for screen in data["screens"]:
-        out.append(f"## Screen {screen['index']} · {screen['toolkit']} · {screen['platform']}")
+        title = name.get(screen["index"]) or f"Screen {screen['index']}"
+        out.append(f"## {title} · {screen['toolkit']} · {screen['platform']}")
         out.append(f"_{screen['element_count']} element(s) · fingerprint `{screen['fingerprint'][:12]}`_\n")
         out.append("| Element | Type | Locator | Interactive |")
         out.append("|---|---|---|---|")
@@ -132,10 +136,9 @@ def inventory_markdown(result: CrawlResult, app_package: str = "", graph: Option
         out.append("| From | Tap | To |")
         out.append("|---|---|---|")
         for f in data["flows"]:
-            out.append(f"| Screen {f['from']} | {f['tap'][:30]} | Screen {f['to']} |")
+            out.append(f"| {name.get(f['from'], f['from'])} | {f['tap'][:30]} | {name.get(f['to'], f['to'])} |")
         out.append("")
 
-    graph = graph if graph is not None else build_graph(result, app_package)
     if graph.nodes:
         m = graph.metrics()
         out.append("## Interaction graph")
@@ -144,9 +147,12 @@ def inventory_markdown(result: CrawlResult, app_package: str = "", graph: Option
             f"{m['cycles']} cycle(s) · {m['dead_ends']} dead-end(s) · {m['unreachable']} unreachable_\n"
         )
         if graph.dead_ends():
-            out.append(f"- **Dead-ends** (no way onward): {', '.join('Screen ' + str(i) for i in graph.dead_ends())}")
+            out.append(
+                f"- **Dead-ends** (no way onward the crawl recorded, which is not proof there is none): "
+                f"{', '.join(name[i] for i in graph.dead_ends())}"
+            )
         if graph.unreachable():
-            out.append(f"- **Unreachable**: {', '.join('Screen ' + str(i) for i in graph.unreachable())}")
+            out.append(f"- **Unreachable**: {', '.join(name[i] for i in graph.unreachable())}")
         out.append("")
         out.append(mermaid_block(graph))
         out.append("")
@@ -156,7 +162,7 @@ def inventory_markdown(result: CrawlResult, app_package: str = "", graph: Option
     if findings:
         out.append(f"{len(findings)} clickable element(s) without an accessible label:\n")
         for f in findings:
-            out.append(f"- Screen {f.screen_index}: `{f.class_name}` at {f.bounds}")
+            out.append(f"- {name.get(f.screen_index) or f'Screen {f.screen_index}'}: `{f.class_name}` at {f.bounds}")
     else:
         out.append("No accessibility issues found (all interactive elements are labelled).")
     out.append("")

@@ -314,11 +314,13 @@ def write_kit_docs(
     tests_elsewhere: bool = False,
     udid: Optional[str] = None,
     launch_args: Sequence[str] = (),
+    cases: Optional[int] = None,
 ) -> Tuple[List[Dict[str, Optional[str]]], Optional[str]]:
     """Write ``defects.json`` and ``README.md`` into the kit at ``out``; returns the defect
     records (kit-relative) and the kit-relative path of the test to open first. Call it last:
     the README lists the reports already in ``out``. ``udid``: the device the crawl ran on;
-    ``launch_args``: the launch arguments it started the app with."""
+    ``launch_args``: the launch arguments it started the app with; ``cases``: the test cases a
+    flat target was written from (default ``coverage.cases``)."""
     from framework.crawler.graph import defect_reports, mermaid_block
 
     defects = defect_records(defect_reports(result, package, graph), fm, rendered)
@@ -341,9 +343,18 @@ def write_kit_docs(
         udid=udid,
         credentials=kit_credentials(rendered),
         launch_args=launch_args,
+        tests=tests_per_target(rendered, framework_targets, fm, coverage.cases if cases is None else cases),
     )
     _write(out / "README.md", readme)
     return defects, primary_test(rendered, fm)
+
+
+def tests_per_target(rendered: Rendered, framework_targets: Sequence[str], fm: Any, cases: int) -> Dict[str, int]:
+    """How many tests each written target holds: a Page-Object framework one, the framework
+    model's scenarios (cases merged per page, navigation and defect tests added); a flat one,
+    the model's ``cases``. The two differ, so a kit is never summed up by one of them."""
+    scenarios = len(fm.scenarios) if fm is not None else 0
+    return {t: scenarios if t in framework_targets and fm is not None else cases for t in rendered}
 
 
 def kit_readme(
@@ -365,11 +376,13 @@ def kit_readme(
     udid: Optional[str] = None,
     credentials: Optional[Dict[str, List[str]]] = None,
     launch_args: Sequence[str] = (),
+    tests: Optional[Dict[str, int]] = None,
 ) -> str:
     """The kit's ``README.md`` for a single-platform crawl. ``defect_tests``: how many defect
     tests each target holds (see :func:`defect_tests`); ``udid``: the device the crawl ran on;
     ``credentials``: the sign-in variables each target reads (see :func:`kit_credentials`);
-    ``launch_args``: the launch arguments the crawl started the app with."""
+    ``launch_args``: the launch arguments the crawl started the app with; ``tests``: how many
+    tests each target holds (see :func:`tests_per_target`; default: ``coverage.cases`` each)."""
     stop = getattr(result, "stop_reason", None)
     found = []
     if stop:
@@ -379,7 +392,7 @@ def kit_readme(
     for note in getattr(result, "restarts", []):
         found.append(f"The crawl {note}.")
     found.append(f"**{len(result.screens)}** screen(s) and **{len(result.transitions)}** transition(s) mapped.")
-    found.append(_tests_line(coverage.cases, targets))
+    found.append(_tests_line(coverage.cases, targets, tests))
     found.append(_defects_line(len(defects)))
 
     lines = [
@@ -486,11 +499,15 @@ def _platform_label(platform: str) -> str:
     return {"android": "Android", "ios": "iOS"}.get(platform, platform)
 
 
-def _tests_line(cases: int, targets: Sequence[str]) -> str:
-    """The headline count of tests and where they are."""
+def _tests_line(cases: int, targets: Sequence[str], tests: Optional[Dict[str, int]] = None) -> str:
+    """The headline count of tests and where they are: the number each target holds (``tests``,
+    default ``cases`` each), once when they all hold the same, else per target."""
     if not targets:
         return f"**{cases}** test cases."
-    return f"**{cases}** test cases, in " + ", ".join(f"[`{t}/`]({t}/)" for t in targets) + "."
+    counts = {t: (tests or {}).get(t, cases) for t in targets}
+    if len(set(counts.values())) == 1:
+        return f"**{counts[targets[0]]}** test cases, in " + ", ".join(f"[`{t}/`]({t}/)" for t in targets) + "."
+    return "Test cases: " + ", ".join(f"**{n}** in [`{t}/`]({t}/)" for t, n in counts.items()) + "."
 
 
 def _defects_line(count: int) -> str:

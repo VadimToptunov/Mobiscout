@@ -53,9 +53,9 @@ class GraphNode:
     is_entry: bool = False
     depth: int = -1  # BFS distance from entry; -1 = unreachable
     edge_case: Optional[str] = None  # error/loading/permission/network screen, if flagged
-    # A human-readable screen name, when one is known. A live crawl leaves this empty
-    # (screens are opaque fingerprints), so exporters fall back to "Screen <id>"; a
-    # source-built graph sets it to the composable / view name, so the graph reads.
+    # A human-readable screen name. A crawl's graph names each screen as its page object
+    # (screen_names: "Home" for HomePage), a source-built graph by the composable / view name;
+    # exporters fall back to "Screen <id>" only for a node built without one.
     name: str = ""
 
     def to_dict(self) -> Dict:
@@ -396,6 +396,9 @@ def build_graph(result: CrawlResult, app_package: str = "") -> InteractionGraph:
 
     classify_many([e for screen in result.screens.values() for e in screen.elements])
 
+    from framework.codegen.framework_model import screen_names  # lazy: framework_model <- to_codegen
+
+    names = screen_names(result, app_package)
     nodes: List[GraphNode] = []
     for fp, screen in result.screens.items():
         owned = _owned(screen, app_package)
@@ -410,6 +413,7 @@ def build_graph(result: CrawlResult, app_package: str = "") -> InteractionGraph:
                 type_histogram=dict(hist),
                 is_entry=(fp == fps[0]) if fps else False,
                 edge_case=_classify_screen(screen),
+                name=names.get(fp, ""),
             )
         )
 
@@ -1061,7 +1065,7 @@ def to_mermaid(graph: InteractionGraph) -> str:
     renderer or ``mmdc`` reads it as is); :func:`mermaid_block` embeds it in Markdown."""
     out = ["flowchart TD"]
     for n in graph.nodes:
-        top = n.name or f"Screen {n.id}"
+        top = _mm_escape(n.name or f"Screen {n.id}")  # a screen title can hold a quote
         sub = f"{n.toolkit}·{n.platform} · {n.element_count} el"
         shape_l, shape_r = ("([", "])") if n.is_entry else ("[", "]")
         out.append(f'    N{n.id}{shape_l}"{top}<br/>{sub}"{shape_r}')
@@ -1086,7 +1090,7 @@ def to_dot(graph: InteractionGraph) -> str:
     out = ["digraph InteractionGraph {", "  rankdir=TB;", '  node [shape=box, fontname="Helvetica"];']
     for n in graph.nodes:
         shape = "doublecircle" if n.is_entry else "box"
-        title = n.name or f"Screen {n.id}"
+        title = (n.name or f"Screen {n.id}").replace('"', "'")
         out.append(f'  N{n.id} [label="{title}\\n{n.toolkit}·{n.platform} ({n.element_count} el)", shape={shape}];')
     for e in graph.edges:
         lbl = f"{e.action} {e.label} ({e.element_type})".replace('"', "'")[:40]
