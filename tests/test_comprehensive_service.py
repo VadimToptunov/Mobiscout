@@ -283,3 +283,95 @@ def test_unreachable_dast_is_not_analysed_and_not_in_the_verdict(stub_analyzers,
     assert dict(scan.not_analysed)["DAST"].startswith("no TLS connection to api.example.com:443")
     assert "DAST" not in scan.verdict_basis
     assert scan.total_high == 1  # SAST's only; the DAST stub's high was never tested
+
+
+# ------------------------------------------------------------------ source directory as APP_PATH
+#
+# A source directory given as APP_PATH crashed the scan with "ValueError: Unsupported binary
+# type: " from the decompiler; only an APK plus -s <source> worked.
+
+
+def test_source_directory_app_path_runs_the_source_analyses_without_decompiling(stub_analyzers, monkeypatch, tmp_path):
+    def _no_binary(*args, **kwargs):
+        raise AssertionError("a source directory must not be decompiled")
+
+    monkeypatch.setattr(svc, "Decompiler", lambda: SimpleNamespace(decompile=_no_binary))
+    sast_paths, supply_paths = [], []
+    monkeypatch.setattr(
+        svc, "SASTAnalyzer", lambda: SimpleNamespace(analyze=lambda p: sast_paths.append(p) or stub_analyzers.sast)
+    )
+    monkeypatch.setattr(
+        svc,
+        "SupplyChainAnalyzer",
+        lambda: SimpleNamespace(analyze=lambda p: supply_paths.append(p) or stub_analyzers.supply),
+    )
+    src = tmp_path / "MyApp"
+    src.mkdir()
+    steps = []
+
+    scan = run_comprehensive_scan(src, "android", on_step=steps.append)
+
+    rows = {name: (status, detail) for name, status, detail in scan.analyses}
+    assert rows["Binary Decompilation"] == (svc.NOT_ANALYSED, "no binary given (MyApp is a source directory)")
+    assert scan.decompile_result is None
+    assert sast_paths == [src] and supply_paths == [src] and stub_analyzers.runtime_calls == [src]
+    assert rows["SAST"] == (svc.COMPLETE, "3 vulnerabilities")  # the source itself, not "in the decompiled output"
+    assert rows["Supply Chain"][0] == svc.COMPLETE
+    assert len(steps) == 5
+    assert scan.total_critical == 2 and scan.exit_code == 2  # SAST + supply chain criticals
+    assert "Not analysed: Binary Decompilation, DAST." in scan.verdict[1]
+
+    out = tmp_path / "reports"
+    out.mkdir()
+    save_reports(scan, out, "MyApp", "android")
+    assert not (out / "MyApp_decompile.json").exists()
+    summary = json.loads((out / "MyApp_summary.json").read_text(encoding="utf-8"))
+    assert summary["analyses_not_analysed"]["Binary Decompilation"].startswith("no binary given")
+
+
+def test_source_directory_without_findings_is_never_a_clean_posture(stub_analyzers, tmp_path):
+    for name in ("root_detection", "emulator_detection", "debug_detection", "tamper_detection"):
+        setattr(stub_analyzers.runtime, name, _protection(True))  # 4/7 -> 57%
+    stub_analyzers.sast.findings = []
+    stub_analyzers.supply.vulnerabilities = []
+    stub_analyzers.dast.findings = []
+    src = tmp_path / "src"
+    src.mkdir()
+
+    scan = run_comprehensive_scan(src, "android", target_host="api.example.com")
+    level, text = scan.verdict
+    assert level == "partial" and "reasonable security posture" not in text  # no binary was checked
+    assert "Not analysed: Binary Decompilation." in text
+
+
+@pytest.mark.parametrize(
+    "name, is_dir, expected",
+    [
+        ("app.apk", False, None),
+        ("App.IPA", False, None),
+        ("src", True, None),
+        (
+            "notes.txt",
+            False,
+            "notes.txt is not a supported input: give an .apk, an .ipa, or the app's source directory",
+        ),
+        ("app", False, "app is not a supported input: give an .apk, an .ipa, or the app's source directory"),
+        (
+            "My.app",
+            True,
+            "My.app is an .app bundle, not source: package it as an .ipa (Payload/My.app) "
+            "or pass the app's source directory",
+        ),
+    ],
+)
+def test_unsupported_app_path(tmp_path, name, is_dir, expected):
+    path = tmp_path / name
+    path.mkdir() if is_dir else path.write_bytes(b"x")
+    assert svc.unsupported_app_path(path) == expected
+
+
+def test_unsupported_app_path_is_refused_before_any_analysis(stub_analyzers, tmp_path):
+    notes = tmp_path / "notes.txt"
+    notes.write_text("x", encoding="utf-8")
+    with pytest.raises(ValueError, match="notes.txt is not a supported input"):
+        run_comprehensive_scan(notes, "android")

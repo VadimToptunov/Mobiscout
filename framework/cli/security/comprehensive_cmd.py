@@ -11,7 +11,12 @@ import click
 from rich.panel import Panel
 from rich.table import Table
 
-from framework.cli.security.comprehensive_service import COMPLETE, run_comprehensive_scan, save_reports
+from framework.cli.security.comprehensive_service import (
+    COMPLETE,
+    run_comprehensive_scan,
+    save_reports,
+    unsupported_app_path,
+)
 from framework.cli.security.base import (
     security,
     console,
@@ -39,21 +44,28 @@ def comprehensive(
     Run ALL security analyses in one comprehensive scan.
 
     Combines SAST, DAST, decompilation, supply chain, and runtime analysis.
+    APP_PATH is an .apk/.ipa, or the app's source directory (no decompilation then).
 
     Example:
         mobiscout security comprehensive app.apk -p android -n MyApp -o ./reports
         mobiscout security comprehensive app.apk -p android -n MyApp -s ./src -t api.example.com
+        mobiscout security comprehensive ./MyApp -p android -n MyApp -o ./reports
     """
     if not validate_path(app_path):
         raise SystemExit(1)
+    problem = unsupported_app_path(app_path)
+    if problem:
+        console.print(f"[red]✗[/red] {problem}")
+        raise SystemExit(1)
+    source_dir_given = app_path.is_dir()
 
     console.print(
         Panel.fit(
             "COMPREHENSIVE SECURITY ANALYSIS\n\n"
             f"App: {app_name}\n"
             f"Platform: {platform.upper()}\n"
-            f"Binary: {app_path.name}\n"
-            f"Source: {source_path or 'N/A'}\n"
+            f"Binary: {'none (source directory)' if source_dir_given else app_path.name}\n"
+            f"Source: {source_path or (app_path if source_dir_given else 'N/A')}\n"
             f"DAST Target: {target_host or 'N/A'}",
             style="bold red",
         )
