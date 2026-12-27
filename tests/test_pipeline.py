@@ -177,7 +177,8 @@ def test_unlimited_default_caps_nothing(tmp_path):
 
     reset_provider()  # the open-core default is UNLIMITED
     summary = run_kit({"package": APP, "targets": ["python_pytest"], "output": str(tmp_path)}, driver=FakeDriver())
-    assert summary["screens"] == 4 and summary["cases"] == 8
+    # 9 cases: the crawl gets back to Home by replaying Login and sees Back return Home -> Login.
+    assert summary["screens"] == 4 and summary["cases"] == 9
 
 
 # --- crawl + captured traffic (HAR) -> UI tests AND API tests in one kit --------

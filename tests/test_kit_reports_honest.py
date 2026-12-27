@@ -277,8 +277,8 @@ _TWO_TAB_SCREENS = {
 
 class TwoTabDriver:
     """A two-tab iOS app whose Home has a mid-screen OpenCard link to the Card tab. Back does
-    nothing on a tab root (real iOS), so the crawl, which reaches Card by the link first, sees
-    Back fail there: its only way out the crawl did not use is the Home tab."""
+    nothing on a tab root (real iOS), so the crawl, which reaches Card by the link first, does
+    not press it there: it gets back to Home by the Home tab, its only way out."""
 
     def __init__(self):
         self.current = "home"
@@ -317,7 +317,8 @@ class TwoTabDriver:
 def test_the_home_tab_is_a_way_out_of_every_other_tab_root(tmp_path):
     result = AppCrawler(TwoTabDriver(), _BUNDLE, max_steps=60, max_depth=8).crawl()
     card = next(fp for fp, s in result.screens.items() if any(e.label == "Freeze" for e in s.elements))
-    assert result.back_failed == [card] and not result.not_explored
+    # Card is a tab root: Back is never pressed there to get back (it is no way back on a root).
+    assert result.back_failed == [] and not result.not_explored
     # Re-anchoring on Home, the crawl tapped Home on Card and came back: a way out it used.
     assert card not in way_out_evidence(result)["unverified"]
     # Without that tap, the Home tab was only ever tapped on Home (Home -> Home), yet it leads there

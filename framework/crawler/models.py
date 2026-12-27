@@ -293,8 +293,8 @@ class CrawlResult:
     # structural invariants must count before calling a screen one-way.
     returns_by_dismiss: List[Tuple[str, str]] = field(default_factory=list)
     # Each time the crawl restarted the app to go on, and why — a keyboard nothing dismissed
-    # covering the tab bar. What it reached afterwards is mapped as usual, but the walk was not
-    # one unbroken session, so the kit says so.
+    # covering the tab bar, or getting back to a start screen no tab leads to. What it reached
+    # afterwards is mapped as usual, but the walk was not one unbroken session, so the kit says so.
     restarts: List[str] = field(default_factory=list)
     # Screens where the crawl pressed Back (then tried a Close/Cancel control and a swipe-down)
     # and it did not lead back: the screen stayed, or the app was left. The evidence the
