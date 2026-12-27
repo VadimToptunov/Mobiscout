@@ -161,3 +161,55 @@ def test_decompile_row_is_not_analysed_when_nothing_in_the_binary_was_read(monke
     titles = [f["title"] for f in decompiled["security_findings"]]
     assert not any(t.startswith("Missing Protection") for t in titles), titles
     assert decompiled["not_analysed"] == ["no Payload/*.app bundle in app.ipa"]
+
+
+# A source directory as APP_PATH crashed with "ValueError: Unsupported binary type: " (the
+# decompiler only reads .apk/.ipa). Now the source analyses run on it, the decompilation row
+# says no binary was given, and the real analyzers (nothing stubbed) find a hardcoded key.
+def _flutter_source(root):
+    (root / "lib" / "logic").mkdir(parents=True)
+    (root / "lib" / "logic" / "photo_service.dart").write_text(
+        "class PhotoService {}\n"
+        "String photoAccessKey = 'kX9mQ2vR7tLp4WzN-8bYc3HdF6gJs1AeU';\n"
+        "String photoSecretKey = 'Tq5nB8wE2rYh7KdM-3sVz9LcX4fGa6PjR';\n",
+        encoding="utf-8",
+    )
+    kotlin = root / "android" / "app" / "src" / "main" / "kotlin"
+    kotlin.mkdir(parents=True)
+    (kotlin / "MainActivity.kt").write_text("class MainActivity : FlutterActivity()\n", encoding="utf-8")
+    return root
+
+
+def test_source_directory_app_path_is_scanned(tmp_path):
+    src = _flutter_source(tmp_path / "wonders")
+    out = tmp_path / "reports"
+    result = _run(src, "android", "-o", str(out))
+
+    assert result.exception is None or isinstance(result.exception, SystemExit), result.exception
+    text = _text(result)
+    assert "Binary: none (source directory)" in text
+    row = _row(result.output, "Binary Decompilation")
+    assert "Not analysed" in row and "Complete" not in row
+    assert "Not analysed" not in _row(result.output, "SAST")
+    assert "CRITICAL RISK" in text and "Not analysed: Binary Decompilation, Supply Chain, DAST." in text
+    assert result.exit_code == 2
+
+    assert not (out / "App_decompile.json").exists()
+    summary = json.loads((out / "App_summary.json").read_text(encoding="utf-8"))
+    assert summary["analyses_not_analysed"]["Binary Decompilation"] == "no binary given (wonders is a source directory)"
+    sast = json.loads((out / "App_sast.json").read_text(encoding="utf-8"))
+    keys = sorted(
+        (f["line_number"], f["severity"]) for f in sast["findings"] if f["file_path"].endswith("photo_service.dart")
+    )
+    assert keys == [(2, "critical"), (3, "critical")]
+
+
+def test_unsupported_app_path_is_a_clear_error(tmp_path):
+    notes = tmp_path / "notes.txt"
+    notes.write_text("x", encoding="utf-8")
+    result = _run(notes, "android")
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)  # not an uncaught ValueError traceback
+    assert "notes.txt is not a supported input: give an .apk, an .ipa, or the app's source directory" in _text(result)
+    assert "COMPREHENSIVE" not in result.output
