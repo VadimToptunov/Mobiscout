@@ -92,3 +92,57 @@ def test_pass_gates_no_waypoints_is_false():
     crawler = AppCrawler(driver, APP)
     assert crawler._pass_gates(parse_screen(driver.page_source())) is False
     assert driver.state == "login"
+
+
+class _PingPongDriver:
+    """login -> OTP -> back to login: a wrong or expired code returns to the login screen.
+    Every submit is counted — on a real backend each login fill can send an SMS and each
+    OTP fill counts toward a lockout."""
+
+    _SCREENS = {
+        "login": _xml(
+            '<node class="android.widget.EditText" resource-id="user" text="" content-desc="" '
+            'clickable="true" bounds="[0,0][200,40]"/>',
+            '<node class="android.widget.Button" resource-id="submit" text="" content-desc="" '
+            'clickable="true" bounds="[0,50][100,90]"/>',
+        ),
+        "otp": _xml(
+            '<node class="android.widget.EditText" resource-id="code" text="" content-desc="" '
+            'clickable="true" bounds="[0,0][200,40]"/>',
+            '<node class="android.widget.Button" resource-id="verify" text="" content-desc="" '
+            'clickable="true" bounds="[0,50][100,90]"/>',
+        ),
+    }
+
+    def __init__(self):
+        self.state = "login"
+        self.submits = {"login": 0, "otp": 0}
+
+    def page_source(self):
+        return self._SCREENS[self.state]
+
+    def current_package(self):
+        return APP
+
+    def back(self):
+        pass
+
+    def tap(self, x, y):
+        if 50 <= y <= 90:
+            self.submits[self.state] += 1
+            self.state = "otp" if self.state == "login" else "login"
+
+
+def test_two_gates_that_send_each_other_back_are_filled_a_bounded_number_of_times():
+    """A fill that gets past its gate does not count toward the cap (a session that re-locks is
+    passed as often as it locks), but a chain that comes back to a gate it already filled did
+    not clear it: that counts, so login -> OTP -> login never loops."""
+    driver = _PingPongDriver()
+    waypoints = [
+        Waypoint(when={"resource_id": "user"}, action="tap", data={"target": "submit"}),
+        Waypoint(when={"resource_id": "code"}, action="tap", data={"target": "verify"}),
+    ]
+    AppCrawler(driver, APP, max_steps=40, max_depth=4, waypoints=waypoints).crawl()
+    cap = AppCrawler._MAX_WAYPOINT_FIRES
+    assert driver.submits["login"] <= cap + 1, driver.submits
+    assert driver.submits["otp"] <= cap + 1, driver.submits
