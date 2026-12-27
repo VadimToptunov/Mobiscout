@@ -747,9 +747,16 @@ class AppCrawler:
 
     def _shows_bar(self, screen: CrawlScreen) -> bool:
         """Whether the screen carries the app's tab bar. The bar persists across the sections
-        it opens, so a tab tap that lands on a screen without it did not land on a section."""
+        it opens, so a tab tap that lands on a screen without it did not land on a section.
+
+        A learned tab that is not clickable while selected (Compose, ChaosBank Android) still
+        counts once another tab on the screen is clickable: on a three-tab bar whose start tab
+        was not learned, every other section shows only one clickable learned tab."""
         nav = [e for e in screen.interactive() if self._own(e) and self._is_primary_nav(e, screen)]
-        return len(nav) >= self._MIN_NAV_ENTRIES
+        selected = [
+            e for e in screen.elements if not e.clickable and self._own(e) and self._element_key(e) in self._nav_keys
+        ]
+        return bool(nav) and len(nav) + len(selected) >= self._MIN_NAV_ENTRIES
 
     def _on_screen(self, screen: CrawlScreen, control: CrawlElement) -> Optional[CrawlElement]:
         """``control`` as it sits on ``screen`` (same identity), or None when it is not there.
@@ -1035,16 +1042,17 @@ class AppCrawler:
             self._recover()
         return False
 
-    def _cold_launch(self) -> bool:
+    def _cold_launch(self) -> Optional[bool]:
         """Stop the app and start it again with the crawl's launch args, through the driver's
-        ``relaunch`` (adb) or ``restart_app`` (iOS). False when the driver has neither."""
+        ``relaunch`` (adb) or ``restart_app`` (iOS). Returns whether the app came back; None when
+        the driver has neither, so nothing was restarted."""
         relaunch = getattr(self.driver, "relaunch", None)
         if callable(relaunch):
             return bool(relaunch(self.app_package))
         restart = getattr(self.driver, "restart_app", None)
         if callable(restart):
             return bool(restart())
-        return False
+        return None
 
     def _back_to_root(self, result: CrawlResult, root_fp: str, root_tab: Optional[CrawlElement]) -> bool:
         """Stand on a walk's root screen again. True when the crawl is there.
@@ -1053,7 +1061,8 @@ class AppCrawler:
         tapping its tab; the start screen (a root with no tab of its own, such as a start tab
         that is not clickable while selected) by a cold launch, which opens on it — only when
         this crawl itself began with one, so a seed crawl never throws its deeplinked screen
-        away. A gate the launch brings up (a login) is passed on the way."""
+        away. A gate the launch brings up (a login) is passed on the way. Each such restart is
+        recorded in ``result.restarts``: the walk was no longer one unbroken session."""
         self._bar_covered = False
         if self._current_fp() == root_fp:
             return True
@@ -1061,8 +1070,14 @@ class AppCrawler:
             return self._reanchor(root_tab, root_fp, result)
         if not (self.relaunch_on_start and root_fp in self._start_fps):
             return False
+        launched = self._cold_launch()
+        if launched is None:
+            return False
         result.steps += 1
-        if not self._cold_launch():
+        result.restarts.append(
+            f"restarted the app at step {result.steps} to get back to its start screen, which no tab leads to"
+        )
+        if not launched:
             return False
         screen = self._read_content_screen()
         if screen.fingerprint != root_fp and self._pass_gates(screen):
@@ -1076,9 +1091,8 @@ class AppCrawler:
         From the deepest frame the crawl is standing on, or else from the walk's root (see
         :meth:`_back_to_root`), each frame's ``via`` control is found on the screen by identity
         and tapped; every tap must open the frame's own screen. A control no longer on screen
-        (it sat below the fold), a form's submit (its typed input is gone, and a submit can send
-        a code or count toward a lockout) or a tap that opens something else ends the replay:
-        the caller then gives the frame up as before."""
+        (it sat below the fold), a form's submit (see :meth:`_is_form_submit`) or a tap that opens
+        something else ends the replay: the caller then gives the frame up as before."""
         here = self._current_fp()
         start = next((i for i in range(len(stack) - 1, -1, -1) if stack[i].fingerprint == here), None)
         if start is None:
@@ -1088,7 +1102,7 @@ class AppCrawler:
         for frame in stack[start + 1 :]:
             screen = parse_screen(self.driver.page_source())
             control = self._on_screen(screen, frame.via) if frame.via else None
-            if control is None or (self._has_input(screen) and control == self._submit_control(screen)):
+            if control is None or self._is_form_submit(screen, control):
                 return False
             self.driver.tap(*control.center)
             result.steps += 1
@@ -1102,12 +1116,19 @@ class AppCrawler:
                 return False
         return True
 
+    def _is_form_submit(self, screen: CrawlScreen, control: CrawlElement) -> bool:
+        """Whether ``control`` commits the form on ``screen``. Never tapped only to move the crawl
+        somewhere (a replay, a way back): the form's typed input is gone by then, and a submit can
+        send a code or count toward a lockout."""
+        return self._has_input(screen) and control == self._submit_control(screen)
+
     def _tap_way_back(self, result: CrawlResult, child_fp: str, parent_fp: str) -> Optional[bool]:
         """Leave ``child_fp`` for ``parent_fp`` by a control of the app already seen to make that
         move, when the child still shows the tab bar. Such a child is another state of its
         section (a segment that flipped the list, a toggle), not a screen pushed over it, and
-        Back there closes the app or switches tabs. None when that does not apply (the caller
-        presses Back); else whether the tap landed on the parent."""
+        Back there closes the app or switches tabs. A form's submit is not such a control (see
+        :meth:`_is_form_submit`). None when that does not apply (the caller presses Back); else
+        whether the tap landed on the parent."""
         child = result.screens.get(child_fp)
         if child is None or not self._shows_bar(child):
             return None
@@ -1117,7 +1138,7 @@ class AppCrawler:
                 control
                 for t in result.transitions
                 if t.kind == "tap" and t.src == child_fp and t.dst == parent_fp
-                if (control := self._on_screen(here, t.element)) is not None
+                if (control := self._on_screen(here, t.element)) is not None and not self._is_form_submit(here, control)
             ),
             None,
         )

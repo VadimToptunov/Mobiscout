@@ -272,11 +272,29 @@ def test_a_tap_back_onto_a_known_root_replays_the_path_instead_of_pressing_back(
     assert not _lost(result)
 
 
-def test_back_is_never_pressed_on_a_root_screen():
-    phone = Phone(BANK)
-    _crawl_app(phone)
-    backs_on_roots = [e for e in phone.log if e[0] == "back" and e[1] in BANK.roots]
+# The same bank with three tabs. Home's tab is not clickable, so only Markets and Card are
+# learned, and each of their sections shows just ONE clickable learned tab (the other one).
+THREE_TAB_BANK = App(
+    content={screen: rows for screen, rows in BANK.content.items() if screen != "portfolio"},
+    opens=BANK.opens,
+    entry="home",
+    tabs=("home", "markets", "card"),
+    selected_tab_clickable=False,
+    in_place={"markets_all": "markets"},
+)
+
+
+@pytest.mark.parametrize("app", [BANK, THREE_TAB_BANK], ids=["four_tabs", "three_tabs"])
+def test_back_is_never_pressed_on_a_root_screen(app):
+    """On three tabs, a section showed one clickable learned tab, so it did not read as showing
+    the bar: pass 1 pressed Back on the Markets root to get to Home, and leaving "Markets
+    (all)" pressed Back on that state too. The app closed twice."""
+    phone = Phone(app)
+    result = _crawl_app(phone)
+    backs_on_roots = [e for e in phone.log if e[0] == "back" and e[1] in app.roots | set(app.in_place)]
     assert backs_on_roots == []
+    assert phone.exits == 0, phone.log
+    assert not _lost(result)
 
 
 # --------------------------------------------------------------------------------------------
@@ -373,6 +391,96 @@ def test_pods_sections_are_explored_without_leaving_the_app():
     assert result.stop_reason == "explored"
 
 
+# --------------------------------------------------------------------------------------------
+# A section-level form: "Verify phone" on Home flips Home to a code form that still shows the
+# tab bar, and its Submit returns to Home. Leaving the form must not submit it again.
+# --------------------------------------------------------------------------------------------
+class _FormApp(App):
+    """Adds an empty code field below the controls of ``verify``."""
+
+    def page(self, screen: str) -> str:
+        if screen != "verify":
+            return super().page(screen)
+        x1, y1, x2, y2 = _row(len(self.content[screen]))
+        field = (
+            f'<node class="android.widget.EditText" resource-id="{APP}:id/verify.code" text="" content-desc="" '
+            f'package="{APP}" clickable="true" focusable="true" enabled="true" bounds="[{x1},{y1}][{x2},{y2}]"/>'
+        )
+        return _hierarchy("".join(_node(c, clickable) for c, clickable in self.controls(screen)) + field)
+
+
+VERIFY = _FormApp(
+    content={
+        "home": [("home.verify", "Verify phone")],
+        "verify": [("verify.send", "Submit"), ("verify.help", "Help")],
+        "help": [("nav.back", "Back"), ("help.faq", "FAQ")],
+        "other": [("other.x", "X")],
+    },
+    opens={
+        ("home", "home.verify"): "verify",
+        ("verify", "verify.send"): "home",
+        ("verify", "verify.help"): "help",
+        ("help", "nav.back"): UP,
+    },
+    entry="home",
+    tabs=("home", "other"),
+    in_place={"verify": "home"},
+)
+
+
+class _TypingPhone(Phone):
+    def type_text(self, text: str) -> None:
+        self.log.append(("type", text))
+
+    def hide_keyboard(self) -> None:
+        pass
+
+
+def test_a_form_submit_is_not_tapped_again_to_leave_the_form():
+    """The walk taps Submit once (it is one of the form's controls) and records Submit as a
+    way from the form back to Home. Leaving the form after its last control must not take that
+    way: the code typed earlier is gone, and a submit can send a code or count toward a
+    lockout. The same rule already held for replaying a path."""
+    phone = _TypingPhone(VERIFY)
+    _crawl_app(phone)
+    assert phone.taps().count(("verify", "verify.send")) == 1, phone.log
+    assert ("help", "help.faq") in phone.taps()  # the rest of the form's section is still walked
+
+
+# --------------------------------------------------------------------------------------------
+# Cold launches made to get back to the start screen are restarts, and the kit says so.
+# --------------------------------------------------------------------------------------------
+LINKS = App(
+    content={
+        **BANK.content,
+        "home": [("home.bell", "Bell"), ("home.toMarkets", "Markets"), ("home.toCard", "Card")],
+    },
+    opens={**BANK.opens, ("home", "home.toMarkets"): "markets", ("home", "home.toCard"): "card"},
+    entry="home",
+    tabs=BANK.tabs,
+    selected_tab_clickable=False,
+    in_place={"markets_all": "markets"},
+)
+
+
+def test_cold_launches_back_to_the_start_screen_are_recorded_as_restarts():
+    """Home's links open other tab roots, and Home has no tab to get back by: each return is a
+    cold launch. All but the first (the crawl's start) are restarts the report must show."""
+    phone = Phone(LINKS)
+    result = _crawl_app(phone)
+    restarts = phone.log.count(("relaunch",)) - 1
+    assert restarts >= 2, phone.log
+    assert len(result.restarts) == restarts
+    assert all("start screen" in note for note in result.restarts)
+
+
+def test_a_crawl_that_never_restarts_records_no_restart():
+    phone = Phone(PODS)
+    result = _crawl_app(phone)
+    assert phone.log.count(("relaunch",)) == 1  # the start
+    assert result.restarts == []
+
+
 def test_recover_does_not_press_back_on_the_launcher():
     """The launcher ignores Back: once the app is gone, it is launched straight away."""
     phone = Phone(PODS)
@@ -411,6 +519,48 @@ def test_adb_relaunch_without_launch_args_is_a_cold_start(monkeypatch):
     stop = calls.index(("shell", "am", "force-stop", "com.x"))
     start = calls.index(("shell", "am", "start", "-n", "com.x/com.x.MainActivity"))
     assert stop < start
+
+
+def _adb_app(monkeypatch, launcher_entry: bool):
+    """An AdbCrawlerDriver over a fake adb: ``com.x`` runs on ``TvActivity``. With no
+    ``launcher_entry`` (a TV app with only a LEANBACK_LAUNCHER entry) nothing ``launch`` tries
+    starts it. Returns the driver and the adb commands it ran."""
+    calls: List[tuple] = []
+    running = {"on": True}
+
+    def run(*args):
+        calls.append(args)
+        if args == ("shell", "am", "force-stop", "com.x"):
+            running["on"] = False
+        elif args[:3] == ("shell", "am", "start") and (launcher_entry or args[4] == "com.x/com.x.TvActivity"):
+            running["on"] = True
+        elif "resolve-activity" in args and launcher_entry:
+            return "priority=0\ncom.x/com.x.TvActivity\n"
+        elif "ResumedActivity" in args[-1] and running["on"]:
+            return "  topResumedActivity=ActivityRecord{1a2b u0 com.x/.TvActivity t7}\n"
+        return ""
+
+    d = AdbCrawlerDriver()
+    monkeypatch.setattr(d, "_run", run)
+    monkeypatch.setattr(adb.time, "sleep", lambda s: None)
+    return d, calls
+
+
+def test_adb_relaunch_restarts_an_app_its_launcher_entry_cannot_start(monkeypatch):
+    """A crawl now always begins with a cold launch. An app ``launch`` cannot start through a
+    LAUNCHER entry used to be explored as it ran; stopping it must not end that crawl, so it is
+    started again on the activity it was showing."""
+    d, calls = _adb_app(monkeypatch, launcher_entry=False)
+    assert d.relaunch("com.x") is True
+    stop = calls.index(("shell", "am", "force-stop", "com.x"))
+    again = calls.index(("shell", "am", "start", "-n", "com.x/com.x.TvActivity"))
+    assert stop < again
+
+
+def test_adb_relaunch_uses_the_launcher_entry_when_it_starts_the_app(monkeypatch):
+    d, calls = _adb_app(monkeypatch, launcher_entry=True)
+    assert d.relaunch("com.x") is True
+    assert calls.count(("shell", "am", "start", "-n", "com.x/com.x.TvActivity")) == 1  # by launch, once
 
 
 @pytest.mark.parametrize("app", [BANK, WONDERS, PODS], ids=["bank", "wonders", "pods"])
