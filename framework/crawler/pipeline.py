@@ -92,6 +92,28 @@ def _framework_model(result: CrawlResult, model: Any, package: str, pom: bool = 
         return None
 
 
+def _kit_coverage(
+    result: CrawlResult,
+    graph: Any,
+    model: Any,
+    fm: Any,
+    written: List[str],
+    framework_targets: set,
+    tests_elsewhere: bool,
+) -> Any:
+    """The coverage artifact — what the crawl reached vs what the kit's own tests exercise: a
+    Page-Object target's tests are the framework model's scenarios (read screen by screen), a
+    flat one's the cases; with both kinds, what every target exercises. With the tests written
+    elsewhere (a cross-platform kit renders them from the framework model), read off the model
+    they come from."""
+    from framework.crawler.coverage_report import build_coverage
+
+    if tests_elsewhere:
+        return build_coverage(result, graph, model, fm)
+    flat_targets = [t for t in written if t not in framework_targets]
+    return build_coverage(result, graph, model, fm if framework_targets else None, bool(flat_targets))
+
+
 def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
     """Turn a crawl into the full artifact kit per the config. Device-free."""
     package = config["package"]
@@ -111,7 +133,7 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
     result = without_credentials(result, config.get("waypoints"))
     # What the crawl's record shows it could not try (a pager it does not swipe, a first screen
     # it never got off) goes into its ledger before any report reads it.
-    from framework.crawler.coverage_report import build_coverage, locator_advice, with_untried_interactions
+    from framework.crawler.coverage_report import locator_advice, with_untried_interactions
 
     result = with_untried_interactions(result, package)
 
@@ -154,13 +176,7 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
     # (Behave, ...) is always a framework.
     pom = config.get("style", "pom") == "pom"
 
-    # Coverage artifact — what the crawl reached vs what the kit tests. Full model, before
-    # any diff/only-new filtering, so it describes the whole crawl. A Page-Object kit's tests
-    # are its framework model's scenarios, so coverage is read off those, screen by screen.
-    full_cases = list(model.cases)
-    full_fm = _framework_model(result, model, package, pom)
-    coverage = build_coverage(result, graph, model, full_fm)
-    advice = locator_advice(model.toolkit, model.platform.value, result)  # written once the targets are
+    advice = locator_advice(model.toolkit, model.platform.value, result)  # for coverage.md, below
 
     # Diff-aware regeneration: compare this crawl's cases against a baseline manifest
     # (a prior kit's manifest.json) and write a CHANGES.md of what was added/changed/
@@ -243,11 +259,13 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
             framework_targets.add(target)
         written.append(target)
         rendered[target] = files
-    # The kit's own model: the one coverage was read off, unless a filter above changed the cases.
-    fm = full_fm if model.cases == full_cases else _framework_model(result, model, package, pom)
+    # The kit's own model: its cases after the only-new / only-changed filters and the quota.
+    fm = _framework_model(result, model, package, pom)
     _write(out / "generation-report.md", generation_report(fm, errors))
+    coverage = _kit_coverage(result, graph, model, fm, written, framework_targets, config.get("tests") is False)
     coverage.tests = tests_per_target(rendered, sorted(framework_targets), fm, len(model.cases))
     coverage.skipped = len(fm.skipped) if fm is not None and framework_targets else 0
+    coverage.skipped_in = sorted(framework_targets)
     _write(out / "coverage.md", coverage.to_markdown(package, advice))
     _write(out / "coverage.json", coverage.to_json())
 
@@ -548,9 +566,9 @@ def _merge_results(into: CrawlResult, extra: CrawlResult) -> CrawlResult:
     for gap in extra.not_explored:
         if gap.reason in BUDGET_STOPS:
             continue
-        into.note_gap(gap.reason, gap.what, leads_to=gap.leads_to)
+        into.note_gap(gap.reason, gap.what, leads_to=gap.leads_to, after_restart=gap.after_restart)
         for where, count in gap.where.items():
-            into.note_gap(gap.reason, gap.what, where, count, gap.leads_to)
+            into.note_gap(gap.reason, gap.what, where, count, gap.leads_to, gap.after_restart)
     # A seed exists to reach what the tap walk could not: what it mapped is no longer a gap.
     into.forget_reached()
     if into.stop_reason == "explored" and into.not_explored:

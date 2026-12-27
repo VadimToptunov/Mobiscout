@@ -1,5 +1,5 @@
 """Crawl-coverage artifact: an honest map of what the crawl reached vs what the kit tests
-(reachable / unreachable / gated / dead-end screens; element + screen test coverage; gaps)."""
+(screens with / without a recorded path, gated / dead-end screens; element + screen test coverage; gaps)."""
 
 from framework.codegen.ir import ActionType, Platform, Selector, SelectorStrategy, Step, TestCase, TestModel
 from framework.crawler.app_crawler import CrawlElement, CrawlResult, CrawlScreen
@@ -30,7 +30,7 @@ def _model_tapping(*locators):
 
 
 def _result_abc():
-    # A(entry) -> B -> A ; C recorded but unreachable.
+    # A(entry) -> B -> A ; C recorded with no path from A.
     a = _screen("A", [_btn("Go", "id/go")])
     b = _screen("B", [_btn("Back", "id/back")])
     c = _screen("C", [_btn("Orphan", "id/c")])
@@ -39,14 +39,13 @@ def _result_abc():
     return res
 
 
-def test_reach_is_classified_reachable_vs_unreachable():
+def test_reach_is_classified_by_recorded_path():
     res = _result_abc()
     graph = build_graph(res, "com.x")
     cov = build_coverage(res, graph, _model_tapping("id/go"))
     assert cov.screens_total == 3
-    assert cov.screens_reachable == 2  # A, B; C has no path
-    assert len(cov.unreachable) == 1
-    assert cov.unreachable[0].fingerprint == "C"
+    assert cov.screens_with_path == 2  # A, B; C has no path
+    assert [s.fingerprint for s in cov.no_path] == ["C"]
 
 
 def test_element_and_screen_coverage_only_counts_referenced_locators():
@@ -57,7 +56,7 @@ def test_element_and_screen_coverage_only_counts_referenced_locators():
     tested = {s.fingerprint for s in cov.screens if s.tested}
     assert tested == {"A"}
     assert cov.screens_tested == 1
-    assert cov.screen_coverage_pct() == 50  # 1 of 2 reachable
+    assert cov.screen_coverage_pct() == 33  # 1 of the 3 the crawl mapped: C, with no path, counts too
     assert cov.elements_covered == 1  # only id/go
     untested = {s.fingerprint for s in cov.screens_untested}
     assert untested == {"B"}  # reachable but no case touches it
@@ -111,7 +110,8 @@ def test_markdown_and_json_render_the_sections():
 
     data = json.loads(cov.to_json())
     assert data["screens_total"] == 3
-    assert data["screen_coverage_pct"] == 50
+    assert data["screen_coverage_pct"] == 33
+    assert data["screens_with_path"] == 2 and data["screens_without_path"] == 1
     assert len(data["screens"]) == 3
 
 

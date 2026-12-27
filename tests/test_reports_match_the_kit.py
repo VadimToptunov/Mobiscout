@@ -17,6 +17,13 @@
   the .feature file, so a Cucumber run reported nothing skipped while pytest/NUnit did.
 * NNW-8: deeplinks.md in an iOS kit gave an adb command.
 
+Review of #692: the screen share left screens with no recorded path out of its denominator (100%
+over the one screen it could route to); "skipped in each" counted skipped tests in flat targets
+that hold none, and coverage was read off the Page-Object model whatever targets were written and
+before the only-new / quota filters; restart advice reached ways back lost before any restart; a
+"no way on" line contradicted the ledger's own diagnosis of the entry; coverage.json said 100% with
+nothing machine-readable to say it was of the mapped screens only.
+
 Every fixture is synthetic, modelled on the shape of the gate's dumps.
 """
 
@@ -28,8 +35,10 @@ import pytest
 
 from framework.codegen.emitters._naming import snake
 from framework.crawler.app_crawler import AppCrawler
+from framework.crawler.coverage_report import with_untried_interactions
+from framework.crawler.graph import build_graph
 from framework.crawler.models import CrawlElement, CrawlResult, CrawlScreen, Transition
-from framework.crawler.pipeline import build_kit
+from framework.crawler.pipeline import _merge_results, build_kit
 from tests.test_crawler_keyboard_and_settle import RestartingPadDriver
 from tests.test_crawler_tabs import _BUNDLE, _TABS, FakeTabDriver
 from tests.test_kit_reports_honest import LostSectionsDriver
@@ -346,3 +355,127 @@ def test_an_ios_kit_gives_no_adb_command(tmp_path):
     )
     md = (tmp_path / "deeplinks.md").read_text(encoding="utf-8")
     assert "xcrun simctl openurl booted" in md and "adb" not in md
+
+
+# ---- Review of #692 ----------------------------------------------------------------------------
+
+
+def test_a_screen_with_no_recorded_path_counts_in_the_screen_share(tmp_path):
+    """NetNewsWire: the crawl stood on Feeds 2, but recorded no path to it, so no test reaches it.
+    It counts against the share (1 of 2), and coverage.json never calls it unreachable."""
+    _, cov = _kit(_alert_over_the_app(), tmp_path)
+    assert (cov["screens_total"], cov["screens_tested"], cov["screen_coverage_pct"]) == (2, 1, 50)
+    assert (cov["screens_with_path"], cov["screens_without_path"]) == (1, 1)
+    assert "unreachable" not in cov and "screens_reachable" not in cov
+    by_fp = {s["fingerprint"]: s for s in cov["screens"]}
+    assert by_fp["feeds_later"]["has_path"] is False and "reachable" not in by_fp["feeds_later"]
+    md = (tmp_path / "coverage.md").read_text(encoding="utf-8")
+    assert "**1/2** screens tested (**50%**); 1 of them with no recorded path from the entry" in md
+
+
+def test_skipped_tests_are_counted_only_in_the_targets_that_hold_them(tmp_path):
+    """A Page-Object target carries the scenarios it could not build as skipped tests; a flat
+    Maestro flow of the same kit holds none."""
+    summary, cov = _kit(_card_app(), tmp_path, targets=("python_pytest", "maestro"))
+    assert summary["not_generated"] == 2
+    assert not any(p.name.startswith("skip") for p in (tmp_path / "maestro").iterdir())
+    assert cov["skipped_in"] == ["python_pytest"]
+    md = (tmp_path / "coverage.md").read_text(encoding="utf-8")
+    assert "plus **2** skipped in `python_pytest`" in md and "skipped in each" not in md
+
+
+def test_coverage_is_read_off_the_targets_the_kit_holds(tmp_path):
+    """Maestro alone: its flow checks Card, so Card is tested. With pytest too, whose Card tests
+    are skipped, a screen counts only when every target tests it. With no test written (the one
+    target failed), nothing is tested."""
+    _, maestro = _kit(_card_app(), tmp_path / "maestro", targets=("maestro",))
+    card = {s["fingerprint"]: s for s in maestro["screens"]}["card"]
+    assert card["tested"] and card["covered_elements"] > 0 and maestro["skipped"] == 0
+
+    _, both = _kit(_card_app(), tmp_path / "both", targets=("python_pytest", "maestro"))
+    card = {s["fingerprint"]: s for s in both["screens"]}["card"]
+    assert not card["tested"] and card["covered_elements"] == 0
+
+    summary, none = _kit(_card_app(), tmp_path / "none", targets=("kotlin_espresso",))
+    assert summary["targets"] == []
+    assert none["screens_tested"] == 0 and none["elements_covered"] == 0
+
+
+def test_coverage_counts_only_the_tests_the_quota_left(tmp_path, monkeypatch):
+    """A free-tier quota of one case drops the test that taps For you on Interests: coverage
+    must not count it, as the Tests line of the same file does not."""
+    import framework.licensing
+
+    _, full = _kit(_twice_recorded(), tmp_path / "full")
+    monkeypatch.setattr(framework.licensing, "cap_tests", lambda n: min(n, 1))
+    _, capped = _kit(_twice_recorded(), tmp_path / "capped")
+    calls = _python_calls(tmp_path / "capped")
+    assert ("interests", "tap_for_you") not in calls
+    interests = {s["fingerprint"]: s for s in capped["screens"]}["interests"]
+    assert interests["covered_elements"] == 0
+    assert capped["elements_covered"] < full["elements_covered"]
+    assert capped["elements_tapped"] == sum(1 for _, m in calls if m.startswith("tap_"))
+
+
+def _lost(fp: str) -> CrawlScreen:
+    return CrawlScreen(fp, [_el("android.widget.Button", rid=f"{fp}.go", desc=f"Go {fp}")], platform="android")
+
+
+def _ledger(result: CrawlResult):
+    from framework.crawler.coverage_report import build_coverage
+    from framework.codegen.ir import TestModel
+
+    graph = build_graph(result, _APP)
+    lines = build_coverage(result, graph, TestModel(name="S", app_package=_APP)).not_explored
+    return {tuple(line["fingerprints"]): line["fix"] for line in lines}
+
+
+def test_restart_advice_only_on_a_way_back_lost_after_the_restart():
+    """A section whose way back was lost before the crawl restarted the app keeps the plain
+    advice; only the one lost after the restart is put down to it."""
+    result = CrawlResult(screens={"home": _lost("home"), "a": _lost("a"), "b": _lost("b")}, stop_reason="explored")
+    result.note_gap("lost_navigation", where="a", count=2)
+    result.restarts.append("restarted the app before tapping Card: a keyboard over the tab bar could not be dismissed")
+    result.note_gap("lost_navigation", where="b", count=1, after_restart=result.restarts[-1])
+    fixes = _ledger(result)
+    assert fixes[("a",)].startswith("Crawl again; if it repeats, check that Back returns")
+    assert "restarted the app before tapping Card" in fixes[("b",)]
+
+
+def test_a_seed_crawls_restart_does_not_explain_the_main_crawls_lost_way_back():
+    main = CrawlResult(screens={"home": _lost("home"), "a": _lost("a")}, stop_reason="explored_with_gaps")
+    main.note_gap("lost_navigation", where="a", count=2)
+    seed = CrawlResult(screens={"deep": _lost("deep")}, stop_reason="explored")
+    seed.restarts.append("restarted the app before tapping Home: a keyboard over the tab bar could not be dismissed")
+    merged = _merge_results(main, seed)
+    assert merged.restarts
+    assert "restart" not in _ledger(merged)[("a",)]
+
+
+@pytest.mark.parametrize(
+    "reason", ["update_wall", "captcha", "integrity_block", "paywall", "empty_screen", "unreadable_screen"]
+)
+def test_no_generic_no_way_on_line_beside_the_entrys_own_diagnosis(reason):
+    wall = CrawlScreen(
+        "wall",
+        [
+            _el("android.widget.TextView", text="Update required", clickable=False),
+            _el("android.widget.Button", text="Go"),
+        ],
+        platform="android",
+    )
+    result = CrawlResult(screens={"wall": wall}, stop_reason="explored_with_gaps")
+    result.note_gap(reason, "Go", "wall")
+    out = with_untried_interactions(result, _APP)
+    assert [g.reason for g in out.not_explored] == [reason]
+
+
+@pytest.mark.parametrize(
+    "fixture, explored",
+    [(_onboarding, False), (_alert_over_the_app, False), (_twice_recorded, True)],
+)
+def test_coverage_json_says_whether_its_shares_are_of_the_whole_app(tmp_path, fixture, explored):
+    """Wonderous: one screen behind a pager reads 100% — of the one screen mapped. coverage.json
+    says so in a field a CI gate can read, not only in the Markdown."""
+    _, cov = _kit(fixture(), tmp_path)
+    assert cov["explored_everything"] is explored
