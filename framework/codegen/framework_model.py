@@ -20,7 +20,7 @@ from __future__ import annotations
 import keyword
 import re
 from dataclasses import dataclass, field, replace
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from framework.codegen.emitters._naming import pascal, snake
 from framework.codegen.ir import ActionType, AssertionType, Platform, Selector, Step, TestCase, TestModel
@@ -39,9 +39,10 @@ from framework.crawler.to_codegen import (
     _root_title,
     _screen_root,
     _screen_title,
+    _shares_resource_id,
     ios_scope,
     persistent_chrome,
-    proves,
+    proven,
     selector_for,
 )
 
@@ -199,28 +200,35 @@ def _sel_key(selector: Selector) -> Tuple[str, str]:
     return (selector.strategy.value, selector.value)
 
 
-def _label(e: CrawlElement, platform: str = "android") -> str:
+def _label(e: CrawlElement, platform: str = "android", owned: Sequence[CrawlElement] = ()) -> str:
     """The element's crawl label (content-desc, text or id). On iOS the accessibility label,
-    else the identifier — also when the label is a value (the bell labelled by its badge's
-    "3") — and never the XCUI ``value`` (``text``): that is the element's state, a switch's
-    "0"/"1", a field's input. The label leads, as the visible text does on Android, so a
-    cross-platform kit pairs the two platforms' elements by one name."""
+    else the identifier — also when the label is a value and the identifier is the element's
+    own on the screen (``owned``): the bell labelled by its badge's "3", but not a keypad's
+    "1".."0", whose keys share one identifier. The XCUI ``value`` (``text``) is the element's
+    state — a switch's "0"/"1", a field's input — and names only an unlabelled field, by a
+    placeholder that is no value ("Email", not "2000"), as an EditText's text does on Android.
+    The label leads, as the visible text does on Android, so a cross-platform kit pairs the
+    two platforms' elements by one name."""
     if platform == "ios":
-        label, ident = e.content_desc.strip(), e.resource_id.strip()
-        return label if label and not (ident and _looks_like_data(label)) else ident or label
+        label, ident, value = e.content_desc.strip(), e.resource_id.strip(), e.text.strip()
+        if label and not (ident and _looks_like_data(label) and not _shares_resource_id(e, list(owned))):
+            return label
+        if not label and value and _role(e) == "input" and not _looks_like_data(value):
+            return value
+        return ident or label
     return (e.content_desc or e.text or e.resource_id or "").strip()
 
 
-def _element_key(e: CrawlElement, platform: str = "android") -> str:
+def _element_key(e: CrawlElement, platform: str = "android", owned: Sequence[CrawlElement] = ()) -> str:
     """A readable, valid identifier stem for an element's methods (``sign_in`` ->
     ``tap_sign_in``). A paragraph is never a name — it becomes ``description`` — and nor is a
     displayed value (an amount, a count, an emoji): a value that has an id is named by it. A
     control's label still names it — keypad keys sharing one id are ``e_1``..``e_0``. On iOS
     it is named as :func:`_label` reads it — never by its XCUI ``value`` (a switch's "0", a
-    field's "2000")."""
+    field's "2000") but an unlabelled field's placeholder."""
     rid = e.resource_id.split("/")[-1] if e.resource_id else ""
     if platform == "ios":
-        raw = _label(e, platform) or e.class_name.strip()
+        raw = _label(e, platform, owned) or e.class_name.strip()
     else:
         raw = (e.content_desc or e.text or rid or e.class_name.split(".")[-1] or "").strip()
     if rid and raw != rid and not e.clickable and _looks_like_data(raw):
@@ -294,7 +302,9 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
             # recorded tap on it opens a page (its ``navigates_to`` still renders one).
             role = "text" if _is_build_badge(e) else _role(e)
             # A check proves only what its locator finds alone and finds on no chrome.
-            checks = assertable(e) and proves(sel, e, owned, screen.platform, persistent)
+            proved = proven(sel, e, owned, screen.platform, persistent) if assertable(e) else None
+            checks = proved is not None
+            sel = proved if proved is not None else sel
             same = by_locator.get(_sel_key(sel))
             if same is not None:
                 # One locator is one element of the page, whatever else it found (a wrapper and
@@ -305,11 +315,11 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
             # Two elements sharing a label (a header and the button under it) must BOTH stay
             # drivable — dropping one silently deletes every step that targets it. Unique in
             # the PascalCase the JVM/JS/C# methods use too: "tier_2" and "tier2" are both Tier2.
-            base, label = _element_key(e, screen.platform), _label(e, screen.platform)
+            base, label = _element_key(e, screen.platform, owned), _label(e, screen.platform, owned)
             scope = ios_scope(e, owned) if sel.value.endswith(f"]//XCUIElementType{e.class_name}") else None
             if scope is not None:  # located through its Toggle (an inner switch): named after it too
-                base = f"{_element_key(scope, 'ios')}_{snake(e.class_name)}"
-                label = f"{_label(scope, 'ios')} {e.class_name.lower()}"
+                base = f"{_element_key(scope, 'ios', owned)}_{snake(e.class_name)}"
+                label = f"{_label(scope, 'ios', owned)} {e.class_name.lower()}"
             key, n = base, 2
             while pascal(key) in taken:
                 key, n = f"{base}_{n}", n + 1

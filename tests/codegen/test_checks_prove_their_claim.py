@@ -20,13 +20,21 @@ import re
 import pytest
 
 from framework.codegen.bdd_model import _arrival_paths, _split, build_bdd_model
+from framework.codegen.cross_platform import merge_platform_models
 from framework.codegen.framework_model import build_framework_model
+from framework.codegen.ir import Selector, SelectorStrategy
 from framework.crawler.app_crawler import CrawlElement, CrawlResult, CrawlScreen
-from framework.crawler.locator_check import resolve
+from framework.crawler.locator_check import ambiguous_locators, resolve
 from framework.crawler.models import Transition
 from framework.crawler.page_kit import target_files
 from framework.crawler.to_codegen import _chrome, _owned, build_test_model, persistent_chrome
-from tests.codegen.test_kit_execution import _emit_pom_kit, _fake_app, _run_pytest
+from tests.codegen.test_kit_execution import (
+    _emit_pom_kit,
+    _emit_python_bdd_kit,
+    _fake_app,
+    _run_pytest,
+    _run_python_bdd,
+)
 
 _BDD_TARGETS = (
     "java_cucumber",
@@ -371,10 +379,342 @@ def test_one_locator_is_one_page_element(platform):
         assert len(plus) == 1 and not plus[0].assertable  # the add button and a row both read "＋"
 
 
-@pytest.mark.parametrize("platform", ["ios", "android"])
-def test_the_page_object_kit_still_runs_green(platform, tmp_path):
-    # Merged locators, the Toggle-scoped switch and the trimmed checks drive a healthy app.
-    result = _CRAWLS[platform][0]()
+@pytest.mark.parametrize("crawl", ["ios_tabs", "compose", "ios_pin", "ios_toggle_rows", "views"])
+def test_the_page_object_kit_still_runs_green(crawl, tmp_path):
+    # Merged locators, the Toggle-scoped switches and the trimmed checks drive a healthy app.
+    result = globals()[f"_{crawl}"]()
     kit = _emit_pom_kit(result, tmp_path)
     proc = _run_pytest(kit, _fake_app(result, "com.x"))
     assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+
+
+# --- Review fixes ------------------------------------------------------------------------------
+
+
+def _ios_pin() -> CrawlResult:
+    """A PIN pad: ten keys sharing the identifier ``pinpad.key``, each labelled by its digit."""
+    digits = "1234567890"
+    keys = [
+        _x(
+            "Button",
+            "pinpad.key",
+            d,
+            clk=True,
+            bounds=(20 + 120 * (i % 3), 400 + 90 * (i // 3), 130 + 120 * (i % 3), 480 + 90 * (i // 3)),
+        )
+        for i, d in enumerate(digits)
+    ]
+    pin = CrawlScreen(
+        "pin",
+        [_x("StaticText", label="Enter passcode", value="Enter passcode", bounds=(16, 100, 386, 140)), *keys],
+        platform="ios",
+    )
+    accounts = CrawlScreen(
+        "accounts",
+        [
+            _x("StaticText", label="Accounts", value="Accounts", bounds=(16, 100, 386, 140)),
+            _x("Button", "home.transfer", "Transfer", clk=True),
+        ],
+        platform="ios",
+    )
+    result = CrawlResult(screens={"pin": pin, "accounts": accounts})
+    result.transitions.append(Transition("pin", keys[0], "accounts"))
+    return result
+
+
+def test_ios_keys_sharing_an_identifier_keep_their_labels_and_distinct_steps():
+    # The identifier names a control whose label is a value only when it is that control's own:
+    # the bell's "3", not a keypad's digits — all ten would be "pinpad.key", and one step phrase.
+    result = _ios_pin()
+    model = build_test_model(result, IOS_APP)
+    fm = build_framework_model(result, model, IOS_APP)
+    keys = [e.key for e in fm.page("EnterPasscode").elements if e.selector.value.startswith('//*[@name="pinpad.key"')]
+    assert keys == [f"e_{d}" for d in "1234567890"], keys
+    texts = [s.text for s in build_bdd_model(fm).steps]
+    assert len(texts) == len(set(texts)), texts
+    for target in _BDD_TARGETS:
+        files, _ = target_files(target, result, model, IOS_APP, pom=True)
+        features = "\n".join(t for p, t in files.items() if p.endswith(".feature"))
+        lines = [ln.strip().split(" ", 1)[1] for ln in features.splitlines() if re.match(r"\s+(Then|And) I see", ln)]
+        assert "pinpad.key" not in features and len(lines) == len(set(lines)), (target, lines)
+
+
+@pytest.mark.parametrize("flavour", ["behave", "pytest_bdd"])
+def test_the_pin_pad_bdd_kit_loads_and_runs_green(flavour, tmp_path):
+    # One phrase under seven step definitions failed the whole behave kit at load (AmbiguousStep).
+    pytest.importorskip(flavour)
+    result = _ios_pin()
+    kit = _emit_python_bdd_kit(result, tmp_path, flavour)
+    proc = _run_python_bdd(kit, _fake_app(result, IOS_APP), flavour)
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+
+
+def _ios_toggle_rows() -> CrawlResult:
+    """Settings: three SwiftUI toggles from one ``ForEach`` — every row has the identifier
+    ``settings.toggleRow`` and its own label; the inner switch has neither."""
+    rows = []
+    for i, name in enumerate(("Push notifications", "Email updates", "Face ID")):
+        y = 200 + 80 * i
+        rows.append(_x("Switch", "settings.toggleRow", name, "1", clk=True, bounds=(16, y, 386, y + 60)))
+        rows.append(_x("Switch", value="1", clk=True, bounds=(320, y + 10, 371, y + 50)))
+    settings = CrawlScreen(
+        "settings",
+        [_x("StaticText", label="Settings", value="Settings", bounds=(16, 100, 386, 140)), *rows],
+        platform="ios",
+    )
+    home = CrawlScreen(
+        "home",
+        [
+            _x("StaticText", label="Overview", value="Overview", bounds=(16, 100, 386, 140)),
+            _x("Button", "home.settings", "Settings", clk=True),
+        ],
+        platform="ios",
+    )
+    result = CrawlResult(screens={"home": home, "settings": settings})
+    result.transitions.append(Transition("home", home.elements[1], "settings"))
+    return result
+
+
+def test_an_inner_switch_of_rows_sharing_an_identifier_is_located_alone():
+    # //*[@name="settings.toggleRow"]//XCUIElementTypeSwitch finds all three switches: the
+    # driver taps the first, so "Face ID switch" would toggle push notifications.
+    result = _ios_toggle_rows()
+    owned = _owned(result.screens["settings"], IOS_APP)
+    inner = [e for e in owned if e.class_name == "Switch" and not e.resource_id]
+    assert (
+        len(
+            resolve(
+                Selector(SelectorStrategy.XPATH, '//*[@name="settings.toggleRow"]//XCUIElementTypeSwitch'), owned, "ios"
+            )
+        )
+        == 3
+    )
+    fm = build_framework_model(result, build_test_model(result, IOS_APP), IOS_APP)
+    page = fm.page("Settings")
+    switches = {e.key: e for e in page.elements if e.key.endswith("_switch")}
+    assert sorted(switches) == ["email_updates_switch", "face_id_switch", "push_notifications_switch"], sorted(switches)
+    for el, target in zip(
+        (switches[k] for k in ("push_notifications_switch", "email_updates_switch", "face_id_switch")), inner
+    ):
+        assert resolve(el.selector, owned, "ios") == [target], (el.key, el.selector.value)
+    assert ambiguous_locators(result, IOS_APP) == []
+
+
+def test_an_unlabelled_ios_field_pairs_with_android_by_its_placeholder():
+    # UIKit text fields have no label: the placeholder is their XCUI value, as an EditText's text.
+    def a(rid, text, cls, clk=True, bounds=(0, 100, 300, 150)):
+        return CrawlElement(
+            f"com.x:id/{rid}" if rid else "", text, "", f"android.widget.{cls}", clk, bounds, package="com.x"
+        )
+
+    android = CrawlScreen(
+        "login",
+        [
+            a("", "Welcome back", "TextView", clk=False, bounds=(0, 0, 300, 50)),
+            a("email", "Email", "EditText", bounds=(0, 100, 300, 150)),
+            a("password", "Password", "EditText", bounds=(0, 200, 300, 250)),
+            a("signin", "Sign in", "Button", bounds=(0, 300, 300, 350)),
+        ],
+    )
+    ios = CrawlScreen(
+        "login",
+        [
+            _x("StaticText", label="Welcome back", value="Welcome back", bounds=(0, 0, 300, 50)),
+            _x("TextField", "login.email", value="Email", clk=True, bounds=(0, 100, 300, 150)),
+            _x("SecureTextField", "login.password", value="Password", clk=True, bounds=(0, 200, 300, 250)),
+            _x("Button", "login.signIn", "Sign in", clk=True, bounds=(0, 300, 300, 350)),
+        ],
+        platform="ios",
+    )
+    models = {}
+    for platform, screen in (("android", android), ("ios", ios)):
+        result = CrawlResult(screens={"login": screen})
+        models[platform] = build_framework_model(result, build_test_model(result, "com.x"), "com.x")
+    fm = merge_platform_models(models)
+    page = fm.page("WelcomeBack")
+    assert {e.key: sorted(e.selectors) for e in page.elements if e.key in ("email", "password")} == {
+        "email": ["android", "ios"],
+        "password": ["android", "ios"],
+    }, [e.key for e in page.elements]
+    forms = [sc for sc in fm.scenarios if sc.name.startswith(("rejects_", "survives_"))]
+    assert forms and all(sc.platforms is None for sc in forms), [(sc.name, sc.platforms) for sc in forms]
+
+
+def _views() -> CrawlResult:
+    """A View-based Android app: toolbars, a bottom nav whose labels repeat titles, two controls
+    on Overview opening Accounts, and a Pay bills screen pushed without the bottom nav."""
+
+    def v(cls, text="", rid="", desc="", clk=False, bounds=(40, 250, 1000, 320)):
+        return CrawlElement(f"com.x:id/{rid}" if rid else "", text, desc, cls, clk, bounds, package="com.x")
+
+    tv, btn = "android.widget.TextView", "android.widget.Button"
+
+    def toolbar(title):
+        return [
+            v("androidx.appcompat.widget.Toolbar", rid="toolbar", bounds=(0, 60, 1080, 200)),
+            v(tv, title, bounds=(40, 90, 500, 170)),
+        ]
+
+    def bottom():
+        out = [
+            v(
+                "com.google.android.material.bottomnavigation.BottomNavigationView",
+                rid="nav_view",
+                bounds=(0, 2000, 1080, 2200),
+            )
+        ]
+        for i, (rid, t) in enumerate(
+            (("navigation_home", "Home"), ("navigation_accounts", "Accounts"), ("navigation_settings", "Settings"))
+        ):
+            item = "com.google.android.material.bottomnavigation.BottomNavigationItemView"
+            out.append(v(item, rid=rid, desc=t, clk=True, bounds=(360 * i, 2000, 360 * i + 360, 2200)))
+            out.append(
+                v(tv, t, rid="navigation_bar_item_large_label_view", bounds=(360 * i + 100, 2120, 360 * i + 260, 2180))
+            )
+        return out
+
+    overview = CrawlScreen(
+        "overview",
+        [
+            *toolbar("Overview"),
+            v(tv, "Welcome, Alex", rid="greeting"),
+            v(btn, "Pay bills", rid="pay_bills", clk=True, bounds=(40, 400, 500, 500)),
+            v(btn, "Accounts", rid="see_accounts", clk=True, bounds=(540, 400, 1000, 500)),
+            v(btn, "3", rid="alerts", clk=True, bounds=(900, 90, 1000, 170)),  # the bell, showing its count
+            *bottom(),
+        ],
+    )
+    accounts = CrawlScreen(
+        "accounts",
+        [
+            *toolbar("Accounts"),
+            v(tv, "Total balance", rid="total_label"),
+            v(btn, "Add account", rid="add_account", clk=True, bounds=(40, 400, 500, 500)),
+            *bottom(),
+        ],
+    )
+    settings = CrawlScreen(
+        "settings",
+        [*toolbar("Settings"), v("android.widget.Switch", rid="dark_mode", desc="Dark mode", clk=True), *bottom()],
+    )
+    pay = CrawlScreen(
+        "pay",
+        [
+            *toolbar("Pay bills"),
+            v(tv, "Send", bounds=(40, 220, 500, 240)),  # a heading reading like the button below
+            v(btn, "Send", rid="send", clk=True, bounds=(40, 400, 500, 500)),
+            v(tv, "Settings", rid="settings_link", clk=True, bounds=(40, 600, 500, 700)),
+        ],
+    )
+    result = CrawlResult(screens={"overview": overview, "accounts": accounts, "settings": settings, "pay": pay})
+
+    def by(screen, rid):
+        return next(e for e in screen.elements if e.resource_id == f"com.x:id/{rid}")
+
+    result.transitions += [
+        Transition("overview", by(overview, "navigation_accounts"), "accounts"),
+        Transition("overview", by(overview, "navigation_settings"), "settings"),
+        Transition("overview", by(overview, "pay_bills"), "pay"),
+        Transition("overview", by(overview, "see_accounts"), "accounts"),
+    ]
+    return result
+
+
+def _views_built():
+    result = _views()
+    model = build_test_model(result, "com.x")
+    return result, model, build_framework_model(result, model, "com.x")
+
+
+def test_a_given_never_stands_in_for_another_way_to_the_screen():
+    # Accounts' state check reaches it through the "Accounts" button; the Given's step definition
+    # reaches it through the tab: folding the button tap into it would leave the button untested.
+    _, _, fm = _views_built()
+    paths = _arrival_paths(fm)
+    state = next(sc for sc in fm.scenarios if sc.name == "accounts_screen_shows_expected_controls")
+    assert state.calls[0] != paths["Accounts"][0], (state.calls, paths["Accounts"])
+    for sc in fm.scenarios:
+        start, _ = _split(fm, sc, paths)
+        if start != fm.pages[0].name:
+            assert sc.calls[: len(paths[start])] == paths[start], (sc.name, sc.calls, paths[start])
+    assert _split(fm, state, paths) == (fm.pages[0].name, state.calls)
+
+
+def test_a_check_finding_chrome_only_on_another_screen_is_dropped():
+    # On Profile the Back button reads "Home": "I see Home" passes there just as well.
+    home = CrawlScreen(
+        "home",
+        [
+            _x("StaticText", label="Home", value="Home", bounds=(16, 100, 200, 140)),
+            _x("Button", "home.profile", "Profile", clk=True, bounds=(16, 300, 386, 340)),
+        ],
+        platform="ios",
+    )
+    profile = CrawlScreen(
+        "profile",
+        [
+            _x("NavigationBar", "Profile", bounds=(0, 60, 402, 160)),
+            _x("Button", "BackButton", "Home", clk=True, bounds=(0, 60, 100, 100)),
+            _x("StaticText", label="Profile details", value="Profile details"),
+        ],
+        platform="ios",
+    )
+    result = CrawlResult(screens={"home": home, "profile": profile})
+    result.transitions.append(Transition("home", home.elements[1], "profile"))
+    model = build_test_model(result, IOS_APP)
+    fm = build_framework_model(result, model, IOS_APP)
+    heading = next(e for e in fm.page("Home").elements if e.label == "Home")
+    assert not heading.assertable, heading
+    asserted = [
+        s.selector.value for c in model.cases for s in c.steps if s.assertion is not None and s.selector is not None
+    ]
+    assert '//*[@label="Home" or @name="Home"]' not in asserted, asserted
+
+
+def test_a_fallback_finding_chrome_elsewhere_is_dropped_and_the_check_kept():
+    # settings_link's id is unique; its text fallback "Settings" is the bottom-nav label elsewhere.
+    _, model, fm = _views_built()
+    link = fm.page("PayBills").element("settings")
+    assert link.selector.value == "com.x:id/settings_link" and link.selector.fallbacks == [], link.selector
+    assert link.assertable
+    state = next(sc for sc in fm.scenarios if sc.name == "pay_bills_screen_shows_expected_controls")
+    assert any(c.op == "has" and c.element == "settings" for c in state.calls), state.calls
+    flat = next(c for c in model.cases if c.name == "pay_bills_screen_shows_expected_controls")
+    link_steps = [
+        s.selector for s in flat.steps if s.selector is not None and s.selector.value == "com.x:id/settings_link"
+    ]
+    assert link_steps and all(not s.fallbacks for s in link_steps), link_steps
+
+
+def test_a_fallback_finding_another_element_on_the_screen_is_dropped():
+    # The "Send" button's text fallback also finds the "Send" heading: dropped, and the id checks it.
+    _, _, fm = _views_built()
+    send = next(e for e in fm.page("PayBills").elements if e.selector.value == "com.x:id/send")
+    assert send.selector.fallbacks == [], send.selector
+    assert send.assertable
+
+
+def test_android_value_text_is_no_fallback_for_a_control_with_an_id():
+    # The bell shows its count, "3": no locator tier may key on today's count.
+    _, _, fm = _views_built()
+    bell = next(e for e in fm.page("Overview").elements if e.selector.value == "com.x:id/alerts")
+    assert bell.selector.fallbacks == [], bell.selector
+
+
+def test_a_locator_shared_with_chrome_carries_no_check():
+    # Two Flutter widgets with one ValueKey: the "Back" one is chrome, so the key proves neither.
+    def f(cls, key="", text="", clk=False, bounds=(0, 0, 300, 50)):
+        return CrawlElement(key, text, "", cls, clk, bounds, package="com.x")
+
+    screen = CrawlScreen(
+        "checkout",
+        [
+            f("FlutterText", text="Checkout"),
+            f("FlutterElevatedButton", "action", "Pay", True, (0, 100, 300, 150)),
+            f("FlutterTextButton", "action", "Back", True, (0, 200, 300, 250)),
+        ],
+    )
+    result = CrawlResult(screens={"checkout": screen})
+    fm = build_framework_model(result, build_test_model(result, "com.x"), "com.x")
+    shared = [e for e in fm.page("Checkout").elements if e.selector.value == "action"]
+    assert len(shared) == 1 and not shared[0].assertable, shared

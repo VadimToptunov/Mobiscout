@@ -359,7 +359,7 @@ def _selector_among(element: CrawlElement, siblings: Optional[List[CrawlElement]
             best, best_area, best_element = sel, area, other
     if best is not None and best_element is not None:
         return _exact_fallbacks(best, best_element, searched or [], platform)
-    scoped = _scoped_selector(element, siblings, platform)
+    scoped = _scoped_selector(element, siblings, searched or [], platform)
     if scoped is not None:
         return scoped
     return _structural_selector(element, siblings, platform)
@@ -385,15 +385,28 @@ def ios_scope(element: CrawlElement, siblings: List[CrawlElement]) -> Optional[C
     return min(scopes, key=_area, default=None)
 
 
-def _scoped_selector(element: CrawlElement, siblings: List[CrawlElement], platform: str) -> Optional[Selector]:
+def _scoped_selector(
+    element: CrawlElement, siblings: List[CrawlElement], searched: List[CrawlElement], platform: str
+) -> Optional[Selector]:
     """An iOS control with neither identifier nor label (a SwiftUI ``Toggle``'s inner switch,
     whose only text is its value) located through the identified element around it
-    (:func:`ios_scope`): ``//*[@name="card.freezeToggle"]//XCUIElementTypeSwitch``."""
+    (:func:`ios_scope`): ``//*[@name="card.freezeToggle"]//XCUIElementTypeSwitch``. Rows that
+    share one identifier (a ``ForEach`` of toggles) are told apart by their label too; a scope
+    that still finds another such control in ``searched`` locates nothing — the driver would
+    act on the first row's."""
     scope = ios_scope(element, siblings) if platform == "ios" and element.class_name else None
     if scope is None:
         return None
-    xpath = f"//*[@name={_xpath_literal(scope.resource_id.strip())}]//XCUIElementType{element.class_name}"
-    return Selector(SelectorStrategy.XPATH, xpath, score=0.85, description=scope.resource_id.strip())
+    ident, label = scope.resource_id.strip(), scope.content_desc.strip()
+    predicates = [f"@name={_xpath_literal(ident)}"]
+    if label and not _has_data_digits(label):
+        predicates.append(f"@name={_xpath_literal(ident)} and @label={_xpath_literal(label)}")
+    for predicate in predicates:
+        xpath = f"//*[{predicate}]//XCUIElementType{element.class_name}"
+        sel = Selector(SelectorStrategy.XPATH, xpath, score=0.85, description=ident)
+        if resolves_to(sel, element, searched, platform):
+            return sel
+    return None
 
 
 def _shares_resource_id(element: CrawlElement, siblings: List[CrawlElement]) -> bool:
@@ -577,27 +590,32 @@ def persistent_chrome(result: CrawlResult, app_package: str, chrome: Chrome) -> 
     return {platform: list(seen.values()) for platform, seen in out.items()}
 
 
-def proves(
+def proven(
     selector: Selector,
     element: CrawlElement,
     owned: List[CrawlElement],
     platform: str,
     chrome: Dict[str, List[CrawlElement]],
-) -> bool:
-    """Whether a check through ``selector`` proves ``element`` is shown: every tier finds that
-    element alone on its screen (or the one label inside it a Compose tappable is located by;
-    hidden nodes count — see :class:`Owned`), and none finds chrome on any screen of the crawl
-    (:func:`persistent_chrome`). ``Home`` that is also the tab button on every tab, or a ``"3"``
-    that is the bell and its badge, proves nothing."""
+) -> Optional[Selector]:
+    """The locator a check on ``element`` may rest on — ``selector`` without the fallback tiers
+    that find chrome on some screen of the crawl (:func:`persistent_chrome`) — or None when it
+    proves nothing: its primary finds such chrome, or a tier finds more than that element on
+    its screen (or the one label inside it a Compose tappable is located by; hidden nodes
+    count — see :class:`Owned`). ``Home`` that is also the tab button on every tab, or a
+    ``"3"`` that is the bell and its badge, proves nothing; a unique id whose text fallback
+    is a toolbar title elsewhere proves its element, through the id alone."""
     searched = [*owned, *owned.hidden] if isinstance(owned, Owned) else owned
     persistent = chrome.get(platform, [])
+    if resolve(selector, persistent, platform):
+        return None
+    kept = [f for f in selector.fallbacks if not resolve(f, persistent, platform)]
+    if len(kept) != len(selector.fallbacks):
+        selector = replace(selector, fallbacks=kept)
     for tier in [selector, *selector.fallbacks]:
         hits = resolve(tier, searched, platform)
         if hits is not None and (len(hits) != 1 or not (hits[0] == element or _contains(element, hits[0]))):
-            return False
-        if resolve(tier, persistent, platform):
-            return False
-    return True
+            return None
+    return selector
 
 
 # Semantic types worth asserting on a screen — the things a user acts on. Static
@@ -1029,10 +1047,14 @@ def _screen_cases(
         # Don't assert on an element whose only locator is a fragile dynamic/short
         # text (e.g. a bare "0"/"1" value): it flakes and isn't a dependable state
         # check. Such elements are still tappable for navigation.
-        if selector.score < _ASSERTABLE_SCORE or not proves(
-            selector, element, owned, screen.platform, persistent or {}
-        ):
+        proved = (
+            proven(selector, element, owned, screen.platform, persistent or {})
+            if selector.score >= _ASSERTABLE_SCORE
+            else None
+        )
+        if proved is None:
             continue
+        selector = proved
         seen.add(selector.value)
         label = element.label or element.class_name
         steps.append(
@@ -1060,12 +1082,12 @@ def _screen_cases(
             # string exactly, so the comparison cannot fail on a wrong value — only on
             # the lookup. Value pins are kept for elements with an id/content-desc
             # locator that is independent of what they display.
-            if (
-                selector.score < _ASSERTABLE_SCORE
-                or _pins_its_own_locator(selector, element.text or "")
-                or not proves(selector, element, owned, screen.platform, persistent or {})
-            ):
+            if selector.score < _ASSERTABLE_SCORE or _pins_its_own_locator(selector, element.text or ""):
                 continue
+            proved = proven(selector, element, owned, screen.platform, persistent or {})
+            if proved is None:
+                continue
+            selector = proved
             pinned.add(selector.value)
             label = element.label or element.class_name
             steps.append(

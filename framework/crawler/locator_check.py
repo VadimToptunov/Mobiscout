@@ -4,7 +4,8 @@ Locator self-check: does a generated locator resolve to exactly the element it c
 A pure, device-free matcher that evaluates an IR :class:`Selector` against the elements
 of one recorded screen state, the way the driver would at runtime. It covers the forms
 Mobiscout emits — ID, ACCESSIBILITY_ID, TEXT (Android ``UiSelector().text()``, iOS
-XPath-by-label), CLASS_NAME and the ``//*[@a=.. and|or @b=..]`` XPath family. Any other
+XPath-by-label), CLASS_NAME and the ``//*[@a=.. and|or @b=..]`` XPath family (on iOS also
+scoped to a type inside it: ``//*[@name=..]//XCUIElementTypeSwitch``). Any other
 form (positional XPath, ``contains()``, Flutter finders) is *unchecked*: :func:`resolve`
 returns ``None`` rather than guessing.
 
@@ -56,9 +57,29 @@ def _attributes(element: CrawlElement, platform: str) -> Dict[str, str]:
     }
 
 
+def _within(outer: CrawlElement, inner: CrawlElement) -> bool:
+    """Whether ``inner`` lies inside ``outer`` — a descendant, as far as a recorded state's
+    bounds tell."""
+    ox1, oy1, ox2, oy2 = outer.bounds
+    ix1, iy1, ix2, iy2 = inner.bounds
+    return inner is not outer and ox1 <= ix1 and oy1 <= iy1 and ix2 <= ox2 and iy2 <= oy2
+
+
 def _xpath_matches(xpath: str, elements: List[CrawlElement], platform: str) -> Optional[List[CrawlElement]]:
-    """Evaluate ``//*[@a=LIT (and|or) @b=LIT ...]`` (one connective throughout), or None
-    for any other XPath shape or an attribute the platform does not expose."""
+    """Evaluate ``//*[@a=LIT (and|or) @b=LIT ...]`` (one connective throughout), and on iOS
+    that scoped to the elements of one type inside a match (``...]//XCUIElementTypeSwitch``,
+    an unlabelled switch located through its Toggle) — or None for any other XPath shape or
+    an attribute the platform does not expose."""
+    scoped = re.fullmatch(r"(//\*\[.*\])//(XCUIElementType\w+)", xpath) if platform == "ios" else None
+    if scoped is not None:
+        outers = _xpath_matches(scoped.group(1), elements, platform)
+        if outers is None:
+            return None
+        return [
+            e
+            for e in elements
+            if f"XCUIElementType{e.class_name}" == scoped.group(2) and any(_within(o, e) for o in outers)
+        ]
     if not (xpath.startswith("//*[") and xpath.endswith("]")):
         return None
     body, pos = xpath[4:-1], 0
