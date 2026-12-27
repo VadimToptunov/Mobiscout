@@ -549,6 +549,16 @@ _LEDGER_TEXT = {
         "had already opened, so where it leads was never reached.",
         "The cause is in the crawl, not in the app: crawl again; if it repeats, cover it by hand.",
     ),
+    "gate_over_tab": (
+        "**{what}**{on} was not explored: each time the crawl tapped it, a gate (a lock or sign-in screen) "
+        "came up in place of its section.",
+        "If the app locks this often on its own, crawl with a longer session timeout; otherwise crawl again.",
+    ),
+    "tab_bar_lost": (
+        "**{what}**{on} was never tapped: from where its earlier taps left it, the crawl could not get back "
+        "to a screen that shows the tab bar.",
+        "Check that Back closes every screen the tabs open; if it does, crawl again.",
+    ),
     "empty_screen": (
         "{screens}: the crawl could read nothing on it to tap or check, so the kit stops there.",
         "A web page inside the app (WebView) needs the Appium driver; Flutter and game screens are not "

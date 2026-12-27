@@ -992,12 +992,17 @@ class AppCrawler:
             if not self._bar_clear(result, tab):
                 self._bar_covered = True
                 return False  # a keyboard covers the bar: the tap would land on its keys, not on the tab
+            src = parse_screen(self.driver.page_source())
             self.driver.tap(*tab.center)
             result.steps += 1
             if not self._on_app():
                 self._recover()
             landed = self._settled_screen()
             if landed.fingerprint == target_fp:
+                shown = self._on_screen(src, tab) if src.fingerprint in result.screens else None
+                if shown is not None and src.fingerprint != target_fp:
+                    # A tap seen to work: the tab is a way out of the screen it was tapped on.
+                    result.transitions.append(Transition(src.fingerprint, shown, target_fp))
                 return True
             if self._pass_gates(landed):
                 continue
@@ -1036,7 +1041,10 @@ class AppCrawler:
                     self._recover()
             else:
                 self._go_back(home.fingerprint)
-            here = self._settled_screen()
+            src, here = here, self._settled_screen()
+            if back_tab is not None and here.fingerprint == home.fingerprint and src.fingerprint in result.screens:
+                # A tap seen to work: the start tab is a way out of the screen it was tapped on.
+                result.transitions.append(Transition(src.fingerprint, back_tab, home.fingerprint))
         return here
 
     def _sweep_tab(
@@ -1068,7 +1076,7 @@ class AppCrawler:
             if self._shows_bar(section) or not self._pass_gates(section):
                 return here, target, section
             here = self._settled_screen()
-        result.note_gap("lost_navigation", _control_name(tab), home.fingerprint)
+        result.note_gap("gate_over_tab", _control_name(tab), home.fingerprint)
         return here, target, None
 
     def _explore_tabs(self, result: CrawlResult, home: CrawlScreen, nav: List[CrawlElement]) -> None:
@@ -1106,7 +1114,7 @@ class AppCrawler:
             if target is None:
                 # No screen the crawl can get to shows this tab: it and the rest are not reached.
                 for untapped in nav[index:]:
-                    result.note_gap("lost_navigation", _control_name(untapped), home.fingerprint)
+                    result.note_gap("tab_bar_lost", _control_name(untapped), home.fingerprint)
                 break
             if section is None:
                 here = self._settled_screen()  # left the app, or a gate kept coming back

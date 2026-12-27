@@ -24,7 +24,9 @@ from framework.crawler.coverage_report import build_coverage
 from framework.crawler.graph import build_graph
 from framework.crawler.invariants import check_invariants, way_out_evidence
 from framework.crawler.models import CrawlResult
+from framework.crawler.parse import parse_screen
 from framework.crawler.pipeline import _merge_results, build_kit
+from tests import test_crawler_compose_tabs as compose
 from tests.test_crawler_tabs import _BUNDLE, FakeTabDriver, _el
 
 
@@ -71,9 +73,12 @@ def test_tab_sections_the_crawl_lost_are_not_called_traps(tmp_path):
     md = read["invariants.md"]
     assert "dead_ends" not in md and "no_return_path" not in md and "trap the user" not in md
     assert "navigation_not_verified" in md
-    # Pages (and so every report) name the fake's sections after their first control: the Markets
-    # section is "EUR".
-    assert "**EUR** (the crawl lost its way back to it)" in md
+    # Pages (and so every report) name the fake's sections after their first control: the Card
+    # section is "Freeze". The crawl lost its way back to it, and never used Home there.
+    assert "**Freeze** (it has **Home**, which opens another screen, and the crawl did not use it there)" in md
+    # The sweep tapped Home on Markets ("EUR") and Portfolio ("Sort") and came back: those have a
+    # way out the crawl used, lost or not.
+    assert "**EUR**" not in md and "**Sort**" not in md
     assert "## Dead-ends" not in read["coverage.md"]
 
 
@@ -95,7 +100,8 @@ def test_a_screen_back_does_not_leave_is_recorded_and_called_one_way():
     # Back, its own control and a swipe-down were all tried there: that is a finding.
     assert [graph._node(n).fingerprint for n in found["no_return_path"].screens] == [sheet]
     # The sections the stuck sheet made the crawl lose are not.
-    assert sheet not in {graph._node(n).fingerprint for n in found["navigation_not_verified"].screens}
+    unverified = found["navigation_not_verified"].screens if "navigation_not_verified" in found else []
+    assert sheet not in {graph._node(n).fingerprint for n in unverified}
 
 
 def test_a_tab_bar_on_the_screen_is_a_way_out_the_crawl_did_not_use():
@@ -239,7 +245,7 @@ def test_every_report_names_a_screen_as_its_page_object_does(tmp_path):
         assert f'"{name}<br/>' in read["graph.mmd"]
         assert f"## {name} · " in read["inventory.md"]
         assert f"| {name} |" in read["coverage.md"]
-        assert name == "Overview" or f"**{name}**" in read["invariants.md"]  # the entry is not listed
+    assert "**Freeze**" in read["invariants.md"]  # the one screen it lists, by name
     for text in read.values():
         assert not re.search(r"\b[Ss]creen #?\d", text), text
 
@@ -308,10 +314,14 @@ class TwoTabDriver:
 
 
 def test_the_home_tab_is_a_way_out_of_every_other_tab_root(tmp_path):
-    # The Home tab was only ever tapped on Home (Home -> Home), yet it leads there from Card.
     result = AppCrawler(TwoTabDriver(), _BUNDLE, max_steps=60, max_depth=8).crawl()
     card = next(fp for fp, s in result.screens.items() if any(e.label == "Freeze" for e in s.elements))
     assert result.back_failed == [card] and not result.not_explored
+    # Re-anchoring on Home, the crawl tapped Home on Card and came back: a way out it used.
+    assert card not in way_out_evidence(result)["unverified"]
+    # Without that tap, the Home tab was only ever tapped on Home (Home -> Home), yet it leads there
+    # from Card.
+    result.transitions = [t for t in result.transitions if (t.src, t.element.label) != (card, "Home")]
     assert "**Home**, which opens another screen" in way_out_evidence(result)["unverified"][card]
     _, read = _kit(result, tmp_path)
     md = read["invariants.md"]
@@ -452,3 +462,164 @@ def test_a_platforms_reports_do_not_count_the_merged_suites_tests(tmp_path):
     for platform in ("android", "ios"):
         readme = (tmp_path / "platforms" / platform / "README.md").read_text(encoding="utf-8")
         assert "test cases" not in readme, readme
+
+
+# ---- with the Compose tab sweep (#688) -----------------------------------------------------------
+
+
+def _compose_ledger(result):
+    from framework.crawler.to_codegen import build_test_model
+
+    model = build_test_model(result, app_package=compose.APP)
+    return build_coverage(result, build_graph(result, compose.APP), model).not_explored
+
+
+def _compose_page(state, bar=True, extra=""):
+    items = compose._CONTENT[state] + (compose._bar() if bar and state in compose.TABS else [])
+    root = (
+        f'<node class="android.widget.FrameLayout" resource-id="" text="" content-desc="" package="{compose.APP}" '
+        f'clickable="false" bounds="[0,0][{compose.W},{compose.H}]">'
+    )
+    body = "".join(compose._compose(*i) for i in items) + extra
+    return '<hierarchy rotation="0">' + root + body + "</node></hierarchy>"
+
+
+def test_a_tab_never_tapped_is_not_said_to_have_opened_a_screen(monkeypatch):
+    # Markets opens full screen, with no tab bar, and Back does not close it.
+    monkeypatch.setattr(compose, "_page", lambda state: _compose_page(state, bar=state != "markets"))
+    driver = compose.ComposeBankDriver()
+    _crawler, result = compose._crawl(driver)
+    assert not any(rid in ("tabBar.portfolio", "tabBar.card") for _src, rid, _dst in driver.real)
+    gaps = {(g.reason, g.what) for g in result.not_explored}
+    assert {("tab_bar_lost", "tabBar.portfolio"), ("tab_bar_lost", "tabBar.card")} <= gaps
+    [line] = [line for line in _compose_ledger(result) if line["what"] == "tabBar.portfolio"]
+    assert line["text"] == (
+        "**tabBar.portfolio** on **EUR** was never tapped: from where its earlier taps left it, the crawl could "
+        "not get back to a screen that shows the tab bar."
+    )
+    assert "Back" in line["fix"] and "not in the app" not in line["fix"]
+
+
+def test_a_tab_a_gate_kept_covering_is_not_said_to_have_opened_a_screen():
+    driver = compose.ComposeBankDriver(lock_on={2, 3})  # the lock comes up on both tries of Markets
+    _crawler, result = compose._crawl(driver, waypoints=[compose._UNLOCK])
+    assert ("gate_over_tab", "tabBar.markets") in {(g.reason, g.what) for g in result.not_explored}
+    [line] = [line for line in _compose_ledger(result) if line["what"] == "tabBar.markets"]
+    assert line["text"] == (
+        "**tabBar.markets** on **EUR** was not explored: each time the crawl tapped it, a gate (a lock or "
+        "sign-in screen) came up in place of its section."
+    )
+
+
+def test_a_tab_the_crawl_tapped_to_get_back_is_a_way_out_it_used():
+    """The sweep taps the start tab on each section to get back to the start screen: a way out of
+    that section the crawl used, not one it left untried."""
+    driver = compose.ComposeBankDriver()
+    _crawler, result = compose._crawl(driver)
+    edges = compose._tap_edges(result)
+    for section in ("markets", "portfolio", "card"):
+        assert (section, "tabBar.home", "home") in edges
+        assert "tabBar.home" not in way_out_evidence(result)["unverified"].get(compose.FP[section], ""), section
+    assert all(edge in driver.real for edge in edges)
+    graph = build_graph(result, compose.APP)
+    assert not any(v.name == "navigation_not_verified" for v in check_invariants(graph, **way_out_evidence(result)))
+
+
+class DeadPortfolioDriver(compose.ComposeBankDriver):
+    def tap(self, x, y):
+        if self.state != "passcode" and self._hit(x, y) == "tabBar.portfolio":
+            self.taps += 1
+            return
+        super().tap(x, y)
+
+
+def test_a_tab_that_changes_nothing_is_recorded_on_the_screen_it_was_tapped_on():
+    # Started on Card, the sweep knows no tab back to the start while it taps Home, then Markets,
+    # so it taps Portfolio on Markets: that is where the dead tab was tapped.
+    _crawler, result = compose._crawl(DeadPortfolioDriver(start="card"))
+    [gap] = [g for g in result.not_explored if g.reason == "tab_not_reached"]
+    assert (gap.what, gap.where) == ("tabBar.portfolio", {compose.FP["markets"]: 1})
+
+
+_QUERY = (
+    f'<node class="android.widget.EditText" resource-id="markets.query" text="" content-desc="" '
+    f'package="{compose.APP}" clickable="true" focusable="true" bounds="[40,600][1040,700]"/>'
+)
+
+
+class StuckKeyboardDriver(compose.ComposeBankDriver):
+    """The Compose app with a search field on Markets: typing into it raises a keyboard that
+    hide_keyboard does not get rid of, over the bottom of the screen and its tab bar."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.keyboard, self.taps_on_keyboard = False, 0
+
+    def tap(self, x, y):
+        if self.keyboard and y >= 1500:
+            self.taps_on_keyboard += 1
+            return
+        if self.state != "passcode" and self._hit(x, y) == "markets.query":
+            self.keyboard = True
+            self.real.append(("markets", "markets.query", "markets"))
+            return
+        super().tap(x, y)
+
+    def type_text(self, text):
+        self.keyboard = True
+
+    def send_keys(self, *args):
+        self.keyboard = True
+
+    def is_keyboard_shown(self):
+        return self.keyboard
+
+    def hide_keyboard(self):
+        return False
+
+
+class RestartingKeyboardDriver(StuckKeyboardDriver):
+    def restart_app(self):
+        self.keyboard, self.state, self.tab = False, "home", "home"
+        return True
+
+
+def _with_query(monkeypatch):
+    monkeypatch.setattr(
+        compose, "_page", lambda state: _compose_page(state, extra=_QUERY if state == "markets" else "")
+    )
+
+
+def test_a_keyboard_raised_mid_sweep_is_named_for_the_tabs_it_covers(monkeypatch):
+    _with_query(monkeypatch)
+    driver = StuckKeyboardDriver()
+    _crawler, result = compose._crawl(driver)
+    assert driver.keyboard and driver.taps_on_keyboard == 0
+    gaps = {(g.reason, g.what) for g in result.not_explored}
+    # Pass 1 never got to tap Portfolio or Card: the keyboard Markets' form raised covered them.
+    assert {("keyboard_over_tabs", "tabBar.portfolio"), ("keyboard_over_tabs", "tabBar.card")} <= gaps
+    assert not any(reason == "lost_navigation" and what for reason, what in gaps)
+
+
+def test_after_a_restart_mid_sweep_the_sweep_goes_on_from_the_screen_the_app_shows(monkeypatch):
+    _with_query(monkeypatch)
+    driver = RestartingKeyboardDriver()
+    _crawler, result = compose._crawl(driver)
+    assert result.restarts and driver.taps_on_keyboard == 0
+    assert set(compose.TABS) <= driver.visited
+    assert not any(g.reason == "keyboard_over_tabs" for g in result.not_explored)
+    # Every edge names the screen its tap was really made on: after the restart that is Home,
+    # not Markets, where the keyboard went up.
+    fp = {parse_screen(compose._page(state)).fingerprint: state for state in compose._CONTENT}
+    edges = [(fp[t.src], t.element.resource_id, fp[t.dst]) for t in result.transitions if t.kind == "tap"]
+    assert all(edge in driver.real for edge in edges)
+
+
+def test_a_reanchor_says_afresh_whether_a_keyboard_covered_the_bar():
+    crawler = AppCrawler(compose.ComposeBankDriver(), compose.APP)
+    home = parse_screen(compose._page("home"))
+    crawler._learn_nav_bar(home)
+    tab = next(e for e in home.interactive() if e.resource_id == "tabBar.markets")
+    crawler._bar_covered = True  # left over from an earlier section a keyboard did cover
+    assert not crawler._reanchor(tab, "a screen the tab never opens", CrawlResult())
+    assert crawler._bar_covered is False  # this one was lost with the bar clear
