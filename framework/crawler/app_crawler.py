@@ -297,10 +297,11 @@ class AppCrawler:
             return
         screen.extra_states.append(ExtraState(kind, snapshot.elements))
 
-    # A gate screen's fill may leave the crawl on that same gate this many times before the
-    # gate is given up — enough for a slow fill, not enough for one that never clears it to
-    # loop. A fill that gets past the gate does not count: a session that re-locks every 90 s
-    # (ChaosBank's idle timeout) is passed as often as it locks, not three times a crawl.
+    # A gate screen's fill may leave the crawl on that same gate (or, through a chain of gates,
+    # bring it back there) this many times before the gate is given up — enough for a slow fill,
+    # not enough for one that never clears it to loop. A fill that gets past the gate does not
+    # count: a session that re-locks every 90 s (ChaosBank's idle timeout) is passed as often as
+    # it locks, not three times a crawl.
     _MAX_WAYPOINT_FIRES = 3
     # One gate-passing pass chains through at most this many *sequential* gates (a
     # login that reveals an OTP that reveals a passcode) before handing back to
@@ -316,13 +317,15 @@ class AppCrawler:
         straight to normal exploration, which types a sample value into it — and an
         auto-submitting OTP field then submits a wrong code. Passing each gate in turn
         with its own waypoint keeps that from happening. Fills that leave the crawl on the
-        same gate stay bounded per screen, so a gate a fill can't clear never loops."""
+        same gate, or bring it back to a gate the chain already filled, stay bounded per screen,
+        so a gate a fill can't clear never loops."""
         if not self.waypoints:
             return False
         from framework.crawler.waypoints import apply, matches
 
         current = screen
         fired_any = False
+        filled: set = set()  # gates this chain has filled
         for _ in range(self._MAX_GATE_CHAIN):
             if self._waypointed.get(current.fingerprint, 0) >= self._MAX_WAYPOINT_FIRES:
                 break
@@ -336,10 +339,14 @@ class AppCrawler:
                 self._fired_waypoints.append(fired)
             fired_any = True
             self._passed_gate = True  # everything recorded from here on is behind auth
+            filled.add(current.fingerprint)
             nxt = self._read_content_screen()
-            if not nxt.fingerprint or nxt.fingerprint == current.fingerprint:
-                # This gate didn't move us on — stop (a retry is covered by re-fire).
-                self._waypointed[current.fingerprint] = self._waypointed.get(current.fingerprint, 0) + 1
+            if not nxt.fingerprint or nxt.fingerprint in filled:
+                # This gate didn't move us on, or the chain came back to a gate it already
+                # filled (a wrong or expired OTP that returns to the login): that gate was not
+                # cleared — count it and stop (a retry is covered by re-fire).
+                stuck = nxt.fingerprint or current.fingerprint
+                self._waypointed[stuck] = self._waypointed.get(stuck, 0) + 1
                 break
             current = nxt
         return fired_any
@@ -708,9 +715,18 @@ class AppCrawler:
         return len(nav) >= self._MIN_NAV_ENTRIES
 
     def _on_screen(self, screen: CrawlScreen, control: CrawlElement) -> Optional[CrawlElement]:
-        """``control`` as it sits on ``screen`` (same identity), or None when it is not there."""
-        key = self._element_key(control)
-        return next((e for e in screen.interactive() if self._own(e) and self._element_key(e) == key), None)
+        """``control`` as it sits on ``screen`` (same identity), or None when it is not there.
+
+        On iOS the element text is the XCUI ``value``, and a tab Button's value is its selection
+        ("1" while selected, "" otherwise): the start tab, read while selected, would never be
+        found on another section. So there identity leaves the value out."""
+
+        def identity(element: CrawlElement) -> Tuple[str, ...]:
+            key = self._element_key(element)
+            return key[:2] + key[3:] if screen.platform == "ios" else key
+
+        key = identity(control)
+        return next((e for e in screen.interactive() if self._own(e) and identity(e) == key), None)
 
     def _own_interactive(self, screen: CrawlScreen, exclude_nav: bool = False) -> Deque[CrawlElement]:
         """App-owned tappable elements, ordered by how much they're worth tapping.
@@ -1119,6 +1135,7 @@ class AppCrawler:
                 self._own_interactive(section, exclude_nav=True),
                 exclude_nav=True,
                 root_money=self._money_screen(section),
+                root_tab=tab,
             )
 
     @staticmethod
@@ -1428,14 +1445,22 @@ class AppCrawler:
         )
 
     def _record_tap(
-        self, result: CrawlResult, current_fp: str, element: CrawlElement, new_screen: CrawlScreen
+        self,
+        result: CrawlResult,
+        current_fp: str,
+        element: CrawlElement,
+        new_screen: CrawlScreen,
+        anchor: Optional[CrawlElement] = None,
     ) -> Optional[CrawlScreen]:
         """Record what tapping ``element`` on ``current_fp`` opened and pass a gate it opened.
         Returns the screen the crawl carries on from — the one behind a passed gate — or None
         when the tap is to be made again: a gate came up and passing it put the crawl back on
-        ``current_fp``. That is a session that locked while the crawl was busy (an idle
-        timeout), not where the control leads, so no edge names the gate as its destination.
-        A control that brings the gate up again on its retry does lead there, and is recorded."""
+        ``current_fp``, or — when ``current_fp`` is a tab's root and ``anchor`` that tab — on a
+        tab root, from which the tab gets back (an app that rebuilds its tab scaffold on
+        unlock comes back on its first tab). That is a session that locked while the crawl was
+        busy (an idle timeout), not where the control leads, so no edge names the gate as its
+        destination. A control that brings the gate up again on its retry does lead there, and
+        is recorded."""
         # Pass a gate on this screen — a login/OTP/biometric step, OR a gate
         # that *re-appears* mid-crawl (a session expiring drops us back on
         # login). Firing here, before the seen/new split (bounded re-fire in
@@ -1444,9 +1469,15 @@ class AppCrawler:
         gated = new_screen.fingerprint != current_fp and self._pass_gates(new_screen)
         behind = self._read_content_screen() if gated else new_screen
         retry = (current_fp, self._element_key(element))
-        if gated and behind.fingerprint == current_fp and retry not in self._relock_retried:
-            self._relock_retried.add(retry)
-            return None
+        if gated and retry not in self._relock_retried:
+            if behind.fingerprint == current_fp:
+                self._relock_retried.add(retry)
+                return None
+            if anchor is not None and self._shows_bar(behind):
+                # The caller re-checks where the crawl stands before tapping again.
+                self._relock_retried.add(retry)
+                self._reanchor(anchor, current_fp, result)
+                return None
         result.transitions.append(Transition(current_fp, element, new_screen.fingerprint))
 
         if new_screen.fingerprint == current_fp:
@@ -1491,9 +1522,11 @@ class AppCrawler:
         root_todo: Deque[CrawlElement],
         exclude_nav: bool = False,
         root_money: bool = False,
+        root_tab: Optional[CrawlElement] = None,
     ) -> None:
         """Depth-first walk from one root screen, tapping untried elements and
-        backing out of dead ends. Shared by the single-root and per-tab crawls."""
+        backing out of dead ends. Shared by the single-root and per-tab crawls; ``root_tab``
+        is the tab whose root the walk starts from (see :meth:`_record_tap`)."""
         stack: List[_Frame] = [_Frame(root_fp, root_todo, {self._element_key(e) for e in root_todo}, money=root_money)]
         # Controls a screen still owed us when we were forced off it. Tapping a persistent
         # control (a tab, a "home" link) navigates to a screen we have already mapped, and
@@ -1561,9 +1594,11 @@ class AppCrawler:
                 # before we fingerprint and record it.
                 new_screen = self._await_content(new_screen)
 
-            landed = self._record_tap(result, current_fp, element, new_screen)
+            anchor = root_tab if current_fp == root_fp else None
+            landed = self._record_tap(result, current_fp, element, new_screen, anchor)
             if landed is None:
                 todo.appendleft(element)  # a session lock got in the way: tap the control again
+                frame.synced = False  # once the crawl is seen to stand on this screen again
                 continue
             if new_screen.fingerprint == current_fp:
                 continue  # no navigation; keep trying elements on this screen

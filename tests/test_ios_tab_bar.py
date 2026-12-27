@@ -128,3 +128,42 @@ def test_the_kit_drives_tabs_not_the_bar(crawl, tmp_path):
     assert "tab_bar_to_tab_bar" not in code
     for tab in ("markets", "portfolio", "card"):
         assert f"tap_{tab}(" in code, tab
+
+
+def _tab_edges(result, screens):
+    """(from, tab, to) for every recorded tab-Button tap, screens named by their tab."""
+    named = {fp: name for name, fp in screens.items()}
+    return {
+        (named.get(t.src), t.element.resource_id, named.get(t.dst))
+        for t in result.transitions
+        if t.element.class_name == "Button" and t.element.resource_id in _TABS
+    }
+
+
+def _screens():
+    driver = ChaosBankTabs()
+    fps = {}
+    for tab in ("home", "markets", "portfolio", "card"):
+        driver.current = tab
+        fps[tab] = parse_screen(driver.page_source()).fingerprint
+    return fps
+
+
+def test_a_selected_tab_is_found_again_once_another_tab_is_selected():
+    """An iOS tab Button's value is its selection ("1" selected, "" not), and value is the
+    element's text. The start tab is read while selected, so a lookup that included it never
+    found Home again from another section: the sweep chained Home -> Markets -> Portfolio -> Card
+    instead of returning to the start screen before each tab."""
+    result = AppCrawler(ChaosBankTabs(), _APP, max_steps=60, max_depth=4).crawl()
+    edges = _tab_edges(result, _screens())
+    assert {("home", "Markets", "markets"), ("home", "Portfolio", "portfolio"), ("home", "Card", "card")} <= edges
+
+
+def test_an_app_that_opens_on_a_later_tab_still_reaches_every_tab():
+    """ChaosBank iOS can open on any tab (LaunchOptions.initialTab). Opening on Markets, the
+    sweep taps Home, then has to find Markets' tab on Home, where it is not selected."""
+    driver = ChaosBankTabs()
+    driver.current = "markets"
+    result = AppCrawler(driver, _APP, max_steps=60, max_depth=4).crawl()
+    assert set(_screens().values()) <= set(result.screens)
+    assert not [n for n in result.not_explored if n.reason == "lost_navigation"]

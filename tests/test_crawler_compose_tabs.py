@@ -219,6 +219,40 @@ def test_a_session_that_locks_again_and_again_is_unlocked_every_time():
     assert {"markets.search", "portfolio.sort", "card.freeze"} <= {rid for _s, rid, _d in driver.real}
 
 
+class ScaffoldResetDriver(ComposeBankDriver):
+    """ChaosBank's RootScreen.kt shows the TabScaffold only while unlocked, so the scaffold's
+    selected tab is thrown away by a lock: unlocking from a tab root comes back on Home, not on
+    the tab the lock covered. A pushed route does come back (its Navigator lives outside that
+    branch)."""
+
+    def tap(self, x, y):
+        covered = self.locked_from
+        super().tap(x, y)
+        if covered in TABS and self.locked_from is None and self.state == covered:
+            self.state = self.tab = "home"
+
+
+@pytest.mark.parametrize("lock_on", [{19}, {21}, {23}])
+def test_a_lock_inside_a_tab_that_unlocks_onto_home_is_not_where_the_tap_leads(lock_on):
+    """The lock lands on a tap inside Markets, Portfolio or Card; passing it shows Home, not the
+    section. That is still the session locking, not the control opening the passcode screen: the
+    crawl goes back to the section by its tab and taps the control again."""
+    driver = ScaffoldResetDriver(lock_on=lock_on)
+    _crawler, result = _crawl(driver, waypoints=[_UNLOCK])
+    assert not [e for e in _tap_edges(result) if e[2] == "passcode"], lock_on
+    for edge in _tap_edges(result):
+        assert edge in driver.real, (lock_on, edge)
+    assert {"markets.search", "portfolio.sort", "card.freeze"} <= {rid for _s, rid, _d in driver.real}
+
+
+def test_a_control_that_really_leads_to_the_gate_is_still_recorded():
+    """The retry is what tells a lock from a real gate: a control that brings the passcode screen
+    up again when tapped a second time does lead there, and its edge is kept."""
+    driver = ScaffoldResetDriver(lock_on={19, 21})
+    _crawler, result = _crawl(driver, waypoints=[_UNLOCK])
+    assert ("markets", "markets.search", "passcode") in _tap_edges(result)
+
+
 def test_an_app_that_opens_on_a_later_tab_still_attributes_every_edge_to_its_real_screen():
     """ChaosBank can open on any tab (initialTab). The first bar entry then leads away from the
     start screen, and the start screen's own tab is not known until it is tapped: the next tab is
