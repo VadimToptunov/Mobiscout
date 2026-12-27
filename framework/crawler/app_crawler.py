@@ -277,6 +277,9 @@ class AppCrawler:
         # (see _learn_nav_bar). Empty until the first screen is read, and for apps with no
         # bar at all.
         self._nav_keys: set = set()
+        # (screen, control) taps already made again after a session lock came up in their
+        # place (see _record_tap): each gets one retry.
+        self._relock_retried: set = set()
 
     def _note_screen(self, result: CrawlResult, fingerprint: str) -> None:
         """Tag a just-recorded screen as behind-auth if a gate has been passed."""
@@ -294,9 +297,10 @@ class AppCrawler:
             return
         screen.extra_states.append(ExtraState(kind, snapshot.elements))
 
-    # A gate screen may be re-fired this many times total — enough to re-auth after
-    # a session drops us back on login a few times, not enough for a fill that never
-    # clears the gate to loop.
+    # A gate screen's fill may leave the crawl on that same gate this many times before the
+    # gate is given up — enough for a slow fill, not enough for one that never clears it to
+    # loop. A fill that gets past the gate does not count: a session that re-locks every 90 s
+    # (ChaosBank's idle timeout) is passed as often as it locks, not three times a crawl.
     _MAX_WAYPOINT_FIRES = 3
     # One gate-passing pass chains through at most this many *sequential* gates (a
     # login that reveals an OTP that reveals a passcode) before handing back to
@@ -311,8 +315,8 @@ class AppCrawler:
         Chaining matters: without it, passing the login hands the revealed OTP screen
         straight to normal exploration, which types a sample value into it — and an
         auto-submitting OTP field then submits a wrong code. Passing each gate in turn
-        with its own waypoint keeps that from happening. Per-screen re-fire stays
-        bounded so a gate a fill can't clear never loops."""
+        with its own waypoint keeps that from happening. Fills that leave the crawl on the
+        same gate stay bounded per screen, so a gate a fill can't clear never loops."""
         if not self.waypoints:
             return False
         from framework.crawler.waypoints import apply, matches
@@ -330,12 +334,13 @@ class AppCrawler:
                 break
             if fired not in self._fired_waypoints:
                 self._fired_waypoints.append(fired)
-            self._waypointed[current.fingerprint] = self._waypointed.get(current.fingerprint, 0) + 1
             fired_any = True
             self._passed_gate = True  # everything recorded from here on is behind auth
             nxt = self._read_content_screen()
             if not nxt.fingerprint or nxt.fingerprint == current.fingerprint:
-                break  # this gate didn't move us on — stop (a retry is covered by re-fire)
+                # This gate didn't move us on — stop (a retry is covered by re-fire).
+                self._waypointed[current.fingerprint] = self._waypointed.get(current.fingerprint, 0) + 1
+                break
             current = nxt
         return fired_any
 
@@ -672,9 +677,13 @@ class AppCrawler:
         if bottom <= 0:
             return
         row = [e for e in screen.interactive() if self._own(e) and self._in_bottom_strip(e, bottom)]
-        # Every entry must be labelled: an unlabelled bottom control is decoration or a
-        # single action, not a named destination.
-        row = [e for e in row if e.label.strip()]
+        # Every entry must be named, by its text, description or id (a Compose testTag): an
+        # unnamed bottom control is decoration or a single action, not a named destination.
+        # Not ``label``, which falls back to the class name and so names every control.
+        row = [e for e in row if (e.text or e.content_desc or e.resource_id).strip()]
+        # A bar is ONE row: the controls that share the lowest one's horizontal band. Cards or
+        # list rows just above it are content, not navigation.
+        row = self._lowest_row(row)
         # A blocked entry is never a tab: a banking bar's "Transfer" is dropped while Home /
         # Cards / Profile are still learned, and a "Cancel | Pay now" action bar falls below
         # _MIN_NAV_ENTRIES once "Pay now" is out.
@@ -682,6 +691,26 @@ class AppCrawler:
         row = [e for e in row if not self._blocked(e, money_context=money)]
         if len(row) >= self._MIN_NAV_ENTRIES:
             self._nav_keys = {self._element_key(e) for e in row}
+
+    @staticmethod
+    def _lowest_row(elements: List[CrawlElement]) -> List[CrawlElement]:
+        """The controls whose vertical span crosses the lowest control's center line."""
+        if not elements:
+            return []
+        lowest = max(elements, key=lambda e: e.bounds[1] + e.bounds[3])
+        middle = (lowest.bounds[1] + lowest.bounds[3]) / 2
+        return [e for e in elements if e.bounds[1] <= middle <= e.bounds[3]]
+
+    def _shows_bar(self, screen: CrawlScreen) -> bool:
+        """Whether the screen carries the app's tab bar. The bar persists across the sections
+        it opens, so a tab tap that lands on a screen without it did not land on a section."""
+        nav = [e for e in screen.interactive() if self._own(e) and self._is_primary_nav(e, screen)]
+        return len(nav) >= self._MIN_NAV_ENTRIES
+
+    def _on_screen(self, screen: CrawlScreen, control: CrawlElement) -> Optional[CrawlElement]:
+        """``control`` as it sits on ``screen`` (same identity), or None when it is not there."""
+        key = self._element_key(control)
+        return next((e for e in screen.interactive() if self._own(e) and self._element_key(e) == key), None)
 
     def _own_interactive(self, screen: CrawlScreen, exclude_nav: bool = False) -> Deque[CrawlElement]:
         """App-owned tappable elements, ordered by how much they're worth tapping.
@@ -924,7 +953,8 @@ class AppCrawler:
 
         A previous section's exploration may have left us deep inside a pushed
         screen or modal where the bar is hidden, so we Back out and retry until the
-        tap lands us back on the section root (or we give up)."""
+        tap lands us back on the section root (or we give up). A gate that came up instead
+        (a session that locked while the crawl was busy) is passed, and the tab tapped again."""
         for _ in range(tries):
             if not self._bar_clear(result, tab):
                 return False  # a keyboard covers the bar: the tap would land on its keys, not on the tab
@@ -932,12 +962,80 @@ class AppCrawler:
             result.steps += 1
             if not self._on_app():
                 self._recover()
-            if self._settled_screen().fingerprint == target_fp:
+            landed = self._settled_screen()
+            if landed.fingerprint == target_fp:
                 return True
+            if self._pass_gates(landed):
+                continue
             self.driver.back()  # dismiss whatever is covering the bar, then retry
             result.steps += 1
             self._recover()
         return False
+
+    # How many times one pass-1 tab is tapped when a gate keeps coming up in its section's place.
+    _TAB_TRIES = 2
+
+    def _stand_on_start(
+        self, result: CrawlResult, here: CrawlScreen, home: CrawlScreen, home_tab: Optional[CrawlElement]
+    ) -> CrawlScreen:
+        """Get back to the start screen before the next tab tap and return the screen the
+        crawl then stands on, read from the device.
+
+        A gate that came up (a session that locked) is passed with the crawl's waypoints. From a
+        screen that shows the bar, the start screen's own tab gets back; from one without it (a
+        modal a tab opened), Back. When the start tab is not known yet and the bar is on screen,
+        the crawl stays: the next tap is made on a screen that shows the tab, and its edge says
+        so."""
+        for _ in range(3):
+            if here.fingerprint == home.fingerprint:
+                break
+            if self._pass_gates(here):
+                here = self._settled_screen()
+                continue
+            back_tab = self._on_screen(here, home_tab) if home_tab is not None else None
+            if back_tab is None and self._shows_bar(here):
+                break
+            result.steps += 1
+            if back_tab is not None:
+                self.driver.tap(*back_tab.center)
+                if not self._on_app():
+                    self._recover()
+            else:
+                self._go_back(home.fingerprint)
+            here = self._settled_screen()
+        return here
+
+    def _sweep_tab(
+        self,
+        result: CrawlResult,
+        here: CrawlScreen,
+        home: CrawlScreen,
+        home_tab: Optional[CrawlElement],
+        tab: CrawlElement,
+    ) -> Tuple[CrawlScreen, Optional[CrawlElement], Optional[CrawlScreen]]:
+        """Tap one tab for pass 1. Returns the screen the tap was made on, the tab as it sits
+        there (None when that screen does not show it: nothing was tapped), and the screen the
+        tap opened (None when it left the app, or a gate kept coming up instead).
+
+        A gate in place of a section that shows the bar is a session that locked while the
+        crawl was busy, not where the tab leads: it is passed and the tab tapped again."""
+        target: Optional[CrawlElement] = None
+        for _ in range(self._TAB_TRIES):
+            here = self._stand_on_start(result, here, home, home_tab)
+            target = self._on_screen(here, tab)
+            if target is None:
+                return here, None, None
+            self.driver.tap(*target.center)
+            result.steps += 1
+            if not self._on_app():
+                self._recover()
+                return here, target, None
+            section = self._settled_screen()
+            if self._shows_bar(section) or not self._pass_gates(section):
+                return here, target, section
+            here = self._settled_screen()
+        result.note_gap("lost_navigation", _control_name(tab), home.fingerprint)
+        return here, target, None
 
     def _explore_tabs(self, result: CrawlResult, home: CrawlScreen, nav: List[CrawlElement]) -> None:
         """Crawl a tab-based app breadth-first, then depth-first.
@@ -947,37 +1045,54 @@ class AppCrawler:
         sinking all its steps into the first tab. Pass 2 re-anchors on each tab
         (the bar is persistent) and depth-first explores inside it, excluding the
         nav bar so it never wanders into a sibling tab.
+
+        Every pass-1 tap starts from the start screen (see :meth:`_stand_on_start`) and its
+        edge names the screen the tap was really made on — never coordinates read on Home,
+        tapped on whatever screen the previous tap left up, and credited to Home.
         """
         roots: List[Tuple[CrawlElement, CrawlScreen]] = []
         seen_fps = set()
         money = self._money_screen(home)
+        here, home_tab = home, None  # where the crawl stands; the tab whose root is the start screen
         for index, tab in enumerate(nav):
             if not self._within_budget(result):
                 self._note_untried(result, home.fingerprint, nav[index:], money)
                 break
             if self._note_blocked(result, tab, home.fingerprint, money):
                 continue
+            restarts = len(result.restarts)
             if not self._bar_clear(result, tab):
                 # A section's form left up a keyboard nothing dismisses, over the bar.
                 for untapped in nav[index:]:
                     result.note_gap("lost_navigation", _control_name(untapped), home.fingerprint)
                 break
-            self.driver.tap(*tab.center)
-            result.steps += 1
-            if not self._on_app():
-                self._recover()
+            if len(result.restarts) != restarts:
+                here = self._settled_screen()  # the app was restarted to clear the keyboard
+            here, target, section = self._sweep_tab(result, here, home, home_tab, tab)
+            if target is None:
+                # No screen the crawl can get to shows this tab: it and the rest are not reached.
+                for untapped in nav[index:]:
+                    result.note_gap("lost_navigation", _control_name(untapped), home.fingerprint)
+                break
+            if section is None:
+                here = self._settled_screen()  # left the app, or a gate kept coming back
                 continue
-            section = self._settled_screen()
             if not self._read_the_app(section):
-                result.note_gap("unreadable_screen", _control_name(tab), home.fingerprint)
+                result.note_gap("unreadable_screen", _control_name(tab), here.fingerprint)
+                here = section
                 continue
-            result.transitions.append(Transition(home.fingerprint, tab, section.fingerprint))
+            result.transitions.append(Transition(here.fingerprint, target, section.fingerprint))
+            if section.fingerprint == home.fingerprint and home_tab is None:
+                home_tab = tab
+            here = section
             if section.fingerprint in seen_fps:
                 continue  # two tabs landing on the same screen (e.g. the current one)
             seen_fps.add(section.fingerprint)
             result.screens.setdefault(section.fingerprint, section)
             self._note_screen(result, section.fingerprint)
             self._handle_form(result, section)  # exercise a section root's form both ways
+            if self._has_input(section):
+                here = self._settled_screen()  # the form's submit may have moved the crawl on
             roots.append((tab, section))
 
         for index, (tab, section) in enumerate(roots):
@@ -1007,10 +1122,13 @@ class AppCrawler:
             )
 
     @staticmethod
-    def _element_key(element: CrawlElement) -> Tuple[str, str, str]:
+    def _element_key(element: CrawlElement) -> Tuple[str, str, str, str]:
         """Identity of an element within one screen — stable across scrolling, so
-        we don't re-enqueue a control we've already queued after a scroll."""
-        return (element.class_name, element.content_desc, element.text)
+        we don't re-enqueue a control we've already queued after a scroll. The id is part
+        of it: under Jetpack Compose every control is an "android.view.View" with no text or
+        description, and its testTag (exposed as the resource-id) is all that tells one
+        from another."""
+        return (element.class_name, element.content_desc, element.text, element.resource_id)
 
     def _scroll(self, direction: str = "down") -> bool:
         """Ask the driver to scroll, if it can. Returns whether a scroll happened."""
@@ -1309,6 +1427,63 @@ class AppCrawler:
             money=self._money_screen(screen),
         )
 
+    def _record_tap(
+        self, result: CrawlResult, current_fp: str, element: CrawlElement, new_screen: CrawlScreen
+    ) -> Optional[CrawlScreen]:
+        """Record what tapping ``element`` on ``current_fp`` opened and pass a gate it opened.
+        Returns the screen the crawl carries on from — the one behind a passed gate — or None
+        when the tap is to be made again: a gate came up and passing it put the crawl back on
+        ``current_fp``. That is a session that locked while the crawl was busy (an idle
+        timeout), not where the control leads, so no edge names the gate as its destination.
+        A control that brings the gate up again on its retry does lead there, and is recorded."""
+        # Pass a gate on this screen — a login/OTP/biometric step, OR a gate
+        # that *re-appears* mid-crawl (a session expiring drops us back on
+        # login). Firing here, before the seen/new split (bounded re-fire in
+        # _pass_gates), is what makes re-auth work: a re-appearing login is
+        # passed again, not written off as "already seen".
+        gated = new_screen.fingerprint != current_fp and self._pass_gates(new_screen)
+        behind = self._read_content_screen() if gated else new_screen
+        retry = (current_fp, self._element_key(element))
+        if gated and behind.fingerprint == current_fp and retry not in self._relock_retried:
+            self._relock_retried.add(retry)
+            return None
+        result.transitions.append(Transition(current_fp, element, new_screen.fingerprint))
+
+        if new_screen.fingerprint == current_fp:
+            return new_screen
+
+        error = self._new_error(result.screens.get(current_fp), new_screen)
+        if error:
+            result.findings.append(Finding("error_screen", current_fp, element, new_screen.fingerprint, error))
+
+        if gated:
+            if self._read_the_app(behind) and behind.fingerprint != new_screen.fingerprint:
+                # Record the crossing as a synthetic gate edge (kind="gate"), labelled
+                # with a control on the GATE screen — not `element`, which is the parent
+                # control that led *into* the gate. kind="gate" is what stops codegen
+                # replaying it as a real tap / positive journey (it uses the auth prefix
+                # instead); mirrors the entry-gate crossing above.
+                gate_link = next((e for e in new_screen.interactive() if self._own(e)), None)
+                if gate_link is None and new_screen.elements:
+                    gate_link = new_screen.elements[0]
+                # Record the GATE screen itself. build_graph drops any transition whose
+                # endpoint isn't in result.screens, so without this both the tap-into-gate
+                # edge and the gate edge below vanish, every screen behind the gate lands
+                # at depth -1 ("unreachable"), and the kit emits no tests for the whole
+                # post-auth app — while coverage.md simultaneously reports it as explored.
+                # Not tagged gated: the gate screen is what you reach *before* authing.
+                result.screens.setdefault(new_screen.fingerprint, new_screen)
+                result.transitions.append(
+                    Transition(new_screen.fingerprint, gate_link or element, behind.fingerprint, kind="gate")
+                )
+                # Hand the behind-gate screen to the seen/new block below to record AND
+                # explore — don't pre-insert it into result.screens here, or that block
+                # sees it as "already seen" and backs out, mapping the whole post-auth
+                # app as a single unexplored node. _note_screen still tags it gated there
+                # (self._passed_gate stays True once any gate fires).
+                return behind
+        return new_screen
+
     def _dfs(
         self,
         result: CrawlResult,
@@ -1386,47 +1561,13 @@ class AppCrawler:
                 # before we fingerprint and record it.
                 new_screen = self._await_content(new_screen)
 
-            result.transitions.append(Transition(current_fp, element, new_screen.fingerprint))
-
+            landed = self._record_tap(result, current_fp, element, new_screen)
+            if landed is None:
+                todo.appendleft(element)  # a session lock got in the way: tap the control again
+                continue
             if new_screen.fingerprint == current_fp:
                 continue  # no navigation; keep trying elements on this screen
-
-            error = self._new_error(result.screens.get(current_fp), new_screen)
-            if error:
-                result.findings.append(Finding("error_screen", current_fp, element, new_screen.fingerprint, error))
-
-            # Pass a gate on this screen — a login/OTP/biometric step, OR a gate
-            # that *re-appears* mid-crawl (a session expiring drops us back on
-            # login). Firing here, before the seen/new split (bounded re-fire in
-            # _pass_gates), is what makes re-auth work: a re-appearing login is
-            # passed again, not written off as "already seen".
-            if self._pass_gates(new_screen):
-                behind = self._read_content_screen()
-                if self._read_the_app(behind) and behind.fingerprint != new_screen.fingerprint:
-                    # Record the crossing as a synthetic gate edge (kind="gate"), labelled
-                    # with a control on the GATE screen — not `element`, which is the parent
-                    # control that led *into* the gate. kind="gate" is what stops codegen
-                    # replaying it as a real tap / positive journey (it uses the auth prefix
-                    # instead); mirrors the entry-gate crossing above.
-                    gate_link = next((e for e in new_screen.interactive() if self._own(e)), None)
-                    if gate_link is None and new_screen.elements:
-                        gate_link = new_screen.elements[0]
-                    # Record the GATE screen itself. build_graph drops any transition whose
-                    # endpoint isn't in result.screens, so without this both the tap-into-gate
-                    # edge and the gate edge below vanish, every screen behind the gate lands
-                    # at depth -1 ("unreachable"), and the kit emits no tests for the whole
-                    # post-auth app — while coverage.md simultaneously reports it as explored.
-                    # Not tagged gated: the gate screen is what you reach *before* authing.
-                    result.screens.setdefault(new_screen.fingerprint, new_screen)
-                    result.transitions.append(
-                        Transition(new_screen.fingerprint, gate_link or element, behind.fingerprint, kind="gate")
-                    )
-                    # Hand the behind-gate screen to the seen/new block below to record AND
-                    # explore — don't pre-insert it into result.screens here, or that block
-                    # sees it as "already seen" and backs out, mapping the whole post-auth
-                    # app as a single unexplored node. _note_screen still tags it gated there
-                    # (self._passed_gate stays True once any gate fires).
-                    new_screen = behind
+            new_screen = landed
 
             if new_screen.fingerprint not in result.screens and len(stack) < self.max_depth:
                 result.screens[new_screen.fingerprint] = new_screen
