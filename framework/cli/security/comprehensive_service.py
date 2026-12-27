@@ -31,7 +31,10 @@ NOT_ANALYSED = "Not analysed"
 # Some of the input was read and some was not (decompilation; SAST with source it has no rules for).
 PARTIAL = "Partial"
 
-# The analyses whose results feed the risk verdict. Decompilation always runs, but its
+# The app binaries APP_PATH may be; any other APP_PATH must be the app's source directory.
+BINARY_SUFFIXES = (".apk", ".ipa")
+
+# The analyses whose results feed the risk verdict. Decompilation runs on a binary, but its
 # findings are not tallied, so it cannot make a verdict on its own.
 _VERDICT_ANALYSES = ("SAST", "Runtime Protection", "Supply Chain", "DAST")
 
@@ -41,7 +44,7 @@ class ComprehensiveScan:
     """The combined result of a comprehensive security scan.
 
     Attributes:
-        decompile_result: Always-run binary decompilation result.
+        decompile_result: Binary decompilation result, or None when APP_PATH is a source directory.
         sast_result: SAST result, or None if it did not run.
         runtime_result: Runtime-protection analysis result (may itself be "not analysed").
         supply_result: Supply-chain result, or None if no source path.
@@ -143,6 +146,24 @@ def _tally(items: Any, severity_of: Callable[[Any], str]) -> Tuple[int, int]:
     return critical, high
 
 
+def unsupported_app_path(app_path: Path) -> Optional[str]:
+    """Why ``app_path`` cannot be scanned, or None when it can.
+
+    An ``.apk``/``.ipa`` is decompiled; a directory is the app's source. An iOS ``.app`` bundle
+    is a directory too, but compiled, so reading it as source would misreport it.
+    """
+    if app_path.is_dir():
+        if app_path.suffix.lower() == ".app":
+            return (
+                f"{app_path.name} is an .app bundle, not source: package it as an .ipa "
+                f"(Payload/{app_path.name}) or pass the app's source directory"
+            )
+        return None
+    if app_path.suffix.lower() in BINARY_SUFFIXES:
+        return None
+    return f"{app_path.name} is not a supported input: give an .apk, an .ipa, or the app's source directory"
+
+
 def _decompile_row(decompile_result: Any) -> Tuple[str, str, str]:
     """The summary-table row for the decompilation step.
 
@@ -170,8 +191,10 @@ def run_comprehensive_scan(
 ) -> ComprehensiveScan:
     """Run all five security analyses and assemble a :class:`ComprehensiveScan`.
 
-    Decompilation always runs; SAST runs against the given source (or the
-    decompiled output); runtime protections are read from the source directory
+    ``app_path`` is an app binary (decompiled) or the app's source directory, which is
+    then the source for the other analyses (``source_path``, if given, takes precedence)
+    and decompilation is "Not analysed: no binary given". SAST runs against the given
+    source (or the decompiled output); runtime protections are read from the source directory
     (an app binary, or a directory without the platform's source, yields "Not
     analysed"); supply-chain runs only with a source path, and DAST only with a
     target host it can open a TLS connection to. Every analysis that did not
@@ -179,7 +202,7 @@ def run_comprehensive_scan(
     tallies, the runtime score and the verdict.
 
     Args:
-        app_path: The app binary to analyze.
+        app_path: The app binary (``.apk``/``.ipa``) or the app's source directory.
         platform: ``"android"`` or ``"ios"`` (selects runtime checks).
         source_path: Source tree for SAST, runtime protections and supply chain (optional).
         target_host: Host for DAST (optional).
@@ -188,7 +211,17 @@ def run_comprehensive_scan(
 
     Returns:
         The assembled scan result (sub-results, tallies, runtime score, table rows).
+
+    Raises:
+        ValueError: ``app_path`` is neither a supported binary nor a directory
+            (see :func:`unsupported_app_path`).
     """
+    problem = unsupported_app_path(app_path)
+    if problem:
+        raise ValueError(problem)
+    binary_given = not app_path.is_dir()
+    if not binary_given:
+        source_path = source_path or app_path
 
     def step(label: str) -> None:
         if on_step:
@@ -200,14 +233,20 @@ def run_comprehensive_scan(
     analyses: List[Tuple[str, str, str]] = []
     source_dir = source_path if source_path and source_path.is_dir() else None
 
-    # 1. Decompilation (always).
+    # 1. Decompilation — only of a binary.
     step("[1/5] Decompiling binary...")
-    decompile_result = Decompiler().decompile(app_path, extract_strings=True, analyze_native=True)
-    analyses.append(_decompile_row(decompile_result))
+    decompile_result = None
+    if binary_given:
+        decompile_result = Decompiler().decompile(app_path, extract_strings=True, analyze_native=True)
+        analyses.append(_decompile_row(decompile_result))
+    else:
+        analyses.append(
+            ("Binary Decompilation", NOT_ANALYSED, f"no binary given ({app_path.name} is a source directory)")
+        )
 
     # 2. SAST — against provided source, else the decompiled output.
     step("[2/5] Running SAST analysis...")
-    sast_source = source_path or decompile_result.output_dir
+    sast_source = source_path or (decompile_result.output_dir if decompile_result else None)
     if not (sast_source and Path(sast_source).exists()):
         analyses.append(("SAST", NOT_ANALYSED, f"no source to scan ({sast_source or 'none'} does not exist)"))
     else:
@@ -323,8 +362,9 @@ def save_reports(scan: ComprehensiveScan, output: Path, app_name: str, platform:
         app_name: Prefixes each report filename.
         platform: Recorded in the combined summary.
     """
-    with open(output / f"{app_name}_decompile.json", "w", encoding="utf-8") as f:
-        json.dump(scan.decompile_result.to_dict(), f, indent=2, default=str)
+    if scan.decompile_result is not None:
+        with open(output / f"{app_name}_decompile.json", "w", encoding="utf-8") as f:
+            json.dump(scan.decompile_result.to_dict(), f, indent=2, default=str)
 
     if scan.sast_result:
         with open(output / f"{app_name}_sast.json", "w", encoding="utf-8") as f:

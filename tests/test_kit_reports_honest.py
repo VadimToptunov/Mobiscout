@@ -47,18 +47,20 @@ _REPORTS = ("README.md", "coverage.md", "invariants.md", "inventory.md", "graph.
 
 
 class LostSectionsDriver(FakeTabDriver):
-    """The four-tab app whose tab taps stop working after the first pass (the iOS gate: a strict
-    re-anchor never matched again), so the crawl maps every section root and loses each one."""
+    """The four-tab app whose tab taps stop working after the first pass — once every tab has been
+    tapped (the iOS gate: a strict re-anchor never matched again), so the crawl maps every section
+    root and loses each one. The pass-1 sweep's own taps back to the start tab still work."""
 
     def __init__(self):
         super().__init__()
-        self.switches = 0
+        self.tapped = set()
 
     def tap(self, x, y):
-        if self._hit(x, y) in {"Home", "Markets", "Portfolio", "Card"}:
-            self.switches += 1
-            if self.switches > 4:
+        name = self._hit(x, y)
+        if name in {"Home", "Markets", "Portfolio", "Card"}:
+            if len(self.tapped) == 4:
                 return
+            self.tapped.add(name)
         super().tap(x, y)
 
 
