@@ -193,7 +193,7 @@ def render_behave(fm: FrameworkModel) -> Dict[str, str]:
         return {}
     files = render_python_pages(fm)
     del files["conftest.py"]  # Behave wires the session through its hooks instead
-    files["features/environment.py"] = render_behave_environment(fm)
+    files["features/environment.py"] = render_behave_environment(fm, bm.skips)
     files.update(_features(bm, "features"))
     for p in _step_pages(bm):
         files[f"features/steps/{snake(p)}_steps.py"] = _step_module(bm, p, "behave")

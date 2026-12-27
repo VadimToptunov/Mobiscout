@@ -22,6 +22,10 @@ the device did not answer (an ``unreadable_screen`` line: it stalled, a null roo
 counts as unverified too: pass those as ``unanswered``. The rest are listed as not verified,
 with why, rather than reported as traps.
 
+Likewise a screen with no recorded path from the entry is unreachable only when nothing reached
+it. Every screen of a crawl was reached — the crawl stood on it (``reached``) — so for those the
+missing path is a gap in the record, listed as not verified, never a finding.
+
     for v in check_invariants(graph, **way_out_evidence(result)):
         print(v.severity, v.message)
 """
@@ -106,6 +110,9 @@ def way_out_evidence(result: Any) -> Dict[str, Any]:
         "returns": [*getattr(result, "back_returns", []), *getattr(result, "returns_by_dismiss", [])],
         "back_failed": list(getattr(result, "back_failed", None) or []),
         "unverified": unverified,
+        # A crawl (it has a stop reason) stood on every screen it holds; a fixture or a source
+        # graph vouches for none.
+        "reached": list(result.screens) if getattr(result, "stop_reason", None) else [],
     }
 
 
@@ -157,12 +164,14 @@ def check_invariants(
     unanswered: Iterable[str] = (),
     back_failed: Iterable[str] = (),
     unverified: Optional[Dict[str, str]] = None,
+    reached: Iterable[str] = (),
 ) -> List[Invariant]:
     """Structural problems in the crawled navigation graph. ``returns`` are the ways back
     the crawl observed, as (child_fp, parent_fp) pairs; ``unanswered`` the fingerprints of
     screens with a tap the device did not answer; ``back_failed`` the screens where Back did
     not lead back; ``unverified`` the screens with a way out the crawl did not try, each with
-    why (see the module docstring and :func:`way_out_evidence`)."""
+    why; ``reached`` the screens the crawl stood on (see the module docstring and
+    :func:`way_out_evidence`)."""
     out: List[Invariant] = []
     if not graph.nodes or graph.entry is None:
         return out
@@ -179,7 +188,8 @@ def check_invariants(
         and Back either led somewhere (a recorded return) or was seen to fail."""
         return fp_of[nid] not in why and (fp_of[nid] in failed or nid in left_by_back)
 
-    unreachable = graph.unreachable()
+    stood_on = set(reached)
+    unreachable = [n for n in graph.unreachable() if fp_of[n] not in stood_on]
     if unreachable:
         out.append(
             Invariant(
@@ -187,6 +197,17 @@ def check_invariants(
                 "error",
                 unreachable,
                 f"{len(unreachable)} screen(s) can't be reached from the entry: {_fmt(graph, unreachable)}.",
+            )
+        )
+    no_path = [n for n in graph.unreachable() if fp_of[n] in stood_on]
+    if no_path:
+        out.append(
+            Invariant(
+                "path_not_recorded",
+                "info",
+                no_path,
+                f"{len(no_path)} screen(s) the crawl reached, but with no path from the entry in its record, so "
+                f"how a user gets there is not verified: {_fmt(graph, no_path)}.",
             )
         )
 
@@ -269,10 +290,13 @@ def invariants_markdown(
     unanswered: Iterable[str] = (),
     back_failed: Iterable[str] = (),
     unverified: Optional[Dict[str, str]] = None,
+    reached: Iterable[str] = (),
 ) -> str:
     """A tester-facing report of structural findings. With none it says what was checked,
-    over which screens — not that the app is fine: screens the crawl never saw are not in it."""
-    violations = check_invariants(graph, returns, unanswered, back_failed, unverified)
+    over which screens — not that the app is fine: screens the crawl never saw are not in it.
+    What the crawl could not verify is listed apart from the findings, so the count of findings
+    here is the one the kit's summary gives (:func:`claims`)."""
+    violations = check_invariants(graph, returns, unanswered, back_failed, unverified, reached)
     out = ["# Structural invariants", ""]
     if not violations:
         if not graph.nodes or graph.entry is None:
@@ -285,6 +309,15 @@ def invariants_markdown(
         )
         return "\n".join(out) + "\n"
     icon = {"error": "🔴", "warning": "🟡", "info": "⚪"}
-    for v in violations:
-        out.append(f"- {icon.get(v.severity, '•')} **{v.name}** — {v.message}")
+    found = claims(violations)
+    if found:
+        out.append(f"**{len(found)}** structural finding(s) among the {len(graph.nodes)} screen(s) the crawl mapped:")
+        out.append("")
+        out += [f"- {icon.get(v.severity, '•')} **{v.name}** — {v.message}" for v in found]
+    else:
+        out.append(f"No structural findings among the {len(graph.nodes)} screen(s) the crawl mapped.")
+    unchecked = [v for v in violations if v not in found]
+    if unchecked:
+        out += ["", "## Not verified", "", "What the crawl could not check either way — not findings:", ""]
+        out += [f"- {icon['info']} **{v.name}** — {v.message}" for v in unchecked]
     return "\n".join(out) + "\n"

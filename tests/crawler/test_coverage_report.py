@@ -104,7 +104,7 @@ def test_markdown_and_json_render_the_sections():
     cov = build_coverage(res, graph, _model_tapping("id/go"))
     md = cov.to_markdown("com.x")
     assert "Crawl coverage — com.x" in md
-    assert "Unreachable" in md  # C
+    assert "No recorded path from the entry" in md  # C: mapped, so reached — never "unreachable"
     assert "Reachable but untested" in md  # B
     assert "All screens" in md  # the per-screen table
     import json

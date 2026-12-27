@@ -72,6 +72,9 @@ class ElementDef:
     # False for what another screen shows just the same (crawl chrome, the screen beneath, a
     # framework container, Back, a build badge): checking it proves nothing about this page.
     assertable: bool = True
+    # The crawled elements this one locates (one, or several sharing its locator): what the
+    # coverage report counts as exercised when a test calls it. Bookkeeping only, never rendered.
+    sources: List[CrawlElement] = field(default_factory=list, repr=False, compare=False)
 
 
 @dataclass
@@ -339,6 +342,7 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
                 # its label, a heading and its nav bar): a second name for it is noise.
                 same.role = "tap" if "tap" in (same.role, role) else same.role
                 same.assertable = same.assertable and checks
+                same.sources.append(e)
                 continue
             # Two elements sharing a label (a header and the button under it) must BOTH stay
             # drivable — dropping one silently deletes every step that targets it. Unique in
@@ -352,7 +356,7 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
             while pascal(key) in taken:
                 key, n = f"{base}_{n}", n + 1
             taken.add(pascal(key))
-            elements.append(ElementDef(key=key, selector=sel, role=role, label=label, assertable=checks))
+            elements.append(ElementDef(key=key, selector=sel, role=role, label=label, assertable=checks, sources=[e]))
             by_locator[_sel_key(sel)] = elements[-1]
         if not elements:
             continue

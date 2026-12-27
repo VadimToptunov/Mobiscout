@@ -326,7 +326,7 @@ def render_reqnroll(fm: FrameworkModel) -> Dict[str, str]:
     if not bm.features:
         return {}
     files = _base(fm, reqnroll=True)
-    files["Support/Hooks.cs"] = _env().get_template("Hooks.cs.j2").render(**platform_context(fm))
+    files["Support/Hooks.cs"] = _env().get_template("Hooks.cs.j2").render(skips=bm.skips, **platform_context(fm))
     for f in bm.features:
         files[f"Features/{snake(f.page)}.feature"] = render_feature(f, fm.app_name)
     used = {d.page for d in bm.steps}

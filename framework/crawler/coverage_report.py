@@ -16,9 +16,13 @@ model it computes, without any live device:
     reachable screens with no test, dead-ends, unreachable screens, and any
     error/loading/permission screens the crawl walked into.
 
-It is deliberately conservative: an element counts as covered only when one of its
-identity strings (resource-id / accessibility label / visible text) actually appears in a
-generated case, so the numbers never over-claim.
+It is deliberately conservative, so the numbers never over-claim. In a Page-Object kit an
+element counts as covered only when a test that runs (not a skipped one) calls it on its own
+screen — checks it or taps it there — and a screen counts as tested only when such a test calls
+something on it. A locator value seen elsewhere (a tab every screen shows) covers nothing on
+another screen. A flat kit, which records no screen per step, falls back to matching an
+element's identity strings (resource-id / accessibility label / visible text) against the
+locators the generated cases use.
 
     report = build_coverage(result, graph, model)
     (out / "coverage.md").write_text(report.to_markdown(package))
@@ -28,8 +32,9 @@ generated case, so the numbers never over-claim.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+import re
+from dataclasses import dataclass, field, replace
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from framework.codegen.ir import ActionType, TestModel
 from framework.crawler.graph import GraphNode, InteractionGraph
@@ -67,6 +72,39 @@ def _element_covered(el: CrawlElement, used: set) -> bool:
     return any(v.strip() in used for v in _element_identity(el))
 
 
+# The page calls that check an element is there, and those that act on it (Call.op).
+_CHECK_OPS = ("is_displayed", "has", "text_is", "is_enabled")
+_ACT_OPS = ("tap", "enter")
+
+
+def _exercised(fm: Any) -> Tuple[Dict[str, Set[int]], Dict[str, Set[int]], Set[str]]:
+    """What the kit's runnable tests do, per screen fingerprint: the crawled elements (by
+    ``id``) a test checks or acts on there, those it taps or types into, and the screens a test
+    calls anything on. Skipped scenarios (``fm.skipped``) run nothing, so they count for nothing.
+
+    Each element is counted on the page the call is made on, through the crawled elements its
+    page element stands for (``ElementDef.sources``): a tab tapped on Home covers Home's tab,
+    not the same tab on every other screen."""
+    pages = {p.name: p for p in fm.pages}
+    used: Dict[str, Set[int]] = {}
+    acted: Dict[str, Set[int]] = {}
+    tested: Set[str] = set()
+    for scenario in fm.scenarios:
+        for call in scenario.calls:
+            page = pages.get(call.page)
+            if page is None:
+                continue
+            tested.add(page.fingerprint)
+            key = page.identity if call.op == "is_displayed" else call.element
+            if key is None or call.op not in _CHECK_OPS + _ACT_OPS:
+                continue
+            ids = {id(e) for e in page.element(key).sources}
+            used.setdefault(page.fingerprint, set()).update(ids)
+            if call.op in _ACT_OPS:
+                acted.setdefault(page.fingerprint, set()).update(ids)
+    return used, acted, tested
+
+
 def _element_targetable(el: CrawlElement) -> bool:
     """True if the element carries an identity a locator can key on that is not content.
 
@@ -95,6 +133,9 @@ class ScreenCoverage:
     gated: bool = False
     edge_case: Optional[str] = None  # error/loading/permission screen kind, if flagged
     name: str = ""  # as its page object and the other reports call it ("Home")
+    # Whether a runnable test of the kit calls anything on this screen (a Page-Object kit);
+    # None when only the flat cases are known, and covered elements decide.
+    has_test: Optional[bool] = None
 
     @property
     def label(self) -> str:
@@ -108,8 +149,9 @@ class ScreenCoverage:
 
     @property
     def tested(self) -> bool:
-        """True if at least one interactive element here is exercised by a generated case."""
-        return self.covered_elements > 0
+        """True if a runnable test calls something on this screen (or, for a flat kit, at least
+        one interactive element here is exercised by a generated case)."""
+        return self.covered_elements > 0 if self.has_test is None else self.has_test
 
     def to_dict(self) -> Dict[str, object]:
         """Serialize this screen's coverage facts to a JSON-safe dict."""
@@ -250,6 +292,8 @@ class CoverageReport:
     # How many tests each written target holds (kit_readme.tests_per_target), once the kit's
     # targets are rendered: a Page-Object target assembles ``cases`` into its own number of tests.
     tests: Dict[str, int] = field(default_factory=dict)
+    # Scenarios the kit could not build: in every target as a skipped test with its reason.
+    skipped: int = 0
     # Why the crawl stopped (CrawlResult.stop_reason); None when no crawl produced the result.
     stop_reason: Optional[str] = None
     # The crawl's "not reached, and why" ledger, each line with its screens named and its fix
@@ -342,6 +386,7 @@ class CoverageReport:
             "stop_reason": self.stop_reason,
             "cases": self.cases,
             "tests": self.tests,
+            "skipped": self.skipped,
             "screens_total": self.screens_total,
             "screens_reachable": self.screens_reachable,
             "screens_tested": self.screens_tested,
@@ -397,7 +442,7 @@ class CoverageReport:
             f"- Screens: {screens}\n"
             f"- Interactive elements: {elements}\n"
             f"- Targetable elements: {targetable}\n"
-            f"- {_tests_text(self.cases, self.tests)}\n"
+            f"- {_tests_text(self.cases, self.tests, self.skipped)}\n"
         )
         gaps = self._gaps_markdown()
         table = self._table_markdown()
@@ -416,17 +461,17 @@ class CoverageReport:
         if self.screens_untested:
             out += (
                 f"\n## Reachable but untested ({len(self.screens_untested)})\n\n"
-                "Screens the crawl reached but no generated case exercises "
-                "(often no locatable interactive element):\n\n"
+                "Screens the crawl reached but no runnable test exercises (often no locatable interactive "
+                "element, or the tests that would were not generated: see `generation-report.md`):\n\n"
                 + "".join(
                     f"- {s.label} (depth {s.depth}, {s.interactive} interactive)\n" for s in self.screens_untested
                 )
             )
         if self.unreachable:
             out += (
-                f"\n## Unreachable ({len(self.unreachable)})\n\n"
-                "Discovered but with no modelled path from the entry — point the crawl at them "
-                "or add a waypoint:\n\n"
+                f"\n## {NO_PATH_HEADING} ({len(self.unreachable)})\n\n"
+                "Mapped, but the crawl recorded no path to them from the entry, so no test can be routed "
+                "there yet — point the crawl at them or add a waypoint:\n\n"
                 + "".join(
                     f"- {s.label} `{s.fingerprint[:16]}` ({s.interactive} interactive)\n" for s in self.unreachable
                 )
@@ -463,7 +508,7 @@ class CoverageReport:
                     "entry" if s.is_entry else "",
                     "gated" if s.gated else "",
                     "dead-end" if s.dead_end else "",
-                    "unreachable" if not s.reachable else "",
+                    "no recorded path" if not s.reachable else "",
                     s.edge_case or "",
                 )
                 if n
@@ -509,6 +554,10 @@ _NOTHING_INTERACTIVE = "nothing to measure: the crawl found no interactive eleme
 
 # The heading the ledger goes under, in coverage.md and the kit's README.
 NOT_REACHED_HEADING = "Not reached, and why"
+
+# The heading for screens the crawl mapped without recording a way there from the entry. Every
+# screen in a crawl was reached — the crawl stood on it — so they are never called unreachable.
+NO_PATH_HEADING = "No recorded path from the entry"
 
 # Each ledger reason as a sentence and its fix. ``{what}``: the control; ``{on}``: " on
 # <screens>" for a control, ``{screens}`` the screens a line is about; ``{count}``: the controls
@@ -608,7 +657,25 @@ _LEDGER_TEXT = {
         "The rest of the app: the crawl lost the device or the app, so it ended early.",
         "Check the device is connected and the app opens, then crawl again.",
     ),
+    "swipe_only": (
+        "{screens} has a pager the crawl does not swipe (**{what}**), so what its other pages hold or lead "
+        "to was not explored.",
+        "Swipe through it by hand to cover it, or crawl the app from a state past it.",
+    ),
+    "no_way_on": (
+        "{screens}: nothing the crawl tapped here opened another screen, so it got no further than this.",
+        "If the app has more screens, something here holds the crawl: a system alert over the app, an "
+        "onboarding it cannot pass, or a sign-in it was not given. Clear it (answer the alert, finish the "
+        "onboarding, or give the crawl the sign-in) and crawl again.",
+    ),
 }
+
+# The fix for a screen the crawl lost its way back to after it restarted the app: the restart is
+# what the crawl saw, and a new crawl restarts the app the same way, so "crawl again" is no fix.
+_AFTER_RESTART = (
+    "The crawl {restart}, and after that restart it did not find its way back here. A new crawl "
+    "restarts the app the same way, so crawling again is likely to end the same: cover it by hand."
+)
 
 
 def _screens_phrase(names: List[str]) -> str:
@@ -620,13 +687,18 @@ def _screens_phrase(names: List[str]) -> str:
     return f"{', '.join(names[:3])} and {len(names) - 3} more screens"
 
 
-def _ledger_line(gap: NotExplored, name_of: Dict[str, str]) -> Dict[str, object]:
+def _ledger_line(gap: NotExplored, name_of: Dict[str, str], restarts: Sequence[str] = ()) -> Dict[str, object]:
     """One ledger line for coverage.json and the Markdown: the crawl's record, its screens by
-    name, and the sentence and fix a QA reads."""
+    name, and the sentence and fix a QA reads. ``restarts``: the crawl's restarts of the app
+    (CrawlResult.restarts) — a way back lost after one is put down to it, not to chance."""
     names = [name_of.get(fp, "a screen the kit does not hold") for fp in gap.where]
     screens = _screens_phrase(names)
     key = "lost_tab" if gap.reason == "lost_navigation" and gap.what else gap.reason
     text, fix = _LEDGER_TEXT.get(key, ("{what}{on}: not reached ({reason}).", ""))
+    if gap.reason == "lost_navigation" and restarts:
+        # The crawl restarts the app only in its first pass over the tabs, before it goes back
+        # into any section: every way back it lost, it lost after the restart.
+        fix = _AFTER_RESTART.format(restart=restarts[0])
     sentence = text.format(
         what=gap.what,
         on=f" on {screens}" if screens else "",
@@ -651,22 +723,25 @@ def describe_stop_reason(reason: str, screens: int) -> str:
     return text.format(screens=screens)
 
 
-def _tests_text(cases: int, tests: Dict[str, int]) -> str:
+def _tests_text(cases: int, tests: Dict[str, int], skipped: int = 0) -> str:
     """The test count as the kit holds it: per target once they are written (the same number
-    once when every target holds it), else the generated cases."""
+    once when every target holds it), else the generated cases — with the scenarios every
+    target carries as skipped tests, so the runners' own counts add up to what this says."""
     if not tests:
         return f"Generated cases: **{cases}**"
     if len(set(tests.values())) == 1:
-        return f"Tests: **{next(iter(tests.values()))}** in each target, from **{cases}** generated case(s)"
-    return (
-        "Tests: " + ", ".join(f"**{n}** in `{t}`" for t, n in tests.items()) + f", from **{cases}** generated case(s)"
-    )
+        counts = f"Tests: **{next(iter(tests.values()))}** in each target"
+    else:
+        counts = "Tests: " + ", ".join(f"**{n}** in `{t}`" for t, n in tests.items())
+    if skipped:
+        counts += f", plus **{skipped}** skipped in each (not generated: see `generation-report.md`)"
+    return counts + f", from **{cases}** generated case(s)"
 
 
 def _of_total(total: int, reachable: int) -> str:
-    """A trailing clause noting screens discovered but unreachable, or '' when none."""
+    """A trailing clause noting screens mapped with no recorded path from the entry, or '' when none."""
     extra = total - reachable
-    return f"; {extra} more discovered but unreachable" if extra > 0 else ""
+    return f"; {extra} more mapped with no recorded path from the entry" if extra > 0 else ""
 
 
 def _screen_names(by_fp: Dict[str, GraphNode]) -> Dict[str, str]:
@@ -675,12 +750,63 @@ def _screen_names(by_fp: Dict[str, GraphNode]) -> Dict[str, str]:
     return {fp: f"**{node.name or f'Screen {node.id}'}**" for fp, node in by_fp.items()}
 
 
-def build_coverage(result: CrawlResult, graph: InteractionGraph, model: TestModel) -> CoverageReport:
-    """Compute a :class:`CoverageReport` from a crawl, its graph, and the built test model."""
+# What marks a pager on a screen: a pager widget (an Android ViewPager, an iOS page indicator),
+# or a label saying the screen is one page of several or to swipe on. The crawl taps; it never
+# swipes one sideways, so whatever its other pages hold is beyond it.
+_PAGER_CLASSES = ("ViewPager", "ViewPager2", "XCUIElementTypePageIndicator")
+_PAGER_LABEL = re.compile(r"\bpage \d+ of \d+\b|\bswipe (?:left|right)\b", re.I)
+
+# The stops after which the crawl says it mapped what it could reach — where a first screen it
+# never got off must be said, or "explored" reads as the whole app.
+_DONE_STOPS = ("explored", "explored_with_gaps", "novelty_plateau")
+
+
+def _pager(screen: CrawlScreen, app_package: str) -> str:
+    """The label of the app's pager on ``screen`` (its class when it has none), or ""."""
+    for e in screen.elements:
+        if e.package not in ("", app_package):
+            continue
+        label = (e.content_desc or e.text or "").strip()
+        if e.class_name.rsplit(".", 1)[-1] in _PAGER_CLASSES or _PAGER_LABEL.search(label):
+            return label or e.class_name.rsplit(".", 1)[-1]
+    return ""
+
+
+def with_untried_interactions(result: CrawlResult, app_package: str) -> CrawlResult:
+    """``result`` with the gaps its own record shows, which the walk does not note, added to its
+    "not reached" ledger: each screen with a pager the crawl does not swipe (``swipe_only``), and
+    a first screen no tap of the crawl got off (``no_way_on`` — an alert, an onboarding or a
+    sign-in holding it), unless a pager there already says why. A crawl that stopped "explored"
+    then says "explored_with_gaps": the kit must not claim it explored everything it could reach
+    when the rest was behind a gesture it never made. A copy (the caller's result is unchanged);
+    ``result`` itself for one no crawl produced (no stop reason)."""
+    if result.stop_reason is None or not result.screens:
+        return result
+    result = replace(result, not_explored=[replace(g, where=dict(g.where)) for g in result.not_explored])
+    for fp, screen in result.screens.items():
+        label = _pager(screen, app_package)
+        if label:
+            result.note_gap("swipe_only", label, fp)
+    entry = next(iter(result.screens))
+    moved = any(t[0] == entry and t[2] != entry and getattr(t, "kind", "tap") != "probe" for t in result.transitions)
+    pager_here = any(g.reason == "swipe_only" and entry in g.where for g in result.not_explored)
+    if not moved and not pager_here and result.stop_reason in _DONE_STOPS:
+        result.note_gap("no_way_on", where=entry)
+    if result.stop_reason == "explored" and result.not_explored:
+        result.stop_reason = "explored_with_gaps"
+    return result
+
+
+def build_coverage(result: CrawlResult, graph: InteractionGraph, model: TestModel, fm: Any = None) -> CoverageReport:
+    """Compute a :class:`CoverageReport` from a crawl, its graph, and the built test model.
+    ``fm``: the Page-Object framework model the kit's tests are rendered from — when given, what
+    is covered and tested is read off its runnable scenarios, screen by screen (see
+    :func:`_exercised`); without it, off the flat cases' locators."""
     from framework.crawler.invariants import check_invariants, way_out_evidence
 
-    used = _used_locator_values(model)
-    acted = _used_locator_values(model, acting_only=True)
+    used = _used_locator_values(model) if fm is None else set()
+    acted = _used_locator_values(model, acting_only=True) if fm is None else set()
+    on_screen, acted_on_screen, tested = _exercised(fm) if fm is not None else ({}, {}, set())
     by_fp = {n.fingerprint: n for n in graph.nodes}
     # A dead end only where the crawl verified it, as invariants.md says (no lost way, no tab
     # it did not use, Back seen to fail) — not every screen it found no way out of.
@@ -702,8 +828,12 @@ def build_coverage(result: CrawlResult, graph: InteractionGraph, model: TestMode
         interactive: List[CrawlElement] = (
             [e for e in screen.interactive() if e.package in owned_packages] if isinstance(screen, CrawlScreen) else []
         )
-        covered = sum(1 for el in interactive if _element_covered(el, used))
-        tapped = sum(1 for el in interactive if _element_covered(el, acted))
+        if fm is not None:
+            covered = sum(1 for el in interactive if id(el) in on_screen.get(fp, ()))
+            tapped = sum(1 for el in interactive if id(el) in acted_on_screen.get(fp, ()))
+        else:
+            covered = sum(1 for el in interactive if _element_covered(el, used))
+            tapped = sum(1 for el in interactive if _element_covered(el, acted))
         targetable = sum(1 for el in interactive if _element_targetable(el))
         screens.append(
             ScreenCoverage(
@@ -720,11 +850,13 @@ def build_coverage(result: CrawlResult, graph: InteractionGraph, model: TestMode
                 gated=fp in gated_fps,
                 edge_case=node.edge_case if node else None,
                 name=node.name if node else "",
+                has_test=fp in tested if fm is not None else None,
             )
         )
+    restarts = list(getattr(result, "restarts", None) or [])
     return CoverageReport(
         screens=screens,
         cases=len(model.cases),
         stop_reason=getattr(result, "stop_reason", None),
-        not_explored=[_ledger_line(gap, name_of) for gap in getattr(result, "not_explored", None) or []],
+        not_explored=[_ledger_line(gap, name_of, restarts) for gap in getattr(result, "not_explored", None) or []],
     )

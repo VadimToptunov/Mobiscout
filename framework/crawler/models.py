@@ -178,6 +178,8 @@ BUDGET_STOPS = ("step_budget", "time_budget", "novelty_plateau")
 # a screen the device returned nothing for, a control leading past the depth limit, a control
 # opening a terminal obstacle the crawl never goes past (see obstacles.terminal_obstacle),
 # controls a budget left untried, or the rest of the app after the device stopped answering.
+# The kit's reports add two the walk does not note (coverage_report.with_untried_interactions):
+# a pager the crawl does not swipe, and a first screen no tap of the crawl got off.
 NOT_EXPLORED_REASONS = (
     "moves_money",
     "destructive",
@@ -196,6 +198,8 @@ NOT_EXPLORED_REASONS = (
     "integrity_block",
     *BUDGET_STOPS,
     "device_error",
+    "swipe_only",
+    "no_way_on",
 )
 
 

@@ -87,7 +87,7 @@ def test_extract_deeplinks_from_explicit_manifest_path(tmp_path):
 def test_markdown_lists_uris_and_empty_case():
     assert "No browsable deeplinks" in dl.deeplinks_markdown([], "com.x")
     md = dl.deeplinks_markdown(["cbank://open"], "com.x")
-    assert "cbank://open" in md and "simctl openurl" in md
+    assert "cbank://open" in md and "adb shell am start" in md
 
 
 # --- seeding a crawl from those URIs ------------------------------------------
