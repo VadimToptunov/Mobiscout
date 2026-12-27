@@ -26,7 +26,8 @@ def _el(cls, text="", rid="", desc="", clk=True, platform="android"):
         # iOS carries the accessibility identifier in resource_id; Android an app-scoped id.
         resource_id=(rid if ios else f"com.x:id/{rid}") if rid else "",
         text=text,
-        content_desc=desc,
+        # iOS shows a control's visible text as its accessibility label (content-desc).
+        content_desc=desc or (text if ios else ""),
         class_name=cls,
         clickable=clk,
         bounds=(0, 0, 300, 60),

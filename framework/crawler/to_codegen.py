@@ -231,13 +231,15 @@ def _selector_for(element: CrawlElement, platform: str = "android") -> Optional[
         # iOS field semantics (see parse._ios_element): the accessibility
         # IDENTIFIER lives in `resource_id` and is what Appium's accessibility-id
         # strategy matches (the element's `name`), so it is the primary locator.
-        # The human-visible accessibility LABEL (`content_desc`) / `value` (`text`)
-        # has no dedicated selector on iOS — it is matched by XPath on @label/@name.
+        # The human-visible accessibility LABEL (`content_desc`) has no dedicated selector
+        # on iOS — it is matched by XPath on @label/@name. The `value` (`text`) never keys
+        # one: an XPath on @label/@name does not see it (a switch's "0"/"1" matched nothing
+        # live), and it is the element's state, not its name.
         ident = (element.resource_id or "").strip()
         if ident:
             candidates.append(Selector(SelectorStrategy.ACCESSIBILITY_ID, ident, score=0.95, description=label))
-        vis = (element.content_desc or element.text or "").strip()
-        if vis:
+        vis = (element.content_desc or "").strip()
+        if vis and not (candidates and _looks_like_data(vis)):
             text_score = 0.42 if (_looks_dynamic(vis) or _looks_verbose(vis)) else 0.60
             candidates.append(
                 Selector(SelectorStrategy.XPATH, _xpath_by_label(vis), score=text_score, description=label)
@@ -255,7 +257,9 @@ def _selector_for(element: CrawlElement, platform: str = "android") -> Optional[
             # never finds it, but an XPath on @resource-id matches it as-is.
             candidates.append(Selector(SelectorStrategy.XPATH, _resource_id_xpath(rid), score=0.90, description=label))
         txt = (element.text or "").strip()
-        if txt:
+        # A displayed value (an amount, a count) is no fallback for a control that has an id:
+        # it changes run to run, and the same value is often shown twice (a badge's "3").
+        if txt and not (candidates and _looks_like_data(txt)):
             # A text locator is already the least-stable tier; if the text itself
             # looks dynamic (a count, price, timestamp) or verbose (a sentence/blurb,
             # not a label) it is more fragile still, so score it below the assert bar.
@@ -339,9 +343,10 @@ def _selector_among(element: CrawlElement, siblings: Optional[List[CrawlElement]
     if own is not None and searched and _shares_resource_id(element, searched):
         return _exact_among_siblings(element, own, searched, platform)
     if own is not None or not element.clickable or not siblings:
-        return own
+        return _exact_fallbacks(own, element, searched, platform) if own is not None and searched else own
     best: Optional[Selector] = None
     best_area: Optional[int] = None
+    best_element: Optional[CrawlElement] = None
     for other in siblings:
         if other is element or not _contains(element, other):
             continue
@@ -351,10 +356,57 @@ def _selector_among(element: CrawlElement, siblings: Optional[List[CrawlElement]
         x1, y1, x2, y2 = other.bounds
         area = (x2 - x1) * (y2 - y1)
         if best_area is None or area < best_area:
-            best, best_area = sel, area
-    if best is not None:
-        return best
+            best, best_area, best_element = sel, area, other
+    if best is not None and best_element is not None:
+        return _exact_fallbacks(best, best_element, searched or [], platform)
+    scoped = _scoped_selector(element, siblings, searched or [], platform)
+    if scoped is not None:
+        return scoped
     return _structural_selector(element, siblings, platform)
+
+
+def _exact_fallbacks(sel: Selector, element: CrawlElement, searched: List[CrawlElement], platform: str) -> Selector:
+    """``sel`` without the fallback tiers that find another element in the recorded state (an
+    icon's label shared by its button, a badge's "3" shared by the bell): self-healing onto one
+    would tap, or check, something else. A tier the matcher cannot evaluate stays."""
+    exact = [f for f in sel.fallbacks if resolves_to(f, element, searched, platform) is not False]
+    return sel if len(exact) == len(sel.fallbacks) else replace(sel, fallbacks=exact)
+
+
+def ios_scope(element: CrawlElement, siblings: List[CrawlElement]) -> Optional[CrawlElement]:
+    """The smallest element with an accessibility identifier that contains ``element`` and no
+    other element of its type — the SwiftUI ``Toggle`` around its unlabelled inner switch."""
+    scopes = [
+        o
+        for o in siblings
+        if o is not element and (o.resource_id or "").strip() and _contains(o, element)
+        if not any(s is not element and s.class_name == element.class_name and _contains(o, s) for s in siblings)
+    ]
+    return min(scopes, key=_area, default=None)
+
+
+def _scoped_selector(
+    element: CrawlElement, siblings: List[CrawlElement], searched: List[CrawlElement], platform: str
+) -> Optional[Selector]:
+    """An iOS control with neither identifier nor label (a SwiftUI ``Toggle``'s inner switch,
+    whose only text is its value) located through the identified element around it
+    (:func:`ios_scope`): ``//*[@name="card.freezeToggle"]//XCUIElementTypeSwitch``. Rows that
+    share one identifier (a ``ForEach`` of toggles) are told apart by their label too; a scope
+    that still finds another such control in ``searched`` locates nothing — the driver would
+    act on the first row's."""
+    scope = ios_scope(element, siblings) if platform == "ios" and element.class_name else None
+    if scope is None:
+        return None
+    ident, label = scope.resource_id.strip(), scope.content_desc.strip()
+    predicates = [f"@name={_xpath_literal(ident)}"]
+    if label and not _has_data_digits(label):
+        predicates.append(f"@name={_xpath_literal(ident)} and @label={_xpath_literal(label)}")
+    for predicate in predicates:
+        xpath = f"//*[{predicate}]//XCUIElementType{element.class_name}"
+        sel = Selector(SelectorStrategy.XPATH, xpath, score=0.85, description=ident)
+        if resolves_to(sel, element, searched, platform):
+            return sel
+    return None
 
 
 def _shares_resource_id(element: CrawlElement, siblings: List[CrawlElement]) -> bool:
@@ -519,6 +571,51 @@ def _assertable(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> Call
         return own(e)
 
     return assertable
+
+
+def persistent_chrome(result: CrawlResult, app_package: str, chrome: Chrome) -> Dict[str, List[CrawlElement]]:
+    """Per platform, what the crawl's screens show as chrome (:func:`_assertable` says no) —
+    a tab-bar item, a nav bar, a Back, a build badge — but not the screen beneath an overlay,
+    which is another screen's content, not chrome. One copy of each: the same tab bar is on
+    every screen, and only the attributes a locator reads tell copies apart."""
+    out: Dict[str, Dict[tuple, CrawlElement]] = {}
+    beneath_keys = frozenset(key for key in chrome if key[0] == _SCREEN_ROOT)
+    for screen in result.screens.values():
+        owned = _owned(screen, app_package)
+        assertable, not_beneath = _assertable(owned, chrome), _own(owned, beneath_keys)
+        seen = out.setdefault(screen.platform, {})
+        for e in owned:
+            if not assertable(e) and not_beneath(e):
+                seen.setdefault((e.resource_id, e.text, e.content_desc, e.class_name, e.package), e)
+    return {platform: list(seen.values()) for platform, seen in out.items()}
+
+
+def proven(
+    selector: Selector,
+    element: CrawlElement,
+    owned: List[CrawlElement],
+    platform: str,
+    chrome: Dict[str, List[CrawlElement]],
+) -> Optional[Selector]:
+    """The locator a check on ``element`` may rest on — ``selector`` without the fallback tiers
+    that find chrome on some screen of the crawl (:func:`persistent_chrome`) — or None when it
+    proves nothing: its primary finds such chrome, or a tier finds more than that element on
+    its screen (or the one label inside it a Compose tappable is located by; hidden nodes
+    count — see :class:`Owned`). ``Home`` that is also the tab button on every tab, or a
+    ``"3"`` that is the bell and its badge, proves nothing; a unique id whose text fallback
+    is a toolbar title elsewhere proves its element, through the id alone."""
+    searched = [*owned, *owned.hidden] if isinstance(owned, Owned) else owned
+    persistent = chrome.get(platform, [])
+    if resolve(selector, persistent, platform):
+        return None
+    kept = [f for f in selector.fallbacks if not resolve(f, persistent, platform)]
+    if len(kept) != len(selector.fallbacks):
+        selector = replace(selector, fallbacks=kept)
+    for tier in [selector, *selector.fallbacks]:
+        hits = resolve(tier, searched, platform)
+        if hits is not None and (len(hits) != 1 or not (hits[0] == element or _contains(element, hits[0]))):
+            return None
+    return selector
 
 
 # Semantic types worth asserting on a screen — the things a user acts on. Static
@@ -921,6 +1018,7 @@ def _screen_cases(
     nav_prefix: Optional[List[Step]] = None,
     assert_values: bool = False,
     chrome: Chrome = frozenset(),
+    persistent: Optional[Dict[str, List[CrawlElement]]] = None,
 ) -> Optional[TestCase]:
     """A per-screen state case — meaningful, not exhaustive: assert the screen's
     landmark and its actionable elements (buttons/inputs/…), not every label.
@@ -934,7 +1032,8 @@ def _screen_cases(
     values (TEXT_EQUALS) on top of the VISIBLE checks, so a defect that changes a
     displayed value makes the test fail. Off by default (byte-identical output).
 
-    ``chrome`` (:func:`_chrome`) is what most of the crawl's screens share, never this screen's name."""
+    ``chrome`` (:func:`_chrome`) is what most of the crawl's screens share, never this screen's name;
+    ``persistent`` (:func:`persistent_chrome`) is the chrome no check's locator may also find."""
     steps: List[Step] = [Step(ActionType.LAUNCH, description="Open app")]
     if nav_prefix:
         steps.extend(nav_prefix)
@@ -948,8 +1047,14 @@ def _screen_cases(
         # Don't assert on an element whose only locator is a fragile dynamic/short
         # text (e.g. a bare "0"/"1" value): it flakes and isn't a dependable state
         # check. Such elements are still tappable for navigation.
-        if selector.score < _ASSERTABLE_SCORE:
+        proved = (
+            proven(selector, element, owned, screen.platform, persistent or {})
+            if selector.score >= _ASSERTABLE_SCORE
+            else None
+        )
+        if proved is None:
             continue
+        selector = proved
         seen.add(selector.value)
         label = element.label or element.class_name
         steps.append(
@@ -979,6 +1084,10 @@ def _screen_cases(
             # locator that is independent of what they display.
             if selector.score < _ASSERTABLE_SCORE or _pins_its_own_locator(selector, element.text or ""):
                 continue
+            proved = proven(selector, element, owned, screen.platform, persistent or {})
+            if proved is None:
+                continue
+            selector = proved
             pinned.add(selector.value)
             label = element.label or element.class_name
             steps.append(
@@ -1187,6 +1296,7 @@ def build_test_model(
     nav = navigation_steps(result, app_package, graph=graph, auth_steps=auth_steps)
 
     chrome = _chrome(result, app_package)  # what most screens share names none of them
+    persistent = persistent_chrome(result, app_package, chrome)
     cases: List[TestCase] = []
     for index, screen in enumerate(result.screens.values()):
         if screen.fingerprint not in nav:
@@ -1198,6 +1308,7 @@ def build_test_model(
             nav_prefix=nav[screen.fingerprint],
             assert_values=assert_values,
             chrome=chrome,
+            persistent=persistent,
         )
         if case is not None:
             cases.append(case)
