@@ -226,7 +226,12 @@ def test_the_readme_and_coverage_list_what_was_not_reached_and_how_to_cover_it(t
         assert "explored everything" not in text
         assert "but not everything" in text
         assert "**Transfer** on **Home**" in text and "it may move money" in text
-        assert "The section behind **Cards**: the crawl could not get back to it" in text
+        # A tab it lost is the crawl's doing: it says so, instead of sending the user to check Back.
+        assert (
+            "**Cards** opened **Cards**, but when the crawl tapped it again as a tab that screen did not come back"
+        ) in text
+        assert "The cause is in the crawl, not in the app" in text
+        assert "section behind" not in text and "check that Back returns" not in text
         assert "could read nothing on it to tap or check" in text
     assert readme.index("## Not reached, and why") < readme.index("## Run the tests")
     assert "## Not reached, and why (3)" in coverage
@@ -255,7 +260,7 @@ def test_the_e2e_android_replay_says_its_one_screen_was_unreadable(tmp_path):
     build_kit(result, {"package": package, "output": str(tmp_path), "targets": ["python_pytest"]})
     readme = (tmp_path / "README.md").read_text(encoding="utf-8")
     assert "explored everything" not in readme
-    assert "- Screen #1: the crawl could read nothing on it to tap or check" in readme
+    assert "- **Screen 1**: the crawl could read nothing on it to tap or check" in readme
 
 
 def test_a_live_crawl_of_an_unreadable_entry_screen_does_not_say_explored():
@@ -384,7 +389,7 @@ def test_a_screen_the_device_returns_nothing_for_is_a_gap_not_dropped(tmp_path):
     build_kit(result, {"package": APP, "output": str(tmp_path), "targets": ["python_pytest"]})
     readme = (tmp_path / "README.md").read_text(encoding="utf-8")
     assert "explored everything" not in readme
-    assert "**Live chart** on **Home** (#1) opens a screen the device returned nothing for" in readme
+    assert "**Live chart** on **Home** opens a screen the device returned nothing for" in readme
 
 
 def test_a_tab_whose_section_the_device_returns_nothing_for_is_a_gap():
@@ -422,4 +427,4 @@ def test_a_paywall_the_crawl_never_goes_past_is_a_gap(tmp_path):
     build_kit(result, {"package": APP, "output": str(tmp_path), "targets": ["python_pytest"]})
     readme = (tmp_path / "README.md").read_text(encoding="utf-8")
     assert "explored everything" not in readme
-    assert "**Premium** on **Home** (#1) opens a paywall" in readme
+    assert "**Premium** on **Home** opens a paywall" in readme

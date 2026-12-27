@@ -120,15 +120,15 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
     _write(out / "graph.dot", to_dot(graph))
     _write(out / "graph.json", to_json(graph))
 
-    # Structural findings read off the graph (unreachable / dead-end / no-return).
-    from framework.crawler.invariants import check_invariants, invariants_markdown
+    # Structural findings read off the graph (unreachable / dead-end / no-return), each claimed
+    # only on the crawl's evidence (the ways back it saw, the Back that failed, the ways out it
+    # did not try).
+    from framework.crawler.invariants import check_invariants, claims, invariants_markdown, way_out_evidence
 
-    returns = [*result.back_returns, *result.returns_by_dismiss]  # the ways back the crawl saw
-    # Screens with a tap the device did not answer: their way forward is unknown, not missing.
-    unanswered = {fp for gap in result.not_explored if gap.reason == "unreadable_screen" for fp in gap.where}
-    _write(out / "invariants.md", invariants_markdown(graph, returns, unanswered))
+    evidence = way_out_evidence(result)
+    _write(out / "invariants.md", invariants_markdown(graph, **evidence))
     _write(out / "defects.md", findings_markdown(result, package))
-    invariant_count = len(check_invariants(graph, returns, unanswered))
+    invariant_count = len(claims(check_invariants(graph, **evidence)))
 
     model = build_test_model(
         result,
@@ -145,10 +145,7 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
     from framework.crawler.coverage_report import build_coverage, locator_advice
 
     coverage = build_coverage(result, graph, model)
-    _write(
-        out / "coverage.md", coverage.to_markdown(package, locator_advice(model.toolkit, model.platform.value, result))
-    )
-    _write(out / "coverage.json", coverage.to_json())
+    advice = locator_advice(model.toolkit, model.platform.value, result)  # written once the targets are
 
     # Diff-aware regeneration: compare this crawl's cases against a baseline manifest
     # (a prior kit's manifest.json) and write a CHANGES.md of what was added/changed/
@@ -194,6 +191,7 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
     # filtering, so the final kit carries at most N cases). No-op when unlimited.
     model.cases = model.cases[: cap_tests(len(model.cases))]
 
+    from framework.crawler.kit_readme import tests_per_target
     from framework.crawler.page_kit import (
         FRAMEWORK_ONLY_TARGETS,
         generation_error_note,
@@ -237,6 +235,9 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
         rendered[target] = files
     fm = _framework_model(result, model, package) if pom and model.cases else None
     _write(out / "generation-report.md", generation_report(fm, errors))
+    coverage.tests = tests_per_target(rendered, sorted(framework_targets), fm, len(model.cases))
+    _write(out / "coverage.md", coverage.to_markdown(package, advice))
+    _write(out / "coverage.json", coverage.to_json())
 
     scaffolded: Optional[str] = None
     scaffold_readme: Optional[str] = None
@@ -306,6 +307,7 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
         tests_elsewhere=config.get("tests") is False,
         udid=config.get("udid"),
         launch_args=model.launch_args,
+        cases=len(model.cases),
     )
 
     return {
@@ -313,7 +315,10 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
         "platform": model.platform.value,
         "screens": len(result.screens),
         "transitions": len(result.transitions),
+        # The crawl's test cases (what the test quota counts); each target's own number of tests,
+        # which a Page-Object kit assembles per page, is ``tests``.
         "cases": len(model.cases),
+        "tests": coverage.tests,
         "api_tests": api_tests,
         "mocks": mocks,
         "deeplinks": len(deeplinks),
@@ -488,7 +493,8 @@ def _make_driver(config: Dict[str, Any]) -> Any:
 def _merge_results(into: CrawlResult, extra: CrawlResult) -> CrawlResult:
     """Fold a seed crawl's screens/transitions into the main result — union screens
     by fingerprint, append not-yet-seen transitions (keyed by src/label/dst since a
-    CrawlElement isn't hashable), sum steps, and carry over the gates it passed."""
+    CrawlElement isn't hashable), sum steps, and carry over the gates it passed, its restarts
+    and the ways back it saw."""
     # A seed cancelled or cut off by a device error truncates the whole map, and outranks a
     # main crawl's budget stop (see ``outranks``). A seed's own budget stop does not count: it
     # is the seed budget (seed_max_steps / seed_max_seconds), not the max_steps / max_seconds
@@ -516,6 +522,14 @@ def _merge_results(into: CrawlResult, extra: CrawlResult) -> CrawlResult:
     for waypoint in extra.auth_sequence:
         if waypoint not in into.auth_sequence:
             into.auth_sequence.append(waypoint)
+    # A restart inside a seed crawl is one the kit must mention too; and the ways back (or the
+    # Back that failed) it saw are evidence the structural invariants read.
+    into.restarts.extend(extra.restarts)
+    into.back_returns.extend(p for p in dict.fromkeys(extra.back_returns) if p not in into.back_returns)
+    into.returns_by_dismiss.extend(
+        p for p in dict.fromkeys(extra.returns_by_dismiss) if p not in into.returns_by_dismiss
+    )
+    into.back_failed.extend(fp for fp in dict.fromkeys(extra.back_failed) if fp not in into.back_failed)
     # What the seed did not reach is not reached by the kit either — except what its own budget
     # left untried, for the same reason its budget stop is not the crawl's (see above).
     for gap in extra.not_explored:

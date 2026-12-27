@@ -270,6 +270,11 @@ class AppCrawler:
         # on: a return to the entry reached that way is the crawler's restart (Back that left
         # the app, a control that crashed it), not a way back the user has.
         self._relaunched = False
+        # The screen the last _go_back ended on ("" before any): with it _note_back tells Back
+        # that stayed put from Back that went somewhere else.
+        self._back_landed = ""
+        # Whether the last _reanchor gave up because a keyboard covered the tab bar.
+        self._bar_covered = False
         # The waypoints that fired, in execution order (login -> OTP -> passcode),
         # deduped — codegen emits the auth prefix in this order.
         self._fired_waypoints: List["Waypoint"] = []
@@ -576,8 +581,11 @@ class AppCrawler:
         self.driver.back()
         self._recover()
         self._plain_back = False
-        if not parent_fp or self._current_fp() == parent_fp:
-            self._plain_back = bool(parent_fp)
+        if not parent_fp:
+            return True
+        self._back_landed = self._current_fp()
+        if self._back_landed == parent_fp:
+            self._plain_back = True
             return True
         # Still off the parent — likely a modal. Try an explicit dismissal control: an exact
         # "Close"/"Cancel"/"Done" first, a label merely containing close/cancel only after,
@@ -599,20 +607,27 @@ class AppCrawler:
         if candidates:
             self.driver.tap(*candidates[0].center)
             self._recover()
-            if self._current_fp() == parent_fp:
+            self._back_landed = self._current_fp()
+            if self._back_landed == parent_fp:
                 return True
         # Last resort: a downward swipe, the near-universal "dismiss sheet" gesture.
         self._scroll("up")
         self._recover()
-        return self._current_fp() == parent_fp
+        self._back_landed = self._current_fp()
+        return self._back_landed == parent_fp
 
     def _note_back(self, result: CrawlResult, child_fp: str, parent_fp: str, returned: bool) -> None:
         """Record how the crawl got from ``child_fp`` back to ``parent_fp``: a plain Back in
         ``back_returns`` (observed behaviour a test can pin), a modal dismissed by its Close
         button or a swipe in ``returns_by_dismiss`` (a way back, not a Back test). Nothing
         when the crawl only got there by re-launching the app: Back that left the app, or a
-        Cancel that crashed it, is no way back."""
-        if not returned or not parent_fp or child_fp == parent_fp or self._relaunched:
+        Cancel that crashed it, is no way back — that, or Back that left the crawl on the child
+        itself, goes in ``back_failed``. Back that went to some other screen is neither."""
+        if not parent_fp or child_fp == parent_fp:
+            return
+        if not returned or self._relaunched:
+            if (self._relaunched or self._back_landed == child_fp) and child_fp not in result.back_failed:
+                result.back_failed.append(child_fp)
             return
         pair = (child_fp, parent_fp)
         returns = result.back_returns if self._plain_back else result.returns_by_dismiss
@@ -970,16 +985,24 @@ class AppCrawler:
         A previous section's exploration may have left us deep inside a pushed
         screen or modal where the bar is hidden, so we Back out and retry until the
         tap lands us back on the section root (or we give up). A gate that came up instead
-        (a session that locked while the crawl was busy) is passed, and the tab tapped again."""
+        (a session that locked while the crawl was busy) is passed, and the tab tapped again.
+        On giving up, ``_bar_covered`` says whether it was a keyboard over the bar."""
+        self._bar_covered = False
         for _ in range(tries):
             if not self._bar_clear(result, tab):
+                self._bar_covered = True
                 return False  # a keyboard covers the bar: the tap would land on its keys, not on the tab
+            src = parse_screen(self.driver.page_source())
             self.driver.tap(*tab.center)
             result.steps += 1
             if not self._on_app():
                 self._recover()
             landed = self._settled_screen()
             if landed.fingerprint == target_fp:
+                shown = self._on_screen(src, tab) if src.fingerprint in result.screens else None
+                if shown is not None and src.fingerprint != target_fp:
+                    # A tap seen to work: the tab is a way out of the screen it was tapped on.
+                    result.transitions.append(Transition(src.fingerprint, shown, target_fp))
                 return True
             if self._pass_gates(landed):
                 continue
@@ -1018,7 +1041,10 @@ class AppCrawler:
                     self._recover()
             else:
                 self._go_back(home.fingerprint)
-            here = self._settled_screen()
+            src, here = here, self._settled_screen()
+            if back_tab is not None and here.fingerprint == home.fingerprint and src.fingerprint in result.screens:
+                # A tap seen to work: the start tab is a way out of the screen it was tapped on.
+                result.transitions.append(Transition(src.fingerprint, back_tab, home.fingerprint))
         return here
 
     def _sweep_tab(
@@ -1050,7 +1076,7 @@ class AppCrawler:
             if self._shows_bar(section) or not self._pass_gates(section):
                 return here, target, section
             here = self._settled_screen()
-        result.note_gap("lost_navigation", _control_name(tab), home.fingerprint)
+        result.note_gap("gate_over_tab", _control_name(tab), home.fingerprint)
         return here, target, None
 
     def _explore_tabs(self, result: CrawlResult, home: CrawlScreen, nav: List[CrawlElement]) -> None:
@@ -1080,7 +1106,7 @@ class AppCrawler:
             if not self._bar_clear(result, tab):
                 # A section's form left up a keyboard nothing dismisses, over the bar.
                 for untapped in nav[index:]:
-                    result.note_gap("lost_navigation", _control_name(untapped), home.fingerprint)
+                    result.note_gap("keyboard_over_tabs", _control_name(untapped), home.fingerprint)
                 break
             if len(result.restarts) != restarts:
                 here = self._settled_screen()  # the app was restarted to clear the keyboard
@@ -1088,7 +1114,7 @@ class AppCrawler:
             if target is None:
                 # No screen the crawl can get to shows this tab: it and the rest are not reached.
                 for untapped in nav[index:]:
-                    result.note_gap("lost_navigation", _control_name(untapped), home.fingerprint)
+                    result.note_gap("tab_bar_lost", _control_name(untapped), home.fingerprint)
                 break
             if section is None:
                 here = self._settled_screen()  # left the app, or a gate kept coming back
@@ -1097,12 +1123,21 @@ class AppCrawler:
                 result.note_gap("unreadable_screen", _control_name(tab), here.fingerprint)
                 here = section
                 continue
+            if section.fingerprint in seen_fps and section.elements == here.elements:
+                # The tap changed nothing: the screen it was made on stayed up, to the last text (a
+                # fingerprint is structural, so two tabs showing one layout with their own data
+                # share one), and an earlier tab opened that screen. This tab did not reach a
+                # section of its own (it missed, or the crawl took a control for a tab). Where it
+                # leads is unknown, so it is a gap, not a transition the kit would test as "tapping
+                # it opens <that screen>".
+                result.note_gap("tab_not_reached", _control_name(tab), here.fingerprint)
+                continue
             result.transitions.append(Transition(here.fingerprint, target, section.fingerprint))
             if section.fingerprint == home.fingerprint and home_tab is None:
                 home_tab = tab
             here = section
             if section.fingerprint in seen_fps:
-                continue  # two tabs landing on the same screen (e.g. the current one)
+                continue  # its own section, in an earlier tab's layout: that screen is mapped already
             seen_fps.add(section.fingerprint)
             result.screens.setdefault(section.fingerprint, section)
             self._note_screen(result, section.fingerprint)
@@ -1127,7 +1162,8 @@ class AppCrawler:
                 money = self._money_screen(section)
                 left = sum(1 for e in todo if not self._blocked(e, money_context=money))
                 if left:
-                    result.note_gap("lost_navigation", _control_name(tab), section.fingerprint, left)
+                    reason = "keyboard_over_tabs" if self._bar_covered else "lost_navigation"
+                    result.note_gap(reason, _control_name(tab), section.fingerprint, left)
                 continue
             self._dfs(
                 result,

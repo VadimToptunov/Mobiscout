@@ -184,7 +184,7 @@ class KitReportTest {
     @Test
     fun `a platform line carries the stop reason and a failure its error`() {
         assertEquals(
-            "• com.a — 5 screen(s), 9 case(s) — Explored everything reachable.",
+            "• com.a — 5 screen(s), 9 test case(s) — Explored everything reachable.",
             KitReport.platformLine("com.a", summary("""{"screens": 5, "cases": 9, "stop_reason": "explored"}"""), 40),
         )
         assertEquals(
@@ -192,6 +192,25 @@ class KitReportTest {
             KitReport.platformLine("com.b", summary("""{"error": "no device", "screens": 0}"""), 40),
         )
         assertEquals("• Android — 0 screen(s)", KitReport.platformLine("Android", null, 40))
+    }
+
+    // --- test count ---------------------------------------------------------------------
+
+    @Test
+    fun `the notification counts the tests each target holds, as the README does, not the crawl's cases`() {
+        // A Page-Object kit merges the crawl's 11 cases into 6 tests per page; the README says 6.
+        val pom = summary("""{"screens": 6, "cases": 11, "tests": {"python_pytest": 6, "java_testng": 6}}""")
+        assertEquals("6 test case(s)", KitReport.testsText(pom))
+        assertEquals(6, KitReport.testCount(pom))
+        assertEquals("• com.a — 6 screen(s), 6 test case(s)", KitReport.platformLine("com.a", pom, 40))
+        // A flat target alongside holds the cases themselves.
+        val mixed = summary("""{"cases": 7, "tests": {"python_pytest": 4, "maestro": 7}}""")
+        assertEquals("4 test case(s) in python_pytest, 7 in maestro", KitReport.testsText(mixed))
+        assertEquals(7, KitReport.testCount(mixed))
+        // An engine without `tests` (or a kit with no target) reads as before.
+        assertEquals("9 test case(s)", KitReport.testsText(summary("""{"cases": 9}""")))
+        assertEquals("9 test case(s)", KitReport.testsText(summary("""{"cases": 9, "tests": {}}""")))
+        assertEquals(9, KitReport.testCount(summary("""{"cases": 9}""")))
     }
 
     // --- review prompt -----------------------------------------------------------------

@@ -281,14 +281,42 @@ def _page_stem(index: int, owned: List[CrawlElement], chrome: Chrome = frozenset
     return f"Screen{index}", f"Screen {index}"
 
 
+def _page_names(result: CrawlResult, app_package: str, chrome: Chrome) -> Dict[str, Tuple[str, str, str]]:
+    """Per screen: (class stem, title, name). The stem is unique — two screens titled the same
+    are AccountPage / Account5Page, the number being the second one's place in the crawl,
+    re-checked since a numbered stem can itself be taken ("Step 3", "Step", "Step" -> Step3,
+    Step, Step4); the name is the title numbered the same way ("Account 5"), which the
+    reports use, so a screen reads the same in them as in its page class."""
+    names: Dict[str, Tuple[str, str, str]] = {}
+    stems: List[str] = []
+    for i, (fp, screen) in enumerate(result.screens.items(), 1):
+        stem, title = _page_stem(i, _owned(screen, app_package), chrome)
+        if stem in _RESERVED_STEMS:  # a screen titled "Base" must not shadow BasePage
+            stem = f"{stem}Screen"
+        candidate, n = stem, i
+        while candidate in stems:
+            candidate, n = f"{stem}{n}", n + 1
+        stems.append(candidate)
+        names[fp] = (candidate, title, title if candidate == stem else f"{title} {candidate[len(stem):]}")
+    return names
+
+
+def screen_names(result: CrawlResult, app_package: str) -> Dict[str, str]:
+    """Each screen's name in the kit's reports (fingerprint -> name): the title its page class is
+    named after (HomePage -> "Home"), "Screen N" only when nothing on it names it."""
+    return {
+        fp: name for fp, (_stem, _title, name) in _page_names(result, app_package, _chrome(result, app_package)).items()
+    }
+
+
 def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], Dict[str, PageDef]]:
     """One PageDef per screen with locatable elements, plus a fingerprint -> page map."""
     pages: List[PageDef] = []
     by_fp: Dict[str, PageDef] = {}
-    stems: List[str] = []
     chrome = _chrome(result, app_package)  # what most screens share names none of them
+    names = _page_names(result, app_package, chrome)
     persistent = persistent_chrome(result, app_package, chrome)
-    for i, (fp, screen) in enumerate(result.screens.items(), 1):
+    for fp, screen in result.screens.items():
         owned = _owned(screen, app_package)
         assertable = _assertable(owned, chrome)
         elements: List[ElementDef] = []
@@ -328,16 +356,7 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
             by_locator[_sel_key(sel)] = elements[-1]
         if not elements:
             continue
-        stem, title = _page_stem(i, owned, chrome)
-        if stem in _RESERVED_STEMS:  # a screen titled "Base" must not shadow BasePage
-            stem = f"{stem}Screen"
-        # Two screens titled the same -> AccountPage / Account2Page; re-checked, since the
-        # numbered stem can itself be taken ("Step 3", "Step", "Step" -> Step3, Step, Step4).
-        candidate, n = stem, i
-        while candidate in stems:
-            candidate, n = f"{stem}{n}", n + 1
-        stem = candidate
-        stems.append(stem)
+        stem, title, _name = names[fp]
         root = _screen_root(owned, chrome)
         root_id = root.resource_id if root is not None and _root_title(owned, chrome) else ""
         page = PageDef(name=stem, title=title, elements=elements, fingerprint=fp, root_id=root_id)

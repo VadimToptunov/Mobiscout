@@ -199,7 +199,8 @@ class GenerateKitAction : AnAction() {
                     val result = runCrawlJob(daemonService, indicator, "kit/generate", params, KitReport.crawlRpcTimeoutMs(listOf(params), sequential = false))
 
                     val screens = result.get("screens")?.asInt ?: 0
-                    val cases = result.get("cases")?.asInt ?: 0
+                    val cases = result.get("cases")?.asInt ?: 0 // the crawl's cases: what the test quota counts
+                    val tests = KitReport.testsText(result) // what the kit holds, as its README says
                     val output = result.get("output")?.asString ?: params["output"]
                     val scaffolded = result.get("scaffolded")?.let { if (it.isJsonNull) null else it.asString }
                     val extra = if (scaffolded != null) " · runnable $scaffolded project" else ""
@@ -283,7 +284,7 @@ class GenerateKitAction : AnAction() {
                             notifyKit(
                                 project,
                                 "Partial kit — the crawl ended early",
-                                "Wrote $cases test case(s) from $screens screen(s) reached$extra$crashNote$gapNote" +
+                                "Wrote $tests from $screens screen(s) reached$extra$crashNote$gapNote" +
                                     "\nWritten to: $output$cleanupNote$tierNote" +
                                     "\n\nWhy it stopped: $endedEarly",
                                 NotificationType.WARNING,
@@ -296,7 +297,7 @@ class GenerateKitAction : AnAction() {
                             notifyKit(
                                 project,
                                 "Test kit generated",
-                                "$screens screen(s), $cases test case(s)$extra$crashNote$gapNote$stopLine" +
+                                "$screens screen(s), $tests$extra$crashNote$gapNote$stopLine" +
                                     "\nWritten to: $output$cleanupNote$tierNote",
                                 NotificationType.INFORMATION,
                                 outputDir,
@@ -306,7 +307,7 @@ class GenerateKitAction : AnAction() {
                             )
                         }
                         notifyDefects(project, result, outputDir)
-                        maybeAskForReview(project, cases, partial = endedEarly != null, upsell = upsell)
+                        maybeAskForReview(project, KitReport.testCount(result), partial = endedEarly != null, upsell = upsell)
                     }
                 } catch (ex: Exception) {
                     ApplicationManager.getApplication().invokeLater {
@@ -529,8 +530,8 @@ class GenerateKitAction : AnAction() {
                             deeper,
                         )
                         results.forEach { notifyDefects(project, it, KitReport.string(it, "output")) }
-                        val cases = results.sumOf { KitReport.int(it, "cases") }
-                        maybeAskForReview(project, cases, partial = partial || failed > 0, upsell = false)
+                        val tests = results.sumOf { KitReport.testCount(it) }
+                        maybeAskForReview(project, tests, partial = partial || failed > 0, upsell = false)
                     }
                 } catch (ex: Exception) {
                     ApplicationManager.getApplication().invokeLater {

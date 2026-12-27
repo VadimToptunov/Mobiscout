@@ -72,14 +72,30 @@ def test_gated_screen_is_flagged_behind_auth():
 
 
 def test_dead_end_is_flagged():
-    # A -> B, B has no outgoing edge -> B is a dead-end.
+    # A -> B, B has no outgoing edge and Back did not leave it (the crawl tried) -> a dead-end.
+    a = _screen("A", [_btn("Go", "id/go")])
+    b = _screen("B", [_btn("Leaf", "id/leaf")])
+    res = CrawlResult(screens={"A": a, "B": b})
+    res.transitions = [("A", _btn("Go", "id/go"), "B")]
+    res.back_failed = ["B"]
+    graph = build_graph(res, "com.x")
+    cov = build_coverage(res, graph, _model_tapping("id/go"))
+    assert {s.fingerprint for s in cov.dead_ends} == {"B"}
+
+
+def test_a_screen_the_crawl_lost_is_not_called_a_dead_end():
+    # The same B, but the crawl never saw Back fail there, or lost its way back to it: no way out
+    # it used is not "no way out", so coverage.md has no Dead-ends section for it.
     a = _screen("A", [_btn("Go", "id/go")])
     b = _screen("B", [_btn("Leaf", "id/leaf")])
     res = CrawlResult(screens={"A": a, "B": b})
     res.transitions = [("A", _btn("Go", "id/go"), "B")]
     graph = build_graph(res, "com.x")
+    assert build_coverage(res, graph, _model_tapping("id/go")).dead_ends == []
+    res.back_failed = ["B"]
+    res.note_gap("lost_navigation", where="B")
     cov = build_coverage(res, graph, _model_tapping("id/go"))
-    assert {s.fingerprint for s in cov.dead_ends} == {"B"}
+    assert cov.dead_ends == [] and "Dead-ends" not in cov.to_markdown("com.x")
 
 
 def test_markdown_and_json_render_the_sections():

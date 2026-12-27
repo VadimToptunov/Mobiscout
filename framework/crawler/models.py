@@ -171,7 +171,10 @@ BUDGET_STOPS = ("step_budget", "time_budget", "novelty_plateau")
 
 # Why something is in CrawlResult.not_explored: a control the safety blocklist kept the crawl
 # from tapping (it may move money, it may delete data, it is on the caller's own blocklist), a
-# screen the crawl lost its way back to, a screen it could read nothing on, a control opening
+# screen the crawl lost its way back to, a tab it could not explore because a keyboard it raised
+# covered the tab bar, a tab whose tap brought up a screen another tab had already opened, a
+# tab a gate kept coming up in place of, a tab never tapped because the crawl could not get back
+# to a screen showing the tab bar, a screen it could read nothing on, a control opening
 # a screen the device returned nothing for, a control leading past the depth limit, a control
 # opening a terminal obstacle the crawl never goes past (see obstacles.terminal_obstacle),
 # controls a budget left untried, or the rest of the app after the device stopped answering.
@@ -180,6 +183,10 @@ NOT_EXPLORED_REASONS = (
     "destructive",
     "blocklisted",
     "lost_navigation",
+    "keyboard_over_tabs",
+    "tab_not_reached",
+    "gate_over_tab",
+    "tab_bar_lost",
     "empty_screen",
     "unreadable_screen",
     "depth_limit",
@@ -282,6 +289,10 @@ class CrawlResult:
     # covering the tab bar. What it reached afterwards is mapped as usual, but the walk was not
     # one unbroken session, so the kit says so.
     restarts: List[str] = field(default_factory=list)
+    # Screens where the crawl pressed Back (then tried a Close/Cancel control and a swipe-down)
+    # and it did not lead back: the screen stayed, or the app was left. The evidence the
+    # structural invariants need before they call a screen a trap or one-way.
+    back_failed: List[str] = field(default_factory=list)
 
     def note_gap(self, reason: str, what: str = "", where: str = "", count: int = 1, leads_to: str = "") -> None:
         """Add to the "not reached" ledger: ``count`` controls left on screen ``where`` ("" for
