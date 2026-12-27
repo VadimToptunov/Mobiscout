@@ -197,7 +197,9 @@ def _split(fm: FrameworkModel, sc: Scenario, paths: Dict[str, List[Call]]) -> Tu
 
     The navigating taps that only *reach* the screen a scenario is about become ``Given I am
     on <screen>`` — unless reaching it IS the behaviour (all that follows is the arrival
-    check), which stays a When/Then."""
+    check, or the scenario is about those taps: "Tapping X opens Y", a journey), which stays
+    a When/Then. And only when that Given takes the very same taps: one that reaches the
+    screen another way would leave the scenario's own taps untested under its title."""
     entry = fm.pages[0].name
     current, k = entry, 0
     for i, call in enumerate(sc.calls):
@@ -208,6 +210,8 @@ def _split(fm: FrameworkModel, sc: Scenario, paths: Dict[str, List[Call]]) -> Tu
             break
         current, k = target, i + 1
     if k == 0 or current not in paths or fm.page(current).identity is None:
+        return entry, sc.calls
+    if sc.arrival or sc.calls[:k] != paths[current]:
         return entry, sc.calls
     rest = sc.calls[k:]
     if rest and rest[0].op == "is_displayed" and rest[0].page == current:
