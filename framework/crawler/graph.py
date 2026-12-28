@@ -334,12 +334,7 @@ def navigation_steps(
     fp_of = {i + 1: fp for i, fp in enumerate(fps)}  # node id (1-based) -> fingerprint
     entry_fp = fp_of.get(graph.entry if graph.entry is not None else 1, fps[0])
 
-    by_pair: Dict[Tuple[str, str], List[CrawlElement]] = defaultdict(list)
-    for t in result.transitions:
-        if getattr(t, "kind", "tap") in ("probe", *GESTURE_KINDS):
-            continue  # a negative-data probe is not a real navigation; a swipe is no tap a test can make
-        from_fp, elem, to_fp = t
-        by_pair[(from_fp, to_fp)].append(elem)
+    by_pair = _tapped_between(result)
 
     gated = getattr(result, "gated", None) or set()
     auth = list(auth_steps or [])
@@ -354,22 +349,10 @@ def navigation_steps(
         for a, b in zip(nodes, nodes[1:]):
             src_fp = fp_of.get(a)
             dst_fp = fp_of.get(b)
-            if src_fp is None or dst_fp is None:
-                return None
-            elems = by_pair.get((src_fp, dst_fp), [])
-            screen = result.screens.get(src_fp)
-            selector = None
-            tapped = None
-            for elem in elems:
-                owned = _owned(screen, app_package) if screen else None
-                selector = selector_for(elem, owned, screen.platform if screen else "android")
-                if selector:
-                    tapped = elem
-                    break
-            if selector is None:
+            step = None if src_fp is None or dst_fp is None else _hop(result, app_package, by_pair, src_fp, dst_fp)
+            if step is None:
                 return None  # can't build a locator for a hop — drop this screen
-            label = (elems[0].label or elems[0].class_name) if elems else "element"
-            steps.append(Step(ActionType.TAP, selector=selector, description=f"Navigate: tap {label}", element=tapped))
+            steps.append(step)
         return steps
 
     for node_id, path in graph.shortest_paths_from_entry().items():
@@ -391,6 +374,37 @@ def navigation_steps(
         if steps is not None:
             reachable[target_fp] = steps
     return reachable
+
+
+def _tapped_between(result: CrawlResult) -> Dict[Tuple[str, str], List[CrawlElement]]:
+    """The elements the crawl tapped to go from one screen to another, per (from, to) pair."""
+    by_pair: Dict[Tuple[str, str], List[CrawlElement]] = defaultdict(list)
+    for t in result.transitions:
+        if getattr(t, "kind", "tap") in ("probe", *GESTURE_KINDS):
+            continue  # a negative-data probe is not a real navigation; a swipe is no tap a test can make
+        from_fp, elem, to_fp = t
+        by_pair[(from_fp, to_fp)].append(elem)
+    return by_pair
+
+
+def _hop(
+    result: CrawlResult,
+    app_package: str,
+    by_pair: Dict[Tuple[str, str], List[CrawlElement]],
+    src_fp: str,
+    dst_fp: str,
+) -> Optional[Step]:
+    """The tap that leads from ``src_fp`` to ``dst_fp`` (:func:`_tapped_between`): on the first
+    element tapped there that has a locator. None when none has one, or the crawl tapped none."""
+    elems = by_pair.get((src_fp, dst_fp), [])
+    screen = result.screens.get(src_fp)
+    owned = _owned(screen, app_package) if screen else None
+    for elem in elems:
+        selector = selector_for(elem, owned, screen.platform if screen else "android")
+        if selector:
+            label = elems[0].label or elems[0].class_name
+            return Step(ActionType.TAP, selector=selector, description=f"Navigate: tap {label}", element=elem)
+    return None
 
 
 def build_graph(result: CrawlResult, app_package: str = "") -> InteractionGraph:
@@ -980,10 +994,12 @@ def robustness_form_cases(
 def back_navigation_cases(
     result: CrawlResult, app_package: str = "", max_cases: int = 8, graph: Optional[InteractionGraph] = None
 ) -> List[TestCase]:
-    """Back returns where the crawl saw it return: reach the child screen, press Back, and
-    assert the parent is on screen again. Only pairs the crawl OBSERVED (a plain Back, not a
-    modal's Close button), so the test pins real behaviour rather than a guess; Android only
-    — iOS has no system Back."""
+    """Back returns where the crawl saw it return: open the child screen from that parent,
+    press Back, and assert the parent is on screen again. Only pairs the crawl OBSERVED (a plain
+    Back, not a modal's Close button), so the test pins real behaviour rather than a guess;
+    Android only — iOS has no system Back. Back goes to the screen the child was opened from,
+    so a child opened from two parents (Settings from For you and from Saved) gets each test by
+    way of its own parent (:func:`_opened_from`)."""
     if not result.back_returns or not result.screens:
         return []
     if next(iter(result.screens.values())).platform != "android":
@@ -991,6 +1007,24 @@ def back_navigation_cases(
     graph = graph if graph is not None else build_graph(result, app_package)
     nav_by_fp = _form_nav_context(result, app_package, graph)
     locator_values = _locator_values(result, app_package)
+    paths = graph.shortest_paths_from_entry()
+    node_of = {n.fingerprint: n.id for n in graph.nodes}
+    by_pair = _tapped_between(result)
+    gated = getattr(result, "gated", None) or set()
+
+    def _opened_from(child_fp: str, parent_fp: str) -> Optional[List[Step]]:
+        """The steps that open ``child_fp`` from ``parent_fp``: the child's own (:func:`navigation_steps`)
+        when its path enters it from the parent, else the parent's and the tap the crawl made there
+        to open the child. None when neither is known, or when that tap crosses a gate (the
+        credentials go in only on the child's own path)."""
+        path = paths.get(node_of.get(child_fp, -1), [])
+        if len(path) >= 2 and path[-2] == node_of.get(parent_fp):
+            return _launch_nav_prefix(nav_by_fp, child_fp)
+        prefix = _launch_nav_prefix(nav_by_fp, parent_fp)
+        if prefix is None or (child_fp in gated and parent_fp not in gated):
+            return None
+        hop = _hop(result, app_package, by_pair, parent_fp, child_fp)
+        return None if hop is None else prefix + [hop]
 
     from framework.crawler.to_codegen import _chrome, _screen_title, _slug
 
@@ -999,7 +1033,7 @@ def back_navigation_cases(
     cases: List[TestCase] = []
     for child_fp, parent_fp in result.back_returns:
         child, parent = result.screens.get(child_fp), result.screens.get(parent_fp)
-        nav = _launch_nav_prefix(nav_by_fp, child_fp) if child is not None else None
+        nav = _opened_from(child_fp, parent_fp) if child is not None and parent is not None else None
         if child is None or parent is None or nav is None:
             continue
         here = _unique_anchor(child_fp, child, app_package, locator_values)
