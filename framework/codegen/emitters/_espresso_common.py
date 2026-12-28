@@ -6,8 +6,14 @@ using Hamcrest ViewMatchers, there is no remote driver, no XPath, and no
 runtime fallback chain. So the IR selector strategies map onto a *different*
 surface here, and some IR concepts have no Espresso equivalent:
 
-  * XPATH      -> unsupported (Espresso has no XPath); returns None so the
-                  emitter can skip/annotate it.
+  * XPATH      -> Espresso has no XPath. The forms a crawl writes that name a view by its
+                  id, text and content description, also inside a container
+                  (``//*[@resource-id="..:id/toolbar"]//*[@text="Queue"]``: the title, not
+                  the tab), are translated to the View matchers that say the same
+                  (``allOf(withText("Queue"), isDescendantOfA(withId(R.id.toolbar)))``);
+                  any other form returns None so the emitter can skip/annotate it.
+  * a framework id (``android:id/button1``, an AlertDialog's button) -> ``android.R.id``:
+                  it is not in the app's R class.
   * fallbacks  -> Espresso resolves a single matcher; the primary is used and
                   fallbacks are not expressed at runtime.
   * a Jetpack Compose testTag (a bare id that is no R.id name, any bare id in
@@ -20,6 +26,7 @@ This is the honest "separate model" the Espresso flavour requires.
 
 from __future__ import annotations
 
+import re
 from typing import List, Optional
 
 from framework.codegen.emitters._kotlin_common import kotlin_str
@@ -64,6 +71,12 @@ def r_import(model: TestModel) -> List[str]:
         '// (".debug"), import <namespace>.R instead.',
         f"import {model.app_package}.R",
     ]
+
+
+def uses_app_r(code: str) -> bool:
+    """Whether Kotlin ``code`` names an id of the app's R class (``R.id.x``) — an import of an R the
+    package lacks fails even unused, and a framework id (``android.R.id.button1``) needs none."""
+    return re.search(r"(?<![\w.])R\.id\.", code) is not None
 
 
 def resource_id_segment(value: str) -> str:
@@ -129,7 +142,7 @@ def matcher_expr(sel: Optional[Selector], toolkit: str = "native") -> Optional[s
         bare_view_id = sel.value.isidentifier() and toolkit != "compose"
         if not (":id/" in sel.value or sel.value.startswith("id/") or bare_view_id):
             raise unsupported_compose_tag(sel.value)
-        return f"withId(R.id.{resource_id_segment(sel.value)})"
+        return _with_id(sel.value)
     if s is SelectorStrategy.ACCESSIBILITY_ID:
         return f"withContentDescription({kotlin_str(sel.value)})"
     if s is SelectorStrategy.TEXT:
@@ -142,8 +155,82 @@ def matcher_expr(sel: Optional[Selector], toolkit: str = "native") -> Optional[s
         tag = bare_resource_id(sel)
         if tag is not None and toolkit == "compose":
             raise unsupported_compose_tag(tag)
-        return None
+        return xpath_matcher(sel.value, toolkit)
     raise ValueError(f"Unsupported selector strategy for Espresso: {s}")
+
+
+def _with_id(resource_id: str) -> str:
+    """``withId`` for a View id: a framework id (``android:id/button1``) from ``android.R``, which
+    the app's R class does not hold; any other from the app's R."""
+    r_class = "android.R" if resource_id.startswith("android:id/") else "R"
+    return f"withId({r_class}.id.{resource_id_segment(resource_id)})"
+
+
+_XPATH_LITERAL = r"""(?:"[^"]*"|'[^']*')"""
+# One ``@attr=value`` condition of an XPath step; a value may be a concat() of literals (it holds both quotes).
+_XPATH_CONDITION = re.compile(
+    rf"""\s*@([\w-]+)\s*=\s*({_XPATH_LITERAL}|concat\(\s*{_XPATH_LITERAL}(?:\s*,\s*{_XPATH_LITERAL})*\s*\))\s*"""
+)
+_XPATH_JOIN = re.compile(r"(and|or)\b")
+
+
+def _condition_matcher(attr: str, literal: str, toolkit: str) -> Optional[str]:
+    """The View matcher of one XPath condition, or None when no View matcher says the same: the
+    accessibility class the crawl recorded (``android.widget.TextView`` for an AppCompatTextView,
+    whose Java class ``withClassName`` reads differs), ``@clickable``, ``@package``, ``starts-with``."""
+    value = "".join(piece[1:-1] for piece in re.findall(_XPATH_LITERAL, literal))
+    if attr == "text":
+        return f"withText({kotlin_str(value)})"
+    if attr == "content-desc":
+        return f"withContentDescription({kotlin_str(value)})"
+    if attr != "resource-id":
+        return None
+    if ":id/" in value:
+        return _with_id(value)
+    if toolkit == "compose":
+        raise unsupported_compose_tag(value)
+    return None  # a WebView's HTML id or a React Native testID: no View id
+
+
+def xpath_matcher(xpath: str, toolkit: str = "native") -> Optional[str]:
+    """The View matcher that finds what an Android XPath of the crawl's ``//*[COND and|or COND]``
+    family finds, also scoped inside the match of another (``//*[A]//*[B]``: a B inside an A) — or
+    None for any other form, or a condition no View matcher expresses (:func:`_condition_matcher`).
+    Raises for a Compose testTag in it, as :func:`matcher_expr` does for a bare one."""
+    steps: List[str] = []
+    pos = 0
+    while pos < len(xpath):
+        if not xpath.startswith("//*[", pos):
+            return None
+        pos += 4
+        terms: List[str] = []
+        joins = set()
+        while True:
+            m = _XPATH_CONDITION.match(xpath, pos)
+            if m is None:
+                return None
+            term = _condition_matcher(m.group(1), m.group(2), toolkit)
+            if term is None:
+                return None
+            terms.append(term)
+            pos = m.end()
+            if xpath.startswith("]", pos):
+                pos += 1
+                break
+            j = _XPATH_JOIN.match(xpath, pos)
+            if j is None:
+                return None
+            joins.add(j.group(1))
+            pos = j.end()
+        if len(joins) > 1:
+            return None
+        combine = "anyOf" if joins == {"or"} else "allOf"
+        steps.append(terms[0] if len(terms) == 1 else f"{combine}({', '.join(terms)})")
+    matcher = steps[0] if steps else None
+    for step in steps[1:]:
+        inner = step[len("allOf(") : -1] if step.startswith("allOf(") else step
+        matcher = f"allOf({inner}, isDescendantOfA({matcher}))"
+    return matcher
 
 
 def activity_fqn(model: TestModel) -> str:

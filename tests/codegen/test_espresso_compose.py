@@ -106,7 +106,7 @@ def test_a_compose_test_tag_is_refused_with_why_and_what_instead():
     "rid, matcher",
     [
         ("com.x:id/accounts", "withId(R.id.accounts)"),  # a crawled View id
-        ("android:id/button1", "withId(R.id.button1)"),
+        ("android:id/button1", "withId(android.R.id.button1)"),  # a framework id: not in the app's R (AP-14)
         ("user_field", "withId(R.id.user_field)"),  # a bare R.id name (hand IR, a recorded model)
         ("id/ok", "withId(R.id.ok)"),
     ],

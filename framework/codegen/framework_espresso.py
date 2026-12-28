@@ -15,12 +15,13 @@ app module's instrumented tests, so this is not a project of its own but sources
 
 Locators are View matchers (:func:`~framework.codegen.emitters._espresso_common.matcher_expr`): the
 first of an element's ranked locators Espresso can express, and it finds the first view that
-matches, as the Appium kits' locators do (Espresso alone fails on two). An element located only by
-XPath has none, nor one whose only expressible locator is a fallback another control on the page
-shares; a scenario that needs it is skipped, saying so, and :func:`espresso_skips` tells the kit's
-reports. A Compose testTag refuses the kit only when a test uses it. Test names are the scenarios'
-snake_case names: an instrumented test runs on devices whose runtime rejects a method name with
-spaces.
+matches, as the Appium kits' locators do (Espresso alone fails on two). A toolbar-scoped XPath is
+expressed as the same matchers inside its container (``isDescendantOfA``). An element located only
+by an XPath no View matcher expresses has none, nor one whose only expressible locator is a
+fallback another control on the page shares; a scenario that needs it is skipped, saying so, and
+:func:`espresso_skips` tells the kit's reports. A Compose testTag refuses the kit only when a test
+uses it. Test names are the scenarios' snake_case names: an instrumented test runs on devices whose
+runtime rejects a method name with spaces.
 """
 
 from __future__ import annotations
@@ -41,6 +42,7 @@ from framework.codegen.emitters._espresso_common import (
     matcher_expr,
     r_import,
     refuse_flutter,
+    uses_app_r,
 )
 from framework.codegen.emitters._kotlin_common import kotlin_str
 from framework.codegen.emitters._naming import camel, pascal, screen_name
@@ -58,6 +60,9 @@ _MATCHERS = {
     "withContentDescription": "androidx.test.espresso.matcher.ViewMatchers.withContentDescription",
     "withText": "androidx.test.espresso.matcher.ViewMatchers.withText",
     "withClassName": "androidx.test.espresso.matcher.ViewMatchers.withClassName",
+    "isDescendantOfA": "androidx.test.espresso.matcher.ViewMatchers.isDescendantOfA",
+    "allOf": "org.hamcrest.Matchers.allOf",
+    "anyOf": "org.hamcrest.Matchers.anyOf",
     "equalTo": "org.hamcrest.Matchers.equalTo",
 }
 
@@ -90,9 +95,9 @@ class _Locators:
 
 def _page_locators(page: PageDef, toolkit: str) -> _Locators:
     """Each element's View matcher: the first of its ranked locators Espresso can express. None
-    for one located by XPath only, or whose only expressible locator is a fallback that another
-    control on the page shares — the Appium kits' scoped primary finds this one; the fallback finds
-    whichever comes first."""
+    for one located only by an XPath no View matcher expresses, or whose only expressible locator
+    is a fallback that another control on the page shares — the Appium kits' scoped primary finds
+    this one; the fallback finds whichever comes first."""
     loc = _Locators()
     chosen: Dict[str, Tuple[str, bool]] = {}  # key -> (matcher, taken from a fallback)
     for el in page.elements:
@@ -118,8 +123,8 @@ def _page_locators(page: PageDef, toolkit: str) -> _Locators:
             )
         elif el.key not in loc.refused:
             loc.missing[el.key] = (
-                f"Espresso cannot locate {label} on the {screen_name(page.title)}: the crawl located it by XPath only, "
-                f"which Espresso has no matcher for."
+                f"Espresso cannot locate {label} on the {screen_name(page.title)}: the crawl located it by XPath only "
+                f"({el.selector.value}), in a form no View matcher expresses."
             )
     return loc
 
@@ -250,7 +255,7 @@ def _render_page(
         matchers=matchers,
         methods=methods,
         imports=imports,
-        r_import=r_import(model) if "R.id." in code else [],
+        r_import=r_import(model) if uses_app_r(code) else [],
     )
 
 
