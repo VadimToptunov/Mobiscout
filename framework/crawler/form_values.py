@@ -133,6 +133,7 @@ _SUBMIT_LABELS = (
 _ALWAYS_FINANCIAL_LABELS = (
     "pay",
     "buy",
+    "sell",  # a trade's other side moves money just as "buy" does
     "purchase",
     "checkout",
     "wire",
@@ -147,6 +148,15 @@ _CONTEXT_FINANCIAL_LABELS = (
     "subscribe",  # a paid plan, but also a free newsletter / channel — money screens only
 )
 _FINANCIAL_LABELS = _ALWAYS_FINANCIAL_LABELS + _CONTEXT_FINANCIAL_LABELS
+
+# A financial verb followed by what already became of it reports money that moved, it does not
+# move any: a notification row "Transfer received, €85.00 from Mia", "Buy completed", "Send
+# failed". Tapping such a row opens its details.
+_MONEY_REPORT = re.compile(
+    r"\b(?:"
+    + "|".join(re.escape(label) for label in _FINANCIAL_LABELS)
+    + r")\s+(?:received|sent|completed|arrived|refunded|declined|failed)\b"
+)
 
 # Signals that a screen involves money — a visible currency symbol, or an amount/account
 # hint. Used to gate the ambiguous _CONTEXT_FINANCIAL_LABELS.

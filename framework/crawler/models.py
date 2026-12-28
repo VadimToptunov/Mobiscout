@@ -195,8 +195,9 @@ _STOP_RANK = {
 BUDGET_STOPS = ("step_budget", "time_budget", "novelty_plateau")
 
 # Why something is in CrawlResult.not_explored: a control the safety blocklist kept the crawl
-# from tapping (it may move money, it may delete data, it is on the caller's own blocklist), a
-# screen the crawl lost its way back to, a tab it could not explore because a keyboard it raised
+# from tapping (it may move money, it may delete data, it changes an app-wide setting the app
+# keeps, it is on the caller's own blocklist), a branch the crawl left with controls untried to
+# spend its budget on the rest of the app, a screen the crawl lost its way back to, a tab it could not explore because a keyboard it raised
 # covered the tab bar, a tab whose tap brought up a screen another tab had already opened, a
 # tab a gate kept coming up in place of, a tab never tapped because the crawl could not get back
 # to a screen showing the tab bar, a screen it could read nothing on, a start screen still showing
@@ -211,7 +212,9 @@ BUDGET_STOPS = ("step_budget", "time_budget", "novelty_plateau")
 NOT_EXPLORED_REASONS = (
     "moves_money",
     "destructive",
+    "app_setting",
     "blocklisted",
+    "moved_on",
     "lost_navigation",
     "keyboard_over_tabs",
     "tab_not_reached",
