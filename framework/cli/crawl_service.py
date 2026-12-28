@@ -305,16 +305,16 @@ def ensure_foreground(crawl_driver: Any, package: str, platform: str) -> Foregro
     return ForegroundCheck(ok=False, current=current, found=found, launched=launched, hint=hint)
 
 
-def _write_coverage(out: Path, package: str, result: Any, graph: Any, model: Any) -> Tuple[List[str], Any]:
+def _write_coverage(
+    out: Path, package: str, result: Any, graph: Any, model: Any, coverage: Any = None
+) -> Tuple[List[str], Any]:
     """Write coverage.md / coverage.json; return the lines to show in the summary and the
-    report (the kit README reads it).
-
-    Computed from the FULL model, before any diff filtering, so it describes the whole
-    crawl rather than the delta.
-    """
+    report (the kit README reads it). ``coverage``: the report of the kit's tests, as
+    :func:`~framework.crawler.pipeline.measured_coverage` computes it (default: ``model``'s cases,
+    read off their locators)."""
     from framework.crawler.coverage_report import build_coverage, locator_advice
 
-    coverage = build_coverage(result, graph, model)
+    coverage = build_coverage(result, graph, model) if coverage is None else coverage
     advice = locator_advice(model.toolkit, model.platform.value, result)
     (out / "coverage.md").write_text(coverage.to_markdown(package, advice), encoding="utf-8", newline="\n")
     (out / "coverage.json").write_text(coverage.to_json(), encoding="utf-8", newline="\n")
@@ -543,12 +543,6 @@ def write_kit(
     )
     model.namespace = namespace
 
-    # Coverage artifact — an honest map of what the crawl reached vs what the kit tests
-    # (screens reachable/gated/dead-end/unreachable, element + screen test coverage, gaps).
-    # Computed from the FULL model, before any diff filtering, so it describes the whole crawl.
-    coverage_lines, coverage = _write_coverage(out, package, result, graph, model)
-    report.info.extend(coverage_lines)
-
     # Diff-aware regeneration: compare against a baseline manifest (a prior kit's
     # manifest.json) and write CHANGES.md; with only_changed, keep just the added+changed
     # cases so re-crawling an evolving app yields the delta, not the whole app regenerated.
@@ -591,16 +585,17 @@ def write_kit(
     framework_targets, fm, errors, refused = _emit_targets(
         requested, target_ids, style, result, model, package, out, report, rendered
     )
-    # How many tests each target holds is known only now: coverage.md says that, not the case count.
-    from framework.crawler.coverage_report import locator_advice
-    from framework.crawler.kit_readme import tests_per_target
+    # Coverage artifact — an honest map of what the crawl reached vs what the kit tests (screens
+    # reachable/gated/dead-end/unreachable, element + screen test coverage, gaps), as build_kit
+    # writes it: of the tests the kit holds (after any only-changed filter and the quota), read
+    # screen by screen in a Page-Object kit, with the tests and skipped tests each target holds.
     from framework.crawler.page_kit import target_skips
+    from framework.crawler.pipeline import measured_coverage
 
     skips = target_skips(fm, model.toolkit, framework_targets)  # what the Espresso kit alone skips
-    coverage.tests = tests_per_target(rendered, sorted(framework_targets), fm, len(model.cases), skips)
-    advice = locator_advice(model.toolkit, model.platform.value, result)
-    (out / "coverage.md").write_text(coverage.to_markdown(package, advice), encoding="utf-8", newline="\n")
-    (out / "coverage.json").write_text(coverage.to_json(), encoding="utf-8", newline="\n")
+    coverage = measured_coverage(result, graph, model, fm, rendered, framework_targets, skips)
+    coverage_lines, coverage = _write_coverage(out, package, result, graph, model, coverage)
+    report.info.extend(coverage_lines)
 
     # 4) Optional: a runnable project shell (deps + runner config + README) so the
     # output is `install && test` away from running — a new framework in place.

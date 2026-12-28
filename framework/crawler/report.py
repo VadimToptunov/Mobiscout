@@ -51,6 +51,7 @@ def _elements_json(
         etype, econf, esource = classify(e)
         rows.append(
             {
+                "name": _row_name(e, owned, platform),
                 "class": e.class_name,
                 "resource_id": e.resource_id,
                 "text": e.text,
@@ -74,7 +75,8 @@ def inventory_json(result: CrawlResult, app_package: str = "") -> Dict[str, Any]
 
     Each element row carries ``parent`` / ``scrollable`` / ``enabled`` and each screen its
     ``extra_states``; inventories written before these existed lack them, so a reader
-    should default them (-1 / False / True / [])."""
+    should default them (-1 / False / True / []). ``name`` is how the inventory names the
+    element (:func:`_row_name`)."""
     fps = list(result.screens)
     # One batched model round-trip for every snapshot, extra states included: build_graph
     # only warms the screens' own elements, and a scroll state's rows (unique text) would
@@ -115,12 +117,15 @@ def inventory_json(result: CrawlResult, app_package: str = "") -> Dict[str, Any]
     return {"app_package": app_package, "screen_count": len(screens), "screens": screens, "flows": flows}
 
 
-def _row_name(row: Dict[str, Any], platform: str) -> str:
-    """How the inventory names an element row: what it shows on Android; on iOS its accessibility
-    label, else its identifier — never its XCUI value (a switch's "0", a field's "2000")."""
+def _row_name(e: CrawlElement, owned: List[CrawlElement], platform: str) -> str:
+    """How the inventory names an element: what it shows on Android; on iOS as its page object,
+    the graph and the flows name it (``framework_model._label``) — its accessibility label, else
+    its identifier, never its XCUI value (a switch's "0", the bell's badge "3") —, else its type."""
     if platform == "ios":
-        return str(row["content_desc"] or row["resource_id"] or row["class"])
-    return str(row["text"] or row["content_desc"] or row["resource_id"] or row["class"])
+        from framework.codegen.framework_model import _label  # lazy: framework_model <- to_codegen
+
+        return _label(e, "ios", owned) or e.class_name
+    return e.text or e.content_desc or e.resource_id or e.class_name
 
 
 def inventory_markdown(result: CrawlResult, app_package: str = "", graph: Optional["InteractionGraph"] = None) -> str:
@@ -144,7 +149,7 @@ def inventory_markdown(result: CrawlResult, app_package: str = "", graph: Option
         out.append("| Element | Type | Locator | Tappable |")
         out.append("|---|---|---|---|")
         for e in screen["elements"]:
-            label = _row_name(e, screen["platform"])
+            label = e["name"]
             loc = f"`{e['locator']['strategy']}={e['locator']['value']}`" if e["locator"]["value"] else "—"
             out.append(f"| {label[:40]} | {e['type']} | {loc} | {'✓' if e['clickable'] else ''} |")
         out.append("")

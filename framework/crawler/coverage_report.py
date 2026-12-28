@@ -343,6 +343,10 @@ class CoverageReport:
     # target (``skipped_in``); a flat target holds no skipped test.
     skipped: int = 0
     skipped_in: List[str] = field(default_factory=list)
+    # How many skipped tests each written target holds, as its runner reports them: ``skipped`` in
+    # each Page-Object target, plus those a target alone skips (the Espresso kit's, see
+    # page_kit.target_skips).
+    skipped_tests: Dict[str, int] = field(default_factory=dict)
     # Why the crawl stopped (CrawlResult.stop_reason); None when no crawl produced the result.
     stop_reason: Optional[str] = None
     # The crawl's "not reached, and why" ledger, each line with its screens named and its fix
@@ -454,6 +458,7 @@ class CoverageReport:
             "tests": self.tests,
             "skipped": self.skipped,
             "skipped_in": self.skipped_in,
+            "skipped_tests": self.skipped_tests,
             "screens_total": self.screens_total,
             "screens_with_path": self.screens_with_path,
             "screens_tested": self.screens_tested,
@@ -516,7 +521,7 @@ class CoverageReport:
             f"- Screens: {screens}\n"
             f"- Interactive elements: {elements}\n"
             f"- Targetable elements: {targetable}\n"
-            f"- {_tests_text(self.cases, self.tests, self.skipped, self.skipped_in)}\n"
+            f"- {_tests_text(self.cases, self.tests, self.skipped_tests)}\n"
         )
         gaps = self._gaps_markdown()
         table = self._table_markdown()
@@ -833,12 +838,13 @@ def _screens_phrase(names: List[str]) -> str:
     return f"{', '.join(names[:3])} and {len(names) - 3} more screens"
 
 
-def _ledger_lines(result: CrawlResult, name_of: Dict[str, str]) -> List[Dict[str, object]]:
+def _ledger_lines(result: CrawlResult, name_of: Dict[str, str], page_of: Dict[str, int]) -> List[Dict[str, object]]:
     """The crawl's "not reached" ledger as the reports say it (:func:`_ledger_line`), each line held
     to what the crawl's own record shows. A screen the crawl lost its way back to is never the one
     the app opens on — a restart brings that back —, so controls left there get a line of their own
     (``untried_on_entry``). A control the crawl saw disabled, which a tap it made on that screen led
-    to enabled, did not stay disabled: its line says which tap enabled it (``enabled_untried``)."""
+    to enabled on that same screen (:func:`_enabled_by`; ``page_of``: each screen state's page), did
+    not stay disabled: its line says which tap enabled it (``enabled_untried``)."""
     entry = next(iter(result.screens), None)
     lines = []
     for gap in getattr(result, "not_explored", None) or []:
@@ -848,24 +854,47 @@ def _ledger_lines(result: CrawlResult, name_of: Dict[str, str]) -> List[Dict[str
                 lines.append(_ledger_line(left, name_of))
             lines.append(_ledger_line(replace(gap, where={entry: gap.where[entry]}), name_of, "untried_on_entry"))
             continue
-        by = _enabled_by(gap, result) if gap.reason == "disabled" else ""
+        by = _enabled_by(gap, result, page_of) if gap.reason == "disabled" else ""
         lines.append(_ledger_line(gap, name_of, "enabled_untried" if by else None, by))
     return lines
 
 
-def _enabled_by(gap: NotExplored, result: CrawlResult) -> str:
-    """The control whose tap, on a screen the disabled control ``gap.what`` was on, led to a screen
-    showing that control enabled — Now in Android's "Done", enabled once a topic is followed —, or
-    "" when no tap the crawl recorded did."""
+def _enabled_by(gap: NotExplored, result: CrawlResult, page_of: Dict[str, int]) -> str:
+    """The control whose tap, on a screen the disabled control ``gap.what`` was on, led to that
+    same screen showing the control enabled — Now in Android's "Done", enabled once a topic is
+    followed —, or "" when no tap the crawl recorded did. The same screen: a state of its page
+    (``page_of``), or the screen changed in place (:func:`_changed_in_place`: NIA's "For you" with a
+    topic followed, which the kit names a page of its own). A tap that opened another screen is
+    no proof: the next step of a sign-up has a "Continue" of its own."""
     from framework.crawler.app_crawler import _control_name  # lazy: the crawler names the ledger's controls
 
     for t in result.transitions:
         if getattr(t, "kind", "tap") != "tap" or t[0] not in gap.where:
             continue
         landed = result.screens.get(t[2])
-        if landed is not None and any(e.enabled and _control_name(e) == gap.what for e in landed.elements):
+        if landed is None or not any(e.enabled and _control_name(e) == gap.what for e in landed.elements):
+            continue
+        if page_of.get(t[2]) == page_of.get(t[0]) or _changed_in_place(result.screens[t[0]], landed):
             return _control_name(t[1])
     return ""
+
+
+# The share of a screen's elements that must still be where they were for a tap to have changed it
+# in place rather than opened another screen.
+_IN_PLACE = 0.8
+
+
+def _changed_in_place(before: CrawlScreen, after: CrawlScreen) -> bool:
+    """Whether ``after`` is ``before`` with something on it changed (a topic followed, a box
+    ticked), not another screen: most of its elements (:data:`_IN_PLACE`) are still there, with
+    the same name and type, in the same place."""
+    from framework.crawler.app_crawler import _control_name  # lazy: the crawler names the ledger's controls
+
+    def spots(screen: CrawlScreen) -> Set[Tuple[str, str, Tuple[int, ...]]]:
+        return {(_control_name(e), e.class_name, tuple(e.bounds)) for e in screen.elements}
+
+    was = spots(before)
+    return bool(was) and len(was & spots(after)) >= _IN_PLACE * len(was)
 
 
 def _ledger_line(
@@ -907,23 +936,33 @@ def describe_stop_reason(reason: str, screens: int) -> str:
     return text.format(screens=screens)
 
 
-def _tests_text(cases: int, tests: Dict[str, int], skipped: int = 0, skipped_in: Sequence[str] = ()) -> str:
+def _tests_text(cases: int, tests: Dict[str, int], skipped_tests: Optional[Dict[str, int]] = None) -> str:
     """The test count as the kit holds it: per target once they are written (the same number
-    once when every target holds it), else the generated cases — with the scenarios the
-    Page-Object targets (``skipped_in``) carry as skipped tests, so the runners' own counts add up
-    to what this says. The crawl's own cases, which a Page-Object target assembles into its tests,
-    are no count a runner reports, so they are named only while no target is written."""
+    once when every target holds it), else the generated cases — with the skipped tests each
+    target holds (``skipped_tests``), so each runner's own count adds up to what this says. The
+    crawl's own cases, which a Page-Object target assembles into its tests, are no count a runner
+    reports, so they are named only while no target is written."""
     if not tests:
         return f"Generated cases: **{cases}**"
     if len(set(tests.values())) == 1:
         counts = f"Tests: **{next(iter(tests.values()))}** in each target"
     else:
         counts = "Tests: " + ", ".join(f"**{n}** in `{t}`" for t, n in tests.items())
-    holding = [t for t in tests if t in skipped_in]
-    if skipped and holding:
-        where = "each" if len(holding) == len(tests) else ", ".join(f"`{t}`" for t in holding)
-        counts += f", plus **{skipped}** skipped in {where} (not generated: see `generation-report.md`)"
-    return counts
+    skipped = skipped_text(list(tests), skipped_tests or {}, lambda t: f"`{t}`")
+    return counts + (f", plus {skipped} (not generated: see `generation-report.md`)" if skipped else "")
+
+
+def skipped_text(targets: Sequence[str], skipped_tests: Dict[str, int], name: Any, noun: str = "skipped") -> str:
+    """How many skipped tests the ``targets`` hold (``skipped_tests``): "**2** skipped in each", or
+    per target when they differ ("**5** skipped in `kotlin_espresso`, **2** in `python_pytest`");
+    "" when none holds any. ``name``: how a target is written; ``noun``: what the count is of."""
+    holding = {t: skipped_tests[t] for t in targets if skipped_tests.get(t)}
+    if not holding:
+        return ""
+    if len(holding) == len(targets) and len(set(holding.values())) == 1:
+        return f"**{next(iter(holding.values()))}** {noun} in each"
+    (first, n), *rest = holding.items()
+    return f"**{n}** {noun} in {name(first)}" + "".join(f", **{m}** in {name(t)}" for t, m in rest)
 
 
 def _no_path_clause(no_path: int, by_swipe: int = 0) -> str:
@@ -1129,11 +1168,12 @@ def build_coverage(
 
     name_of = _screen_names(by_fp)
     by_swipe = _by_swipe(result)
+    pages = _pages(result, by_fp)
     screens: List[ScreenCoverage] = []
     # One row per page: its states (a segment picked, a toggle flipped) are one screen to a tester,
     # and a control in several of them is one control, exercised when a test exercises it in any.
     # The page is tested only once a test reaches every one of its states (see :func:`_exercised`).
-    for states in _pages(result, by_fp):
+    for states in pages:
         nodes = [by_fp[fp] for fp in states if fp in by_fp]
         head = nodes[0] if nodes else None
         controls: Dict[tuple, List[bool]] = {}  # per control: (exercised, acted on, targetable)
@@ -1182,5 +1222,5 @@ def build_coverage(
         screens=screens,
         cases=len(model.cases),
         stop_reason=getattr(result, "stop_reason", None),
-        not_explored=_ledger_lines(result, name_of),
+        not_explored=_ledger_lines(result, name_of, {fp: i for i, states in enumerate(pages) for fp in states}),
     )

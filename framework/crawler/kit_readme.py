@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from framework.codegen.launch_args import non_extra_args
-from framework.crawler.coverage_report import NOT_REACHED_HEADING, describe_stop_reason
+from framework.crawler.coverage_report import NOT_REACHED_HEADING, describe_stop_reason, skipped_text
 
 # A target's rendered files: target id -> {kit-relative path under the target: content}.
 Rendered = Dict[str, Dict[str, str]]
@@ -412,17 +412,17 @@ def kit_readme(
     # states the crawl recorded of it.
     if stop:
         found.append(describe_stop_reason(stop, coverage.screens_total))
+    states = len(result.screens)
     if getattr(result, "ended_early", None):
-        found.append(f"Ended early: {result.ended_early}.")
+        found.append(f"Ended early: {ended_early_text(result.ended_early, coverage.screens_total, states)}.")
     found += _restart_lines(getattr(result, "restarts", []))
     for note in getattr(result, "system_alerts", []):
         found.append(f"A system alert came up over the app and the crawl answered it: {note}.")
     mapped = len(result.transitions) if transitions is None else transitions
-    states = len(result.screens)
     recorded = f" ({states} recorded states)" if states != coverage.screens_total else ""
     found.append(f"**{coverage.screens_total}** screen(s){recorded} and **{mapped}** transition(s) mapped.")
     if not tests_elsewhere:  # this platform's cases are merged with the other's: the top README counts them
-        found.append(_tests_line(coverage.cases, targets, tests, coverage.skipped, coverage.skipped_in))
+        found.append(_tests_line(coverage.cases, targets, tests, coverage.skipped_tests, refused))
     found.append(_defects_line(len(defects)))
 
     lines = [
@@ -482,11 +482,13 @@ def cross_platform_readme(
     out: Path,
     credentials: Optional[Dict[str, List[str]]] = None,
     launch_args: Optional[Dict[str, List[str]]] = None,
+    refused: Optional[Dict[str, str]] = None,
 ) -> str:
     """The ``README.md`` of a cross-platform kit: one suite for both platforms, each
     platform's reports (and its own README, with its graph) under ``platforms/<platform>/``.
     ``credentials``: the sign-in variables each target reads (see :func:`kit_credentials`);
-    ``launch_args``: per platform, the launch arguments its crawl started the app with."""
+    ``launch_args``: per platform, the launch arguments its crawl started the app with;
+    ``refused``: the targets not generated for these apps by design, each with why."""
     packages = " + ".join(f"`{s['package']}`" for s in platforms.values())
     found = []
     for platform, summary in platforms.items():
@@ -495,7 +497,7 @@ def cross_platform_readme(
             f"{_platform_label(platform)}: **{summary['screens']}** screens. {why} "
             f"See [`platforms/{platform}/README.md`](platforms/{platform}/README.md).".replace("  ", " ")
         )
-    found.append(_tests_line(cases, targets))
+    found.append(_tests_line(cases, targets, refused=refused))
     found.append(_defects_line(len(defects)))
     lines = [
         f"# Test kit — {packages}",
@@ -524,6 +526,7 @@ def cross_platform_readme(
         credentials=credentials,
         launch_args=launch_args,
         packages={p: s["package"] for p, s in platforms.items()},
+        refused=refused,
     )
     if not_generated:
         lines += [
@@ -546,28 +549,39 @@ def _tests_line(
     cases: int,
     targets: Sequence[str],
     tests: Optional[Dict[str, int]] = None,
-    skipped: int = 0,
-    skipped_in: Sequence[str] = (),
+    skipped_tests: Optional[Dict[str, int]] = None,
+    refused: Optional[Dict[str, str]] = None,
 ) -> str:
     """The headline count of tests and where they are: the number each target holds (``tests``,
-    default ``cases`` each), once when they all hold the same, else per target — with the
-    ``skipped`` tests the Page-Object targets (``skipped_in``) hold besides, so the count adds up to
-    what each runner reports."""
+    default ``cases`` each), once when they all hold the same, else per target — with the skipped
+    tests each target holds besides (``skipped_tests``), so the count adds up to what each runner
+    reports. A kit whose every requested target was not generated, by design (``refused``), holds
+    no test, and says so."""
     if not targets:
+        if refused:
+            return (
+                "**No** tests: " + ", ".join(f"`{t}`" for t in refused) + " not generated, by design "
+                "(see *Run the tests*)."
+            )
         return f"**{cases}** test cases."
     counts = {t: (tests or {}).get(t, cases) for t in targets}
     if len(set(counts.values())) == 1:
         line = f"**{counts[targets[0]]}** test cases, in " + ", ".join(f"[`{t}/`]({t}/)" for t in targets)
     else:
         line = "Test cases: " + ", ".join(f"**{n}** in [`{t}/`]({t}/)" for t, n in counts.items())
-    holding = [t for t in targets if t in skipped_in]
-    if skipped and holding:
-        where = "each" if len(holding) == len(targets) else ", ".join(f"`{t}/`" for t in holding)
-        line += (
-            f", plus **{skipped}** skipped test(s) in {where} for what could not be generated "
-            "(see [`generation-report.md`](generation-report.md))"
-        )
+    skipped = skipped_text(targets, skipped_tests or {}, lambda t: f"`{t}/`", "skipped test(s)")
+    if skipped:
+        line += f", plus {skipped} for what could not be generated (see [`generation-report.md`](generation-report.md))"
     return line + "."
+
+
+def ended_early_text(ended_early: str, screens: int, states: int) -> str:
+    """Why the crawl ended early (``CrawlResult.ended_early``), with its count of screens as every
+    report gives it: the crawler counts the screen states it recorded ("after 14 screen(s)"), the
+    reports logical screens (pages), so "after 12 screen(s) (14 recorded states)"."""
+    if screens == states:
+        return ended_early
+    return ended_early.replace(f"after {states} screen(s)", f"after {screens} screen(s) ({states} recorded states)")
 
 
 # A restart note (CrawlResult.restarts) with the step it was made at: "restarted the app at step 40 ...".

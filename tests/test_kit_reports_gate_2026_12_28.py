@@ -435,3 +435,150 @@ def test_the_readme_says_each_restart_reason_once(tmp_path):
         "which no tab leads to." in readme
     ), readme
     assert readme.count("before tapping Card") == 1 and "could not be dismissed (2 times)." in readme, readme
+
+
+# ---- Review of the fixes above ---------------------------------------------------------------------------
+
+
+def test_a_tap_that_opened_another_page_did_not_enable_its_control():
+    """NIA-15's fix held to its own record: a tap that opened another page — the sign-up step, with
+    an enabled "Continue" of its own — is no tap that enabled the sign-in's "Continue"."""
+    title, field = "android.widget.TextView", "android.widget.EditText"
+    sign_in = [_el("t", "Sign in", clickable=False, cls=title), _el("email", y=100, cls=field)]
+    sign_in += [_el("cont", "Continue", y=200, enabled=False), _el("create", "Create account", y=300)]
+    sign_up = [_el("t2", "Create your account", clickable=False, cls=title), _el("cont2", "Continue", y=200)]
+    result = CrawlResult(stop_reason="explored_with_gaps")
+    result.screens = {
+        "signin": CrawlScreen("signin", sign_in, platform="android"),
+        "signup": CrawlScreen("signup", sign_up, platform="android"),
+    }
+    result.transitions = [Transition("signin", sign_in[3], "signup")]
+    result.note_gap("disabled", "Continue", "signin")
+    graph = build_graph(result, PKG)
+    assert len({n.page for n in graph.nodes}) == 2, "two pages, not two states of one"
+    [line] = build_coverage(result, graph, build_test_model(result, PKG)).not_explored
+    assert line["reason"] == "disabled" and "stayed disabled" in line["text"], line
+    assert "Create account" not in line["text"] + line["fix"], line
+
+
+def test_a_kit_whose_only_target_was_refused_counts_no_test(tmp_path):
+    """NIA-16's fix: the Espresso kit alone, refused for a Compose app, holds no test — the README
+    says so, not the crawl's case count beside "Not generated, by design"."""
+    from tests.codegen.test_espresso_compose import _compose_result
+
+    summary = build_kit(
+        _compose_result(), {"package": "com.x", "output": str(tmp_path), "targets": ["kotlin_espresso"]}
+    )
+    assert summary["cases"] and summary["tests"] == {} and list(summary["refused"]) == ["kotlin_espresso"]
+    readme = _read(tmp_path, "README.md")
+    assert "- **No** tests: `kotlin_espresso` not generated, by design" in readme, readme
+    assert f"**{summary['cases']}** test cases" not in readme, readme
+
+
+def test_a_cross_platform_kit_says_a_refused_target_was_refused_not_failed(tmp_path, monkeypatch):
+    """NIA-16's fix in the cross-platform kit: the .NET kit refuses a Flutter app (TargetRefused),
+    which is by design — no GENERATION_ERROR.md, no "please report it", not counted in errors."""
+    from framework.codegen.ir import unsupported_flutter
+    from framework.crawler import page_kit
+    from framework.crawler.pipeline import build_cross_platform_kit
+    from tests.test_cross_platform_kit import _results
+
+    real = page_kit.cross_platform_renderer
+
+    def renderer(target):
+        if target != "csharp_nunit":
+            return real(target)
+
+        def refuse(fm):
+            raise unsupported_flutter("The .NET (C#) kit")
+
+        return refuse
+
+    monkeypatch.setattr(page_kit, "cross_platform_renderer", renderer)
+    summary = build_cross_platform_kit(_results(), str(tmp_path), ["python_pytest", "csharp_nunit"])
+    assert summary["errors"] == {} and "Flutter" in summary["refused"]["csharp_nunit"], summary
+    assert summary["targets"] == ["python_pytest"]
+    assert [p.name for p in (tmp_path / "csharp_nunit").iterdir()] == ["NOT_GENERATED.md"]
+    report = _read(tmp_path, "generation-report.md")
+    assert "not generated, by design" in report and "Targets that failed" not in report, report
+    readme = _read(tmp_path, "README.md")
+    assert "Not generated, by design" in readme and "GENERATION_ERROR" not in readme, readme
+
+
+def test_the_readme_counts_the_skipped_tests_each_runner_reports(tmp_path):
+    """The Espresso kit holds the scenarios the kit could not build as @Ignore'd tests, and also
+    those only it cannot run: its runner reports both as skipped, pytest's only the first."""
+    from tests.codegen.test_espresso_flutter_gate_2026_12_27 import _kit as _espresso_kit
+    from tests.codegen.test_espresso_flutter_gate_2026_12_27 import _sources, _with_bare_ids
+
+    summary, out = _espresso_kit(tmp_path, _with_bare_ids(used=True), targets=["kotlin_espresso", "python_pytest"])
+    espresso = "\n".join(text for path, text in _sources(out / "kotlin_espresso").items() if "/tests/" in path)
+    pytest_tests = "\n".join(p.read_text(encoding="utf-8") for p in (out / "python_pytest").rglob("test_*.py"))
+    ignored, marked = espresso.count("@Ignore("), pytest_tests.count("pytest.mark.skip")
+    assert ignored > marked == summary["not_generated"] > 0, (ignored, marked)
+    cov = json.loads((out / "coverage.json").read_text(encoding="utf-8"))
+    assert cov["skipped_tests"] == {"kotlin_espresso": ignored, "python_pytest": marked}, cov["skipped_tests"]
+    readme = (out / "README.md").read_text(encoding="utf-8")
+    assert f"plus **{ignored}** skipped test(s) in `kotlin_espresso/`, **{marked}** in `python_pytest/`" in readme
+    coverage_md = (out / "coverage.md").read_text(encoding="utf-8")
+    assert f"plus **{ignored}** skipped in `kotlin_espresso`, **{marked}** in `python_pytest`" in coverage_md
+
+
+def test_ios_inventory_rows_and_crawl_notes_name_a_control_by_its_label_never_its_value():
+    """IOS-TAB-NAMED-BY-VALUE, the rest of it: the inventory row of the bell, and the crawler's own
+    notes and ledger ("restarted the app before tapping 1"), name it as the page object does."""
+    from framework.crawler.app_crawler import _control_name
+
+    result = _ios_bank()
+    inventory = inventory_markdown(result, "", graph=build_graph(result, ""))
+    home = inventory[inventory.index("## Home") :].split("\n## ", 1)[0]
+    assert "| home.notificationsBell | button | `accessibility_id=home.notificationsBell` |" in home, home
+    assert "| 3 |" not in home and "| 1 |" not in home, home
+    tapped = [t[1] for t in result.transitions]
+    assert [_control_name(e) for e in tapped] == ["Home", "home.notificationsBell", "Card"]
+
+
+def test_an_early_end_counts_the_screens_as_the_readme_does(tmp_path):
+    """AP-22's one count, also on a partial run: the crawler counts the states it recorded ("after
+    4 screen(s)"), the kit logical screens — so the early end says both, as the count below it."""
+    result = _bank()  # Markets recorded in two states: 3 screens, 4 recorded states
+    result.stop_reason = "device_error"
+    result.ended_early = "device error after 4 screen(s): adb offline"
+    summary, _ = _kit(result, tmp_path, package=_BANK)
+    assert (summary["screens"], summary["screen_states"]) == (3, 4), summary
+    early = "device error after 3 screen(s) (4 recorded states): adb offline"
+    assert summary["ended_early"] == early, summary["ended_early"]
+    readme = _read(tmp_path, "README.md")
+    assert f"Ended early: {early}." in readme and "**3** screen(s) (4 recorded states)" in readme, readme
+    assert "after 4 screen(s)" not in readme, readme
+
+
+def test_the_cli_kit_measures_coverage_as_the_ide_kit_does(tmp_path):
+    """The CLI kit (write_kit) reads coverage off the tests it holds, as build_kit does — screen by
+    screen in a Page-Object kit, each target's own skips named, its skipped tests counted —, not
+    off the flat cases' locators."""
+    from framework.cli.crawl_service import write_kit
+    from tests.codegen.test_espresso_flutter_gate_2026_12_27 import _ACTIVITY, _NAMESPACE
+    from tests.codegen.test_espresso_flutter_gate_2026_12_27 import _PKG as _POD
+    from tests.codegen.test_espresso_flutter_gate_2026_12_27 import _kit as _espresso_kit
+    from tests.codegen.test_espresso_flutter_gate_2026_12_27 import _with_bare_ids
+
+    _, ide = _espresso_kit(
+        tmp_path / "ide", _with_bare_ids(used=True), targets=["kotlin_espresso", "python_pytest"], namespace=_NAMESPACE
+    )
+    write_kit(
+        result=_with_bare_ids(used=True),
+        output=str(tmp_path / "cli"),
+        package=_POD,
+        targets="kotlin_espresso,python_pytest",
+        style="pom",
+        scaffold=False,
+        server="http://localhost:4723",
+        app_activity=_ACTIVITY,
+        launch_args=(),
+        namespace=_NAMESPACE,
+    )
+    keys = ("tests", "skipped_tests", "screens_tested", "screens_tested_in", "elements_covered", "screens")
+    cli, built = (json.loads((d / "coverage.json").read_text(encoding="utf-8")) for d in (tmp_path / "cli", ide))
+    assert {k: cli[k] for k in keys} == {k: built[k] for k in keys}
+    assert cli["skipped_tests"]["kotlin_espresso"] > 0 and cli["screens_tested_in"], cli
