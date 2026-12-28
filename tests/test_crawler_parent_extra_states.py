@@ -61,10 +61,12 @@ IOS_NESTED = (
     "</AppiumAUT>"
 )
 
-# Recorded with the parser as it was before ``parent`` / ``extra_states`` existed.
+# Recorded with the parser as it was before ``parent`` / ``extra_states`` existed. The iOS one was
+# re-recorded when the fingerprint stopped keying the Application node, which XCUITest reports in
+# one dump and not the next (parse._IOS_HOSTS); parent links and extra states still leave it alone.
 PINNED_FINGERPRINTS = {
     ANDROID_NESTED: "27bfe9e37d010a6ed15703f32dd8bee7",
-    IOS_NESTED: "6cd6b04a4b386f0af807dd42706eca5f",
+    IOS_NESTED: "df268bce5d3b3bc74f6d5c7ebcc8d33b",
 }
 
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 import xml.etree.ElementTree as ET
 from collections import Counter
 from typing import Dict, List, Optional, Set, Tuple
@@ -306,8 +307,11 @@ def _tag_keyboard(elements: List[CrawlElement]) -> None:
 
 def _stable_text(text: str) -> str:
     """``text`` without what changes while the screen stays the same: digits (counts, prices,
-    "3 likes") and a time relative to now ("Updated Just Now" / "Updated 11 minutes ago")."""
-    return re.sub(r"\d+", "", RELATIVE_TIME.sub("<time>", text))
+    "3 likes"), the currency an amount is in ("Balance €4,820.55" / "Balance $4,820.55": the
+    currency picked is the screen's state) and a time relative to now ("Updated Just Now" /
+    "Updated 11 minutes ago")."""
+    text = "".join(ch for ch in RELATIVE_TIME.sub("<time>", text) if unicodedata.category(ch) != "Sc")
+    return re.sub(r"\d+", "", text)
 
 
 def _ios_key(e: CrawlElement, in_tab_bar: bool) -> str:
@@ -324,6 +328,11 @@ def _ios_key(e: CrawlElement, in_tab_bar: bool) -> str:
     label, ident = e.content_desc.strip(), e.resource_id.strip()
     if ident and ident != label and not in_tab_bar:
         return ident
+    if e.class_name == "Cell":
+        # A list row's label is its texts joined into one line, with the row's state in front
+        # ("Unread, Manton Reece, …" / "Manton Reece, …"): the texts are keyed as the row's own
+        # StaticTexts, so the state alone would fork the list into another screen.
+        return ""
     return _stable_text(label or ident)
 
 
@@ -336,6 +345,72 @@ def _tab_bar_items(elements: List[CrawlElement]) -> Set[int]:
         if 0 <= parent < i and (elements[parent].class_name == "TabBar" or parent in inside):
             inside.add(i)
     return inside
+
+
+# XCUITest's scroll indicator: its page count follows how long the content is ("1 page" with the
+# keyboard down, "2 pages" with it up), and it is only reported while it shows.
+_SCROLL_INDICATOR = re.compile(r"^(?:Vertical|Horizontal) scroll bar, \d+ pages?$")
+# iOS nodes that hold a screen rather than show it. XCUITest reports them by the moment: a second
+# Window while the keyboard is up, the Application node in one dump and not the next, the
+# NavigationBar left out of a dump while a sheet settles. What sits in them (its title, its
+# buttons) is keyed on its own.
+_IOS_HOSTS = {"Application", "Window", "NavigationBar"}
+# A busy indicator: a spinner, or what a screen shows in its place ("Loading for you…").
+_BUSY_CLASSES = {"android.widget.ProgressBar", "ActivityIndicator"}
+_LOADING = re.compile(r"^loading\b", re.IGNORECASE)
+
+
+def _momentary(e: CrawlElement, ios: bool) -> bool:
+    """Whether an element is the moment the screen was read in rather than the screen: the iOS
+    software keyboard (a field was focused), a host node (see :data:`_IOS_HOSTS`), a scroll
+    indicator, or a busy indicator (the screen was still loading)."""
+    label = (e.content_desc or e.text).strip()
+    if ios and (e.package == IOS_KEYBOARD or e.class_name in _IOS_HOSTS):
+        return True
+    if e.class_name in _BUSY_CLASSES or (not e.clickable and _LOADING.match(label)):
+        return True
+    return bool(_SCROLL_INDICATOR.match(label))
+
+
+def _beneath_top_root(elements: List[CrawlElement]) -> Set[int]:
+    """The indices of the screen beneath, when the dump still holds it: a Compose or JS-stack
+    navigator keeps the previous destination in the tree (``markets.root``, clipped, under
+    ``asset.root``), so one screen pushed from two places read as two. Of the screen roots
+    (``to_codegen._screen_root``) the last in document order is on top; every other root-like
+    element that is not one of its ancestors (a shell holding every screen) nor shares its id (a
+    pager's pages), and everything inside it, is the screen beneath."""
+    from framework.crawler.to_codegen import _root_like, _screen_root  # lazy: to_codegen loads the crawler
+
+    top = _screen_root(elements)
+    if top is None:
+        return set()
+    top_index = next(i for i, e in enumerate(elements) if e is top)
+    ancestors: Set[int] = set()
+    parent = top.parent
+    while parent >= 0:
+        ancestors.add(parent)
+        parent = elements[parent].parent
+    beneath: Set[int] = set()
+    for i, e in enumerate(elements):  # parents precede their children
+        if e.parent in beneath or (
+            i != top_index
+            and i not in ancestors
+            and _root_like(e)
+            and e.resource_id != top.resource_id
+            and not _inside(top_index, i, elements)
+        ):
+            beneath.add(i)
+    return beneath
+
+
+def _inside(ancestor: int, i: int, elements: List[CrawlElement]) -> bool:
+    """Whether element ``i`` sits inside element ``ancestor`` (by ``parent`` links)."""
+    parent = elements[i].parent
+    while parent >= 0:
+        if parent == ancestor:
+            return True
+        parent = elements[parent].parent
+    return False
 
 
 def _fp_token(e: CrawlElement, ios: bool = False, in_tab_bar: bool = False) -> str:
@@ -364,7 +439,10 @@ def _fingerprint(elements: List[CrawlElement], ios: bool = False) -> str:
     # control stays distinct while any repeated run collapses. Growth-to-load is
     # detected separately via _content_count, so clamping here doesn't blind that.
     tab_bar = _tab_bar_items(elements) if ios else set()
-    counts = Counter(_fp_token(e, ios, i in tab_bar) for i, e in enumerate(elements))
+    beneath = _beneath_top_root(elements)
+    counts = Counter(
+        _fp_token(e, ios, i in tab_bar) for i, e in enumerate(elements) if i not in beneath and not _momentary(e, ios)
+    )
     sig = "|".join(f"{tok}#{min(n, 2)}" for tok, n in sorted(counts.items()))
     return hashlib.md5(sig.encode()).hexdigest() if elements else ""
 

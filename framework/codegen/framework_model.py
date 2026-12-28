@@ -427,6 +427,13 @@ def _page_title(result: CrawlResult, app_package: str, fp: str, chrome: Chrome) 
     return _screen_title([e for e in owned if id(e) not in listed], chrome)
 
 
+def _analyze(result: CrawlResult, app_package: str) -> ScreenAnalysis:
+    """The crawl's logical screens (:func:`screen_union.analyze`), two unanchored states sharing a
+    title read as their pages are titled (:func:`_page_title`): never from a list's data, so a
+    search showing results is not titled by the first of them."""
+    return analyze(result, app_package, title_of=lambda fp, chrome: _page_title(result, app_package, fp, chrome))
+
+
 def _page_groups(result: CrawlResult, app_package: str, analysis: ScreenAnalysis, chrome: Chrome) -> List[List[str]]:
     """The screen states each page holds, in crawl order: a group of :func:`screen_union.analyze`
     each, but the details a list's items open (:func:`_item_root`: AAPL's, NVDA's, BTC's, each
@@ -456,7 +463,7 @@ def _page_names(
     after the first of them the crawl recorded. A state the reports list apart (the inventory, the
     flows) is named as a state of that page, "Markets (state 2)"; its page's name ("Markets") is
     what the graph and the coverage report group the states under."""
-    analysis = analysis or analyze(result, app_package)
+    analysis = analysis or _analyze(result, app_package)
     order = list(result.screens)
     names: Dict[str, Tuple[str, str, str, str]] = {}
     stems: List[str] = []
@@ -1209,7 +1216,7 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
     chrome = _chrome(result, app_package)  # what most screens share names none of them
     # Grouped with analyze's own chrome (read in a fixed order), so the pages do not depend on
     # the order the crawl met its screens in, and are the groups its tests pin.
-    analysis = analyze(result, app_package)
+    analysis = _analyze(result, app_package)
     names = _page_names(result, app_package, chrome, analysis)
     persistent = persistent_chrome(result, app_package, chrome)
     # Per page: the states each of its elements was found on, so its identity is one every state shows.
