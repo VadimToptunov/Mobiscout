@@ -6,7 +6,8 @@
  *
  * WebdriverIO mobile spec (Mocha). Requires an Appium session configured in
  * wdio.conf.js with platformName 'Android', automationName 'UiAutomator2',
- * 'appium:appPackage' = com.example.app.
+ * 'appium:appPackage' = com.example.app and 'appium:autoGrantPermissions' = true
+ * (with noReset off, the session clears the app's data and that revokes its permissions).
  */
 
 const APP_PACKAGE = 'com.example.app';
@@ -170,6 +171,13 @@ async function resetApp() {
         await driver.execute('mobile: clearApp', { appId: APP_PACKAGE });
     } catch (e) {
         // clearApp isn't supported by every driver/version — tolerate and rely on relaunch.
+    }
+    try {
+        // Clearing revoked the app's runtime permissions: grant them again before it starts, or a
+        // permission dialog (Android 13+ asks to post notifications) covers it.
+        await driver.execute('mobile: changePermissions', { permissions: 'all', action: 'grant', appPackage: APP_PACKAGE });
+    } catch (e) {
+        // a driver without it: the test runs as before
     }
     await driver.activateApp(APP_PACKAGE);
 }

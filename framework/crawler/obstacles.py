@@ -24,7 +24,72 @@ from __future__ import annotations
 
 from typing import Any, Callable, Iterable, Optional
 
+from framework.crawler.form_values import _label_has_token
 from framework.crawler.models import CrawlElement, CrawlScreen
+
+# --- blocking system dialogs (an ANR "isn't responding", a runtime permission, a system prompt):
+# a button that keeps the app alive and lets the crawl go on.
+
+# Labels safe to tap WITHOUT leaving the app, best first. "Close app" / "Don't allow" / "Deny"
+# would kill or block it, so they're out.
+SAFE_DIALOG_LABELS = ("wait", "allow", "while using", "only this time", "ok", "continue", "got it")
+# ...but never a *negated* affirmative: "Don't allow"/"Disallow" contain "allow", and tapping them
+# denies the permission or blocks the app. A safe-label match that also reads as one of these is
+# skipped (the substring match alone can't tell them apart, which is exactly how the deny button
+# used to get tapped).
+UNSAFE_DIALOG_LABELS = ("don't", "dont", "do not", "disallow", "deny", "not now", "no thanks")
+
+
+def dialog_button_rank(label: str) -> Optional[int]:
+    """Where a blocking dialog's button stands in SAFE_DIALOG_LABELS (lower is better), or None
+    when the crawl must not tap it. Whole-word match, not substring: a bare `in` fired "ok" on
+    "Book"/"Cookies"/"Unlock" and "allow" on "Allowance". Typographic apostrophes ("Don’t allow",
+    as iOS and most localised apps write it) read as the ASCII ones the unsafe list spells."""
+    label = label.strip().lower().replace("\u2019", "'")
+    ranks = [i for i, k in enumerate(SAFE_DIALOG_LABELS) if _label_has_token(k, label)]
+    if not label or not ranks or any(_label_has_token(n, label) for n in UNSAFE_DIALOG_LABELS):
+        return None
+    return min(ranks)
+
+
+def safe_dialog_button(labels: Iterable[str]) -> Optional[str]:
+    """The button of a blocking dialog the crawl taps to go on — the best-ranked safe label, the
+    shortest on a tie — or None when it may tap none of them."""
+    ranked = [(rank, len(label), label) for label in labels if (rank := dialog_button_rank(label)) is not None]
+    return min(ranked)[2] if ranked else None
+
+
+# App Tracking Transparency's decline ("Ask App Not to Track"). Its other button, "Allow", is what
+# the permission policy would pick, but tracking is consent, and the crawl declines consent
+# (privacy-first, as for a cookie banner below).
+_TRACKING_DECLINE = "not to track"
+
+
+def system_alert_button(labels: Iterable[str]) -> Optional[str]:
+    """The button of a system alert (SpringBoard's, which the page source does not show) the crawl
+    taps to go on, by the policy it already applies on screen:
+
+    * tracking consent is declined ("Ask App Not to Track"), as a consent banner is;
+    * a permission is granted (safe_dialog_button): the crawl needs the app usable;
+    * a prompt with nothing to grant ("Save Password?", "Sign in to Apple Account", a review
+      prompt) is dismissed with its "Not Now" (_NAG_DISMISS), as an in-app nag is.
+
+    None when none of its buttons is one of these: "Settings" leaves the app."""
+    labels = [label.strip() for label in labels]
+    lowered = [label.lower().replace("\u2019", "'") for label in labels]
+    for label, low in zip(labels, lowered):
+        if _TRACKING_DECLINE in low:
+            return label
+    grant = safe_dialog_button(labels)
+    if grant is not None:
+        return grant
+    dismiss = [
+        (len(label), label)
+        for label, low in zip(labels, lowered)
+        if any(_label_has_token(t, low) for t in _NAG_DISMISS)
+    ]
+    return min(dismiss)[1] if dismiss else None
+
 
 # --- non-terminal obstacles: signal words on the screen + a safe control to tap.
 

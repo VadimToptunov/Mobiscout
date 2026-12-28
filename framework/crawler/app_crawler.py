@@ -24,7 +24,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Deque, Dict, Iterable, List, Optional, Tuple
 
-from framework.crawler.errors import CrawlerDriverError
+from framework.crawler.errors import CrawlerDriverError, SystemAlertError
 from framework.crawler.form_values import (
     _CONTEXT_FINANCIAL_LABELS,
     _FINANCIAL_LABELS,
@@ -47,7 +47,7 @@ from framework.crawler.models import (
     is_generic_error,
     outranks,
 )
-from framework.crawler.obstacles import clear_obstacle, error_retry, terminal_obstacle
+from framework.crawler.obstacles import clear_obstacle, dialog_button_rank, error_retry, terminal_obstacle
 from framework.crawler.parse import parse_screen
 from framework.utils.logger import get_logger
 
@@ -301,6 +301,9 @@ class AppCrawler:
         # (screen, control) taps already made again after a session lock came up in their
         # place (see _record_tap): each gets one retry.
         self._relock_retried: set = set()
+        # (screen, control) taps already made again because a system alert answered on the read
+        # after them may have swallowed them (see _swallowed_by_alert): each gets one retry.
+        self._alert_retried: set = set()
 
     def _note_screen(self, result: CrawlResult, fingerprint: str) -> None:
         """Tag a just-recorded screen as behind-auth if a gate has been passed."""
@@ -448,15 +451,18 @@ class AppCrawler:
     def _on_app(self) -> bool:
         return self.driver.current_package() == self.app_package
 
-    # Labels safe to tap to clear a blocking system dialog (an ANR "isn't
-    # responding", a runtime permission, a system prompt) WITHOUT leaving the app.
-    # "Close app" / "Don't allow" / "Deny" would kill or block it, so they're out.
-    _SAFE_DIALOG_LABELS = ("wait", "allow", "while using", "only this time", "ok", "continue", "got it")
-    # ...but never a *negated* affirmative: "Don't allow"/"Disallow" contain "allow",
-    # and tapping them denies the permission or blocks the app. A safe-label match that
-    # also reads as one of these is skipped (the substring match alone can't tell them
-    # apart, which is exactly how the deny button used to get tapped).
-    _UNSAFE_DIALOG_LABELS = ("don't", "dont", "do not", "disallow", "deny", "not now", "no thanks")
+    def _alerts_answered(self) -> int:
+        """How many system alerts the driver has answered so far (IOSCrawlerDriver answers the ones
+        its page source cannot show); 0 for a driver that answers none."""
+        return int(getattr(self.driver, "alerts_answered", 0))
+
+    def _swallowed_by_alert(self, alerts_before: int, before_fp: str, after: CrawlScreen) -> bool:
+        """Whether a tap made with ``alerts_before`` alerts answered, on ``before_fp``, may have
+        landed on a system alert instead of the app. The alert came up after the read the tap was
+        planned on (a permission asked for a beat after launch, or after a fetch) and was answered
+        on the read after it; when that read still shows ``before_fp``, the tap went nowhere
+        because of the alert, not because the control leads nowhere."""
+        return self._alerts_answered() != alerts_before and after.fingerprint == before_fp
 
     # What the system shows when an app crashes, and the home screens a crash drops you on.
     # A tap that opens the browser or a share sheet leaves the app too — but lands in
@@ -501,24 +507,18 @@ class AppCrawler:
             return False
         safe: List[Tuple[bool, int, int, CrawlElement]] = []
         for element in screen.elements:
-            # Typographic apostrophes ("Don’t allow", as iOS and most localised apps write
-            # it) must read as the ASCII ones the unsafe list spells.
-            label = (element.text or element.content_desc or "").strip().lower().replace("\u2019", "'")
-            # Whole-word match, not substring: a bare `in` fired "ok" on "Book"/"Cookies"/
-            # "Unlock" and "allow" on "Allowance", tapping an ordinary control while thinking
-            # it dismissed a system dialog. _label_has_token is the same word-boundary check
-            # _blocked already uses.
-            ranks = [i for i, k in enumerate(self._SAFE_DIALOG_LABELS) if _label_has_token(k, label)]
-            if not (label and element.bounds and ranks):
+            # The crawl's dialog policy (obstacles.SAFE_DIALOG_LABELS): None for "Don't allow" /
+            # "Deny", which match "allow" but must not be tapped, and for an ordinary control.
+            label = (element.text or element.content_desc or "").strip()
+            rank = dialog_button_rank(label)
+            if rank is None or not element.bounds:
                 continue
-            if any(_label_has_token(n, label) for n in self._UNSAFE_DIALOG_LABELS):
-                continue  # "Don't allow"/"Deny" — matches "allow" but must not be tapped
-            safe.append((not element.clickable, min(ranks), len(label), element))
+            safe.append((not element.clickable, rank, len(label), element))
         if not safe:
             return False
         # The dialog's button, not its message: "Allow Example to send you notifications?"
         # contains "allow" too. A clickable control beats static text, then the label's place
-        # in _SAFE_DIALOG_LABELS ("While using the app" over "Only this time", whose one-time
+        # in SAFE_DIALOG_LABELS ("While using the app" over "Only this time", whose one-time
         # grant comes back after every relaunch), then the shortest label.
         safe.sort(key=lambda t: t[:3])
         self.driver.tap(*safe[0][3].center)
@@ -854,6 +854,13 @@ class AppCrawler:
             self._deadline = time.monotonic() + self.max_seconds
         try:
             self._explore(result)
+        except SystemAlertError as exc:
+            # Not a device failure: the app is behind an alert the crawl may not answer, and every
+            # tap from here would land on the alert. What it mapped before stays; the ledger says
+            # what holds the rest.
+            logger.warning("crawl ended after %d screen(s): %s", len(result.screens), exc)
+            result.ended_early = f"{exc}, after {len(result.screens)} screen(s)"
+            result.note_gap("system_alert", exc.title)
         except CrawlerDriverError as exc:
             # Expected transient (a wedged round-trip, a command the device rejected):
             # keep the partial map — but never silently. A crawl that ended on a
@@ -883,6 +890,7 @@ class AppCrawler:
         # reads "explored" only when it left nothing behind.
         _stopped(result, "explored_with_gaps" if result.not_explored else "explored")
         result.auth_sequence = list(self._fired_waypoints)  # gates in the order passed, for codegen
+        result.system_alerts = list(getattr(self.driver, "system_alerts", []))
         return result
 
     def _explore(self, result: CrawlResult) -> None:
@@ -1230,22 +1238,31 @@ class AppCrawler:
         tap opened (None when it left the app, or a gate kept coming up instead).
 
         A gate in place of a section that shows the bar is a session that locked while the
-        crawl was busy, not where the tab leads: it is passed and the tab tapped again."""
+        crawl was busy, not where the tab leads: it is passed and the tab tapped again. So is a
+        tap a system alert took (see :meth:`_swallowed_by_alert`)."""
         target: Optional[CrawlElement] = None
-        for _ in range(self._TAB_TRIES):
+        tries = 0
+        while tries < self._TAB_TRIES:
             here = self._stand_on_start(result, here, home, home_tab)
             target = self._on_screen(here, tab)
             if target is None:
                 return here, None, None
+            alerts = self._alerts_answered()
             self.driver.tap(*target.center)
             result.steps += 1
             if not self._on_app():
                 self._recover()
                 return here, target, None
             section = self._settled_screen()
+            retry = (here.fingerprint, self._element_key(tab))
+            if self._swallowed_by_alert(alerts, here.fingerprint, section) and retry not in self._alert_retried:
+                self._alert_retried.add(retry)  # the alert took the tap: make it again
+                here = section
+                continue
             if self._shows_bar(section) or not self._pass_gates(section):
                 return here, target, section
             here = self._settled_screen()
+            tries += 1
         result.note_gap("gate_over_tab", _control_name(tab), home.fingerprint)
         return here, target, None
 
@@ -1796,6 +1813,7 @@ class AppCrawler:
                 continue
 
             x, y = element.center
+            alerts = self._alerts_answered()
             self.driver.tap(x, y)
             result.steps += 1
 
@@ -1820,6 +1838,13 @@ class AppCrawler:
                 result.note_gap("unreadable_screen", _control_name(element), current_fp)
                 continue
             self._relaunched = False  # the crawl stands on a screen it has just read
+
+            retry = (current_fp, self._element_key(element))
+            if self._swallowed_by_alert(alerts, current_fp, new_screen) and retry not in self._alert_retried:
+                # Not a self-loop: the alert took the tap. Make it again, now that it is answered.
+                self._alert_retried.add(retry)
+                todo.appendleft(element)
+                continue
 
             if new_screen.fingerprint != current_fp:
                 # Navigated somewhere new — give async-loaded content a second look

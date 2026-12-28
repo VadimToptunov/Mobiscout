@@ -14,10 +14,16 @@ The app model is the one tests/support/kit_fake_conftest.py reads::
                                                     # reference"; a re-find gets a fresh one
      "back_works": bool,
      "launch": {"caps": {name: value}, "script": "mobile: ...", "params": {key: value}},
-     "gate": int}  # an app that needs launch arguments: it opens on screen `gate` unless the new
+     "gate": int,  # an app that needs launch arguments: it opens on screen `gate` unless the new
                    # session asked for `caps` ("appium:" optional) and each relaunch of the
                    # stopped app is `script` with `params` — activateApp is a relaunch without
                    # them. Each relaunch is recorded in ``server.launches`` as {"how", "ok"}.
+     "asks_permission": bool}  # the app asks for a runtime permission each time it starts and,
+                   # unless it was granted before, the system's dialog covers it: nothing of the
+                   # app is found. Stopping the app does not take the dialog down, nor does a grant
+                   # made while it is up (the fake assumes the pessimistic case). The session
+                   # starts the app unless `appium:autoLaunch` is false; `mobile: changePermissions`
+                   # grants, `mobile: clearApp` revokes (as kit_fake_conftest models it).
 
 ``by`` is the W3C/Appium ``using`` string ("id", "accessibility id", "xpath", "class name",
 "-android uiautomator", ...), so a kit in any language resolves the same locators.
@@ -63,19 +69,31 @@ class _App:
         self.back_works = model.get("back_works", True)
         self.start = model.get("start", 0)
         self.current: int = self.start
-        self.running = True
         self.history: List[int] = []
         self.typed: Dict[Tuple[str, str], str] = {}
         self.stale_once = {tuple(loc) for loc in model.get("stale_once", [])}
         self.needs = model.get("launch")
         self.gate = model.get("gate", self.start)
+        given = {k.replace("appium:", "", 1): v for k, v in (caps or {}).items()}
         if self.needs:
-            given = {k.replace("appium:", "", 1): v for k, v in (caps or {}).items()}
             if any(given.get(k.replace("appium:", "", 1)) != v for k, v in self.needs["caps"].items()):
                 self.current = self.gate
+        self.asks = bool(model.get("asks_permission"))
+        self.dialog = False  # the system's permission dialog is over the app
+        # noReset off: the driver clears the app's data first, and grants only with autoGrantPermissions.
+        self.granted = given.get("noReset") is not True and bool(given.get("autoGrantPermissions"))
+        self.running = given.get("autoLaunch", True) is not False  # the session starts the app
+        if self.running:
+            self.started()
+
+    def started(self) -> None:
+        """The app has just started: it asks for its permission, and unless that was granted
+        before, the system's dialog comes up over it."""
+        if self.asks and not self.granted:
+            self.dialog = True
 
     def present(self, by: str, value: str) -> bool:
-        return self.running and (by, value) in self.screens[self.current]
+        return self.running and not self.dialog and (by, value) in self.screens[self.current]
 
     def valid_input(self) -> bool:
         """A validating form: a submit only advances when what was typed is plausible."""
@@ -108,6 +126,8 @@ class _App:
             self.typed.clear()
 
     def launch(self) -> None:
+        if not self.running:
+            self.started()
         self.current, self.running, self.history = self.start, True, []
         self.typed.clear()
 
@@ -140,6 +160,8 @@ class FakeAppiumServer:
         self.unknown: List[str] = []
         self.session_requests: List[Dict[str, Any]] = []  # each new-session request's capabilities
         self.launches: List[Dict[str, Any]] = []  # each relaunch of an app that needs launch arguments
+        self.permission_grants: List[Dict[str, Any]] = []  # each `mobile: changePermissions` request
+        self.settings: List[Dict[str, Any]] = []  # each settings update (`/appium/settings`)
         self.elements: Dict[str, Tuple[str, str]] = {}
         self._ids = itertools.count(1)
         self._lock = threading.Lock()
@@ -205,6 +227,8 @@ class FakeAppiumServer:
             self._activate(app, "activateApp", {})
             return None
         if rest == "/appium/settings":
+            if method == "POST":
+                self.settings.append(body.get("settings", {}))
             return {}
         if rest == "/back":
             app.back()
@@ -278,9 +302,15 @@ class FakeAppiumServer:
             return _RUNNING_IN_FOREGROUND if app.running else _NOT_RUNNING
         if script in ("mobile: terminateApp", "mobile: clearApp"):
             app.running = False
+            if script == "mobile: clearApp":
+                app.granted = False  # pm clear revokes the app's runtime permissions too
             return True
         if script in ("mobile: activateApp", "mobile: launchApp", "mobile: startActivity"):
             self._activate(app, script, params)
+            return None
+        if script == "mobile: changePermissions":
+            self.permission_grants.append(params)
+            app.granted = True  # a dialog already up stays (see "asks_permission")
             return None
         return self._unknown("EXECUTE", script)
 
