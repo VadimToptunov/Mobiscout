@@ -22,12 +22,14 @@ from framework.codegen.framework_model import (
     ElementDef,
     PageDef,
     _assert_call,
+    _echoes,
+    _flow_scenarios,
     build_framework_model,
     screen_names,
 )
-from framework.codegen.ir import ActionType, AssertionType, Selector, SelectorStrategy, Step
+from framework.codegen.ir import ActionType, AssertionType, Selector, SelectorStrategy, Step, TestCase
 from framework.crawler.locator_check import resolve
-from framework.crawler.models import CrawlResult, Transition
+from framework.crawler.models import CrawlResult, ExtraState, Transition
 from framework.crawler.parse import parse_screen
 from framework.crawler.to_codegen import build_test_model
 
@@ -149,25 +151,29 @@ def _article_cell(author, words, top):
     )
 
 
-def _today_bar(visible="true"):
-    """The Today timeline's navigation bar — still in the tree, hidden, under an article pushed over it."""
-    back = _x("Button", "BackButton", "Feeds", frame=(16, 62, 44, 44), visible=visible)
-    title = _x("StaticText", "Today", "Today", "Today", (177, 73, 48, 22), visible)
-    return _x("NavigationBar", "Today", frame=(0, 62, 402, 54), visible=visible, children=back + title)
+def _today_bar():
+    """The Today timeline's navigation bar: Back, the title and the filter button, all inside it
+    (as the gate's probe dump of Today shows)."""
+    back = _x("Button", "BackButton", "Feeds", frame=(16, 62, 44, 44))
+    title = _x("StaticText", "Today", "Today", "Today", (177, 73, 48, 22))
+    filter_button = _x("Button", "Filter Read Articles", "Filter Read Articles", frame=(346, 66, 36, 36))
+    return _x("NavigationBar", "Today", frame=(0, 62, 402, 54), children=back + title + filter_button)
 
 
 def _today():
-    filter_button = _x("Button", "Filter Read Articles", "Filter Read Articles", frame=(346, 66, 36, 36))
     cells = _article_cell("Jason Kottke", "Three eras of software", 116) + _article_cell(
         "Manton Reece", "Working on another post", 204
     )
-    return _ios("NetNewsWire", _today_bar(), filter_button, _x("Table", frame=(0, 116, 402, 670), children=cells))
+    return _ios("NetNewsWire", _today_bar(), _x("Table", frame=(0, 116, 402, 670), children=cells))
 
 
 def _article():
+    """An article: its one bar is named "Feeds" but shows no title, only Back (labelled with the
+    screen it returns to) and the article buttons — as in the gate's dump."""
+    back = _x("Button", "BackButton", "Today", frame=(16, 62, 44, 44))
     next_article = _x("Button", "Next Article", "Next Article", frame=(344, 66, 38, 36))
     body = _x("Other", "article", "article", frame=(19, 187, 362, 152), children=_text("A post", (19, 190, 300, 20)))
-    return _ios("NetNewsWire", _today_bar(visible="false"), _bar("Feeds", next_article, title=False), body)
+    return _ios("NetNewsWire", _bar("Feeds", back, next_article, title=False), body)
 
 
 def _search(query="test"):
@@ -187,16 +193,37 @@ def _search(query="test"):
     )
 
 
+def _cleared_search():
+    """The search once its query is cleared: the bar is named "Feeds" and shows no title, the scope
+    bar's segments and the field's placeholder are all that is left (the gate dump's screen 12)."""
+    scope = _x(
+        "SegmentedControl",
+        "scopeBar",
+        frame=(32, 64, 338, 32),
+        children=_x("Button", "Here", "Here", "1", (32, 64, 169, 32))
+        + _x("Button", "All Articles", "All Articles", frame=(201, 64, 169, 32)),
+    )
+    field = _x("SearchField", "Search Articles", "Search Articles", "Search Articles", (17, 511, 308, 38))
+    close = _x("Button", "close", "close", frame=(347, 511, 38, 38))
+    return _ios(
+        "NetNewsWire",
+        _bar("Feeds", scope, title=False, frame=(0, 62, 402, 44)),
+        _x("Toolbar", "Toolbar", "Toolbar", frame=(0, 496, 402, 70), children=field + close),
+    )
+
+
 def _netnewswire():
     return _crawl(
         ("feeds", _feeds()),
         ("today", _today()),
         ("article", _article()),
         ("search", _search()),
+        ("cleared", _cleared_search()),
         edges=[
             ("feeds", "Today 13 unread", "today"),
             ("today", "Jason Kottke, Three eras of software", "article"),
             ("today", "BackButton", "search"),
+            ("search", "Search Articles", "cleared"),
         ],
     )
 
@@ -212,21 +239,49 @@ def test_a_screen_is_named_by_its_navigation_bar_title_never_by_a_row_or_an_iden
     assert names[fp["search"]] == "Search"
 
 
-def test_a_bar_named_after_another_screen_without_showing_it_names_nothing():
-    # An article's bar carries the name "Feeds" (the list beneath) but shows no title: no name.
+def test_a_bar_names_its_screen_only_when_it_shows_that_name():
+    # An article's bar carries the name "Feeds" (the list it was pushed from) but shows no title:
+    # the article is named by its own heading, while the Feeds list, whose bar shows "Feeds", is
+    # "Feeds" (on master it was "Today", after its first row).
     result, fp = _netnewswire()
-    assert screen_names(result, "")[fp["article"]] != "Feeds"
+    names = screen_names(result, "")
+    assert names[fp["feeds"]] == "Feeds"
+    assert names[fp["article"]] == "A post"
+
+
+def test_an_untitled_screen_is_never_named_after_a_segment_of_its_scope_bar():
+    # NNW-12: the cleared search was "All Articles" — a scope the screen offers, not its name.
+    result, fp = _netnewswire()
+    assert screen_names(result, "")[fp["cleared"]] == "Search Articles"
 
 
 def test_an_identity_is_found_on_no_other_page_even_by_a_locator_no_other_page_uses():
     # NNW-13: TodayPage.IDENTITY //*[@name="Today" and @label="Today"] is no Feeds locator, yet it
-    # finds the Feeds list's "Today" row: the test passed with the app on the wrong screen. Nor is
-    # it Today's bar, still in the tree under the article pushed over it.
+    # finds the Feeds list's "Today" row: the test passed with the app on the wrong screen.
     result, fp = _netnewswire()
     fm = _model(result, "com.ranchero.NetNewsWire")
     _assert_identities_unique(fm, result)
     today = _page_of(fm, fp["today"])
-    assert today.element(today.identity).selector.value == "Filter Read Articles"
+    assert today.identity is not None
+
+
+def test_a_title_that_echoes_the_query_typed_in_a_field_is_no_identity():
+    # The search's bar is named "Search: test" after the query the crawl typed: a test that types
+    # another query, or checks the screen before typing, would not find it.
+    result, fp = _netnewswire()
+    fm = _model(result, "com.ranchero.NetNewsWire")
+    search = _page_of(fm, fp["search"])
+    if search.identity is not None:
+        sel = search.element(search.identity).selector
+        assert not any("test" in tier.value for tier in [sel, *sel.fallbacks]), sel.value
+    _assert_identities_unique(fm, result)
+
+
+def test_only_a_field_value_inside_longer_words_is_an_echo():
+    assert _echoes("Search: test", "test")
+    assert _echoes('No results were found for "by"', "by")
+    assert not _echoes("Search", "Search")  # a title the same as a field's hint is the title
+    assert not _echoes("Latest posts", "test")  # not a word of it
 
 
 # chaosbank-ios: Home, the Notifications sheet over it, the Exchange sheet and its currency picker.
@@ -315,12 +370,44 @@ def test_an_identity_is_not_a_bar_still_in_the_tree_under_a_sheet_layered_over_i
     assert _page_of(fm, fp["home"]).identity is not None
 
 
-def test_a_sheet_whose_bar_and_fields_are_its_own_has_an_identity():
-    # EXCHANGE-NO-IDENTITY: the 'Exchange' bar and exchange.amountField appear on no other screen.
-    result, fp = _chaosbank()
+def _exchange_showing(sell, symbol, balance, pages):
+    """The Exchange sheet selling ``sell`` (its symbol and balance beside the amount) with a scroll
+    bar of ``pages`` pages: the variants the 2026-12-28 crawl recorded as four screens."""
+    scroll = f"Vertical scroll bar, {pages} page" + ("s" if pages > 1 else "")
+    form = (
+        _text("Sell", (36, 179, 22, 16))
+        + _x("Button", "exchange.sellCurrency", sell, frame=(319, 178, 47, 18))
+        + _text(symbol, (36, 210, 12, 29))
+        + _x("TextField", "exchange.amountField", "", "0.00", (59, 210, 307, 29))
+        + _text(f"Balance {balance}", (36, 245, 200, 16))
+        + _x("Button", "exchange.executeButton", "Exchange", frame=(20, 540, 362, 50))
+        + _x("Other", scroll, scroll, "0%", (369, 142, 30, 700))
+    )
+    cancel = _x("Button", "Cancel", "Cancel", frame=(20, 92, 77, 36))
+    bar = _x(
+        "NavigationBar", "Exchange", frame=(0, 88, 402, 54), children=cancel + _text("Exchange", (160, 100, 90, 22))
+    )
+    return _sheet_over_home(bar, _x("ScrollView", frame=(0, 142, 402, 732), children=form))
+
+
+def test_the_exchange_sheet_in_any_currency_is_one_screen_with_an_identity():
+    # EXCHANGE-NO-IDENTITY: the crawl recorded the sheet once per currency and scroll length, as
+    # separate screens, and nothing was on all of them alone. The crawl's own fingerprint folds
+    # those variants into one screen (#702), whose bar and amount field are on no other screen.
+    variants = [
+        _exchange_showing("EUR", "€", "€4,820.55", 1),
+        _exchange_showing("USD", "$", "$12,750.00", 1),
+        _exchange_showing("USD", "$", "$12,750.00", 2),
+    ]
+    assert len({parse_screen(v).fingerprint for v in variants}) == 1
+    result, fp = _crawl(
+        ("home", _ios("ChaosBank", _home_tree())),
+        ("exchange", variants[0]),
+        ("notifications", _notifications()),
+        edges=[("home", "home.quickAction.exchange", "exchange"), ("home", "home.notificationsBell", "notifications")],
+    )
     fm = _model(result)
-    exchange = _page_of(fm, fp["exchange"])
-    assert exchange.identity is not None
+    assert _page_of(fm, fp["exchange"]).identity is not None
     _assert_identities_unique(fm, result)
 
 
@@ -554,7 +641,60 @@ def test_an_id_another_page_shares_is_pinned_by_the_text_only_this_page_shows():
     fm = _model(result)
     search = _page_of(fm, fp["search"])
     assert search.identity is not None
-    assert "Type a query to search" in search.element(search.identity).selector.value
+    sel = search.element(search.identity).selector
+    assert (sel.strategy, sel.value) == (
+        SelectorStrategy.XPATH,
+        '//*[@resource-id="com.x:id/emptyViewTitle" and @text="Type a query to search"]',
+    )
+    assert all(tier.strategy is not SelectorStrategy.TEXT for tier in sel.fallbacks)  # never the bare words
+    _assert_identities_unique(fm, result)
+
+
+def test_an_identity_is_not_found_below_the_fold_of_another_page():
+    # The kit's wait scrolls to find an element, so Downloads' heading, found on Settings once it
+    # is scrolled (a recorded scroll snapshot), would prove Downloads with the app on Settings.
+    def row(label, top):
+        return _node(
+            "android.widget.LinearLayout",
+            bounds=(0, top, 1080, top + 150),
+            clickable=True,
+            children=_node("android.widget.TextView", "title", label, bounds=(44, top + 40, 800, top + 100)),
+        )
+
+    def settings(*labels):
+        rows = "".join(row(label, 300 + 150 * i) for i, label in enumerate(labels))
+        heading = _node("android.widget.TextView", text="Settings", bounds=(44, 113, 400, 195))
+        return _android(
+            _node("android.view.ViewGroup", "toolbar", bounds=(0, 66, 1080, 242), children=heading),
+            _node("androidx.recyclerview.widget.RecyclerView", "list", bounds=(0, 242, 1080, 2000), children=rows),
+        )
+
+    downloads = _android(
+        _node("android.widget.TextView", text="Downloads", bounds=(44, 113, 600, 195)),
+        _node("android.widget.Button", "clear", "Clear all", clickable=True, bounds=(44, 400, 500, 500)),
+    )
+    result, fp = _crawl(
+        ("settings", settings("General", "Playback", "Network")),
+        ("downloads", downloads),
+        edges=[("settings", "Network", "downloads")],
+    )
+    scrolled = parse_screen(settings("Storage", "Backup", "Downloads")).elements
+    result.screens[fp["settings"]].extra_states.append(ExtraState("scroll", scrolled))
+    page = _page_of(_model(result), fp["downloads"])
+    assert page.identity is not None
+    sel = page.element(page.identity).selector
+    for tier in [sel, *sel.fallbacks]:
+        assert not resolve(tier, scrolled, "android"), tier.value
+
+
+def test_a_snapshot_that_is_another_screen_does_not_cost_that_screen_its_identity():
+    # A pop-up the crawl "scrolled" by dismissing it recorded the page beneath as its scroll
+    # snapshot (antennapod's Home menu): that is Home's own source, not the menu's.
+    result, fp = _antennapod_menus()
+    home_source = list(result.screens[fp["home"]].elements)
+    result.screens[fp["home_menu"]].extra_states.append(ExtraState("scroll", home_source))
+    fm = _model(result)
+    assert _page_of(fm, fp["home"]).identity is not None
     _assert_identities_unique(fm, result)
 
 
@@ -667,3 +807,75 @@ def test_an_untitled_screen_is_named_by_the_control_that_opened_it():
     # WND-5: the main menu, opened by "Open main menu", was "Screen 5".
     result, fp = _wonderous()
     assert screen_names(result, PKG)[fp["menu"]] == "Main menu"
+
+
+# --- naming and journeys that must not break -------------------------------------------------------
+
+
+def _sheet(*children):
+    return _node("android.widget.FrameLayout", "bottom_sheet", bounds=(0, 1200, 1080, 2154), children="".join(children))
+
+
+def test_untitled_overlays_that_open_each_other_are_named_without_climbing_forever():
+    # A map whose start screen is an untitled bottom sheet of places; a place's details open in the
+    # same sheet, and their Close leads back. Each overlay's opener is the other: the climb to the
+    # page under them came back round and never ended (RecursionError while building the kit).
+    the_map = _node(rid="map", bounds=(0, 0, 1080, 2154))
+    start = _android(
+        the_map,
+        _sheet(
+            _node("android.widget.TextView", "place", "Cafe Nero", clickable=True, bounds=(44, 1300, 900, 1400)),
+            _node("android.widget.TextView", "place", "Museum", clickable=True, bounds=(44, 1420, 900, 1520)),
+        ),
+    )
+    details = _android(
+        the_map,
+        _sheet(
+            _node("android.widget.ImageButton", "close", desc="Close", clickable=True, bounds=(950, 1220, 1060, 1320)),
+            _node("android.widget.Button", "directions", "Directions", clickable=True, bounds=(44, 1600, 500, 1700)),
+        ),
+    )
+    result, fp = _crawl(
+        ("start", start), ("details", details), edges=[("start", "Cafe Nero", "details"), ("details", "Close", "start")]
+    )
+    names = screen_names(result, PKG)
+    assert names == {fp["start"]: "Cafe Nero", fp["details"]: "Directions"}  # over no page: named as untitled screens
+    assert {p.title for p in _model(result).pages} == {"Cafe Nero", "Directions"}
+
+
+def test_option_lists_that_open_each_other_are_named_without_climbing_forever():
+    # A language list (the start screen) and a region list, each with a row that opens the other.
+    result, fp = _crawl(
+        ("language", _popup("English", "Deutsch", "Change region")),
+        ("region", _popup("Cyprus", "Germany", "Change language", rid="label")),
+        edges=[("language", "Change region", "region"), ("region", "Change language", "language")],
+    )
+    assert screen_names(result, PKG) == {fp["language"]: "English", fp["region"]: "Cyprus"}
+
+
+def test_a_journey_whose_last_check_proves_nothing_ends_on_its_page_s_identity():
+    # The journey to the More menu ends by checking a row label every row shares (it proves
+    # nothing). It used to be cut to the steps before that check — another test's prefix, deduped
+    # away — so the kit never tapped More; the menu's identity proves where the journey ends.
+    result, _fp = _antennapod_menus()
+    fm = _model(result)
+    journey = next(c for c in build_test_model(result, app_package=PKG).cases if c.name.endswith("_to_episodes"))
+    [built] = _flow_scenarios([journey], fm.pages, [])
+    assert built.calls[-2:] == [Call("Queue", "tap", "more"), Call("MoreMenu", "is_displayed")]
+
+
+def test_a_journey_whose_destination_nothing_proves_is_reported_not_cut_short():
+    # NIA: journey_..._to_now_in_android ended by checking "Loading for you…", which no page holds
+    # (a busy indicator), on a page with no identity. The check was dropped, the taps before it
+    # with it, and what was left was another test's prefix: the journey vanished from the kit and
+    # from the generation report.
+    result, _fp = _antennapod_menus()
+    fm = _model(result)
+    journey = next(c for c in build_test_model(result, app_package=PKG).cases if c.name.endswith("_to_episodes"))
+    next(p for p in fm.pages if p.name == "MoreMenu").identity = None
+    gone = Selector(SelectorStrategy.TEXT, "Loading for you…", score=0.6, description="Loading for you…")
+    steps = [*journey.steps[:-1], Step(ActionType.ASSERT, selector=gone, assertion=AssertionType.VISIBLE)]
+    skipped: list = []
+    assert _flow_scenarios([TestCase(journey.name, steps)], fm.pages, skipped) == []
+    assert [sc.name for sc in skipped] == [journey.name]
+    assert "'Loading for you…'" in skipped[0].skip

@@ -1009,12 +1009,14 @@ def _control_title(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> s
     """The label of the screen's most salient control — but never a way off it ("Open main menu",
     "back to wonder selection"), a gesture hint ("Swipe left to continue"), an identifier the
     control shows no one (an unlabelled segmented control's ``scopeBar``), a value (a selected
-    segment's "1"), nor one labelled by the value a carousel shows (:func:`shows_adjusted_value`:
-    "Explore details about The Great Wall." reads otherwise once the carousel moves); '' when it
-    has none."""
+    segment's "1"), a segment of a segmented control (a search's "All Articles" scope: a choice the
+    screen offers, not its name), nor one labelled by the value a carousel shows
+    (:func:`shows_adjusted_value`: "Explore details about The Great Wall." reads otherwise once the
+    carousel moves); '' when it has none."""
     from framework.crawler.classify import classify
 
     own = _own(owned, chrome)
+    segments = [o for o in owned if o.class_name == "SegmentedControl"]
     for e in owned:
         label = (e.label or "").strip()
         if (
@@ -1027,6 +1029,7 @@ def _control_title(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> s
             and not _is_universal_chrome(e)
             and not _LEAVES_SCREEN.match(label)
             and not _GESTURE_HINT.match(label)
+            and not any(_contains(o, e) for o in segments)
             and not shows_adjusted_value(e, owned)
         ):
             return label
