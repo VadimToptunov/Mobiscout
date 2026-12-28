@@ -474,15 +474,43 @@ def build_graph(result: CrawlResult, app_package: str = "") -> InteractionGraph:
     return graph
 
 
+# The types of a control that changes something in place when tapped.
+_TOGGLE_TYPES = ("checkbox", "switch", "radio")
+
+
+def _is_form(screen: CrawlScreen, owned: List[CrawlElement]) -> bool:
+    """Whether the screen is a form a toggle is part of: it has a field to type into, or a control
+    it shows disabled that waits on what is picked there (Now in Android's "Done" until a topic is
+    followed). iOS reports a disabled control as not clickable, so there its type says it is one."""
+    from framework.crawler.parse import _IOS_INTERACTIVE
+
+    for e in owned:
+        etype = classify(e)[0]
+        if etype == "input":
+            return True
+        tappable = e.clickable or (screen.platform == "ios" and e.class_name in _IOS_INTERACTIVE)
+        if tappable and not e.enabled and etype not in _TOGGLE_TYPES:
+            return True
+    return False
+
+
 def _form_steps(screen: CrawlScreen, app_package: str) -> List[Step]:
     """Type-aware interactions on one screen: fill inputs with sample data and
-    toggle checkboxes/switches — so a path exercises forms, not just navigation."""
+    toggle checkboxes/switches — so a path exercises forms, not just navigation.
+
+    A checkbox or switch is toggled only on a form (see :func:`_is_form`). Anywhere else it is a
+    setting the app keeps — AntennaPod's "Lock queue" in the Queue menu: toggled on the way
+    through, it opened a confirmation the journey's next tap could never get past, and it stays
+    changed for every test after."""
     steps: List[Step] = []
     owned = _owned(screen, app_package)
     seen = set()
+    form = _is_form(screen, owned)
     for e in owned:
         etype = classify(e)[0]
         if etype not in ("input", "checkbox", "switch"):
+            continue
+        if etype != "input" and not (form and e.enabled):
             continue
         sel = selector_for(e, owned, screen.platform)
         if sel is None or sel.value in seen:

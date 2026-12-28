@@ -100,6 +100,7 @@ def _tool_crawl_app(args: Dict[str, Any]) -> str:
         "max_steps",
         "max_depth",
         "max_seconds",
+        "max_novelty_gap",
     ):
         if args.get(key) is not None:
             config[key] = args[key]
@@ -173,6 +174,11 @@ _TOOL_TABLE: Dict[str, tuple] = {
                     "max_seconds": {
                         "type": "integer",
                         "description": f"Wall-clock crawl budget (default {_DEFAULT_CRAWL_MAX_SECONDS}).",
+                    },
+                    "max_novelty_gap": {
+                        "type": "integer",
+                        "description": "Steps in a row without a new screen before the crawl stops (default 25, "
+                        "0 turns it off).",
                     },
                 },
                 "required": ["package"],

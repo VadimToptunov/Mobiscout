@@ -28,6 +28,7 @@ from framework.crawler.errors import CrawlerDriverError, SystemAlertError
 from framework.crawler.form_values import (
     _CONTEXT_FINANCIAL_LABELS,
     _FINANCIAL_LABELS,
+    _MONEY_REPORT,
     _SUBMIT_LABELS,
     _invalid_value,
     _is_money_screen,
@@ -83,6 +84,61 @@ SESSION_BLOCKLIST = (
     "выйти",
 )
 
+# Labels of controls that change an app-wide setting the app keeps: its language, theme, region or
+# the signed-in account. One tap re-labels or re-styles every screen after it (Wonderous's language
+# switch turned the whole app Chinese, and the app stayed Chinese for the kit's tests), so they are
+# blocked like a destructive action. Matched only in a short label (see _SETTING_LABEL_WORDS): a
+# feed row "Dark mode is coming to Android" names no control of a setting.
+APP_SETTING_BLOCKLIST = (
+    "language",
+    "locale",
+    "theme",
+    "dark mode",
+    "light mode",
+    "region",
+    "switch account",
+    "change account",
+    "add account",
+)
+# The most words a control's label has when it names a setting rather than talks about one.
+_SETTING_LABEL_WORDS = 4
+# A language switch often shows nothing but the language it switches to ("简体中文", "English"):
+# each language's own name for itself, matched as the whole label.
+_LANGUAGE_NAMES = frozenset(
+    (
+        "english",
+        "deutsch",
+        "français",
+        "español",
+        "italiano",
+        "português",
+        "nederlands",
+        "polski",
+        "русский",
+        "українська",
+        "türkçe",
+        "ελληνικά",
+        "svenska",
+        "norsk",
+        "dansk",
+        "suomi",
+        "čeština",
+        "magyar",
+        "română",
+        "العربية",
+        "עברית",
+        "हिन्दी",
+        "ไทย",
+        "tiếng việt",
+        "bahasa indonesia",
+        "中文",
+        "简体中文",
+        "繁體中文",
+        "日本語",
+        "한국어",
+    )
+)
+
 # Labels for destructive or financial actions. Blocked by default so a crawl of a
 # real app never deletes data or completes a payment/transfer — but a deliberately
 # throwaway app (a sandbox/test build) can opt to let the crawler through these
@@ -91,23 +147,27 @@ SESSION_BLOCKLIST = (
 # form_values._FINANCIAL_LABELS so the submit picker and this blocklist can't drift:
 # a control that's a "submit" must also be gated here if it moves money.
 DESTRUCTIVE_BLOCKLIST = (
-    "delete",
-    "remove account",
-    "close account",
-    "deactivate",
-    "deregister",
-    "unsubscribe",
-    "cancel subscription",
-    "factory reset",
-    "erase",
-    "wipe",
-    "uninstall",
-    "löschen",
-    "supprimer",
-    "eliminar",
-    "borrar",
-    "удалить",
-) + _FINANCIAL_LABELS
+    (
+        "delete",
+        "remove account",
+        "close account",
+        "deactivate",
+        "deregister",
+        "unsubscribe",
+        "cancel subscription",
+        "factory reset",
+        "erase",
+        "wipe",
+        "uninstall",
+        "löschen",
+        "supprimer",
+        "eliminar",
+        "borrar",
+        "удалить",
+    )
+    + _FINANCIAL_LABELS
+    + APP_SETTING_BLOCKLIST
+)
 
 # Element labels containing any of these are never tapped by default — they are
 # destructive or would leave the app / session.
@@ -180,21 +240,26 @@ def note_disabled_controls(result: CrawlResult, app_package: str, seen_enabled: 
 
 # Tap-order priority by semantic role (lower = tapped sooner). High-leverage
 # controls first so a bounded crawl spends its budget on navigation and primary
-# actions, not decoration. Inputs sit low — focusing them rarely navigates and
-# _fill_inputs already types into them; images/plain text sit lowest (often no-op).
+# actions, not decoration. Toggles come after the rows: a switch, checkbox or radio
+# changes something in place and rarely leads anywhere (a toggle a disabled control
+# waits on still goes first, see _own_interactive). Inputs sit low — focusing them
+# rarely navigates and _fill_inputs already types into them; images/plain text sit
+# lowest (often no-op).
 _ROLE_PRIORITY = {
     "button": 1,
     "link": 1,
-    "switch": 2,
-    "checkbox": 2,
-    "radio": 2,
     "list": 3,
     "generic": 3,
+    "switch": 4,
+    "checkbox": 4,
+    "radio": 4,
     "input": 4,
     "image": 5,
     "text": 5,
 }
 _ROLE_PRIORITY_DEFAULT = 3
+# The roles of a control that looks like it leads to another screen (see AppCrawler._leads_on).
+_NAVIGATION_ROLES = ("button", "link", "generic")
 
 # Beyond this many structurally-identical siblings (a list of rows), tapping more
 # just re-opens the same detail template with different data — so cap the queue.
@@ -260,6 +325,11 @@ class _Frame:
     pages: int = 0
 
 
+# One walk of a tab crawl (see AppCrawler._walk_sections): the tab that gets back to its section's
+# root (None for a start screen no tab opens), that root screen, and the walk's depth-first stack.
+_Walk = Tuple[Optional[CrawlElement], CrawlScreen, List[_Frame]]
+
+
 class AppCrawler:
     """Depth-first autonomous crawler over an app's screens."""
 
@@ -311,6 +381,10 @@ class AppCrawler:
         self.max_novelty_gap = max_novelty_gap
         self._screens_high = 0
         self._step_at_last_new = 0
+        # The root frames of the crawl's walks: the start screen's, or each tab section's. While
+        # one of them still holds a control that looks like it leads somewhere, the plateau does
+        # not end the crawl: the walk leaves the branch that went stale for its root (see _dfs).
+        self._root_frames: List["_Frame"] = []
         # By default block both session-enders and destructive/financial actions.
         # ``allow_destructive`` (for throwaway sandbox/test apps) keeps only the
         # session-enders blocked, so the crawl can tap Pay/Buy/Delete/Confirm and
@@ -541,23 +615,34 @@ class AppCrawler:
             _id_words(element.resource_id) or element.label
         ]
         haystack = "\n".join(n.strip().lower() for n in names)
+        # A row reporting money that already moved ("Transfer received, €85.00 from Mia") is read
+        # without that report: what is left of it is what a tap would do.
+        deeds = _MONEY_REPORT.sub(" ", haystack)
+        short = any(len(n.split()) <= _SETTING_LABEL_WORDS for n in names)
         for b in self.blocklist:
-            if not _label_has_token(b, haystack):
+            if b in APP_SETTING_BLOCKLIST and not short:
+                continue  # a sentence that mentions a setting is no control of it
+            if not _label_has_token(b, deeds if b in _FINANCIAL_LABELS else haystack):
                 continue
             if self._context_gated and not money_context and b in _CONTEXT_FINANCIAL_LABELS:
                 continue  # ambiguous verb, no money field on this screen → not blocked
             return b
+        if "language" in self.blocklist and any(n.strip().lower() in _LANGUAGE_NAMES for n in names):
+            return "language"  # a language switch labelled with the language it switches to
         return None
 
     def _note_blocked(self, result: CrawlResult, element: CrawlElement, where: str, money_context: bool) -> bool:
         """Whether ``element`` is blocked; a blocked control goes in the "not reached" ledger
-        with why (it may move money, delete data, or is on the caller's blocklist). A
-        session-ender (Log out) is left out: leaving the session reaches no screen of the app."""
+        with why (it may move money, delete data, change an app-wide setting the app keeps, or is
+        on the caller's blocklist). A session-ender (Log out) is left out: leaving the session
+        reaches no screen of the app."""
         token = self._block_token(element, money_context)
         if token is None:
             return False
         if token in _FINANCIAL_LABELS:
             reason = "moves_money"
+        elif token in APP_SETTING_BLOCKLIST:
+            reason = "app_setting"
         elif token in DESTRUCTIVE_BLOCKLIST:
             reason = "destructive"
         elif token in SESSION_BLOCKLIST:
@@ -1068,7 +1153,11 @@ class AppCrawler:
         inside one section so the crawl doesn't hop into a *sibling* tab (those are
         driven from the top level, where the persistent bar is a reliable anchor).
         """
-        own = [e for e in screen.interactive() if self._own(e)]
+        # Lazy import: to_codegen imports CrawlElement from this module.
+        from framework.crawler.to_codegen import _is_build_badge
+
+        # A build badge ("sandbox · 1.0 · clean") is on every screen and leads nowhere.
+        own = [e for e in screen.interactive() if self._own(e) and not _is_build_badge(e)]
         if exclude_nav:
             own = [e for e in own if not self._is_primary_nav(e, screen)]
         # A disabled control does nothing when tapped. It waits on something on this screen — a
@@ -1092,15 +1181,28 @@ class AppCrawler:
         """Queue next the controls of ``frame``'s screen that were disabled when it was recorded and
         are enabled on ``screen``, read after a tap that stayed on it (a toggle that enabled
         "Done"): what a selection unlocks is what the screen is for."""
-        recorded = result.screens.get(frame.fingerprint)
-        if recorded is None:
-            return
-        waiting = {self._element_key(e) for e in recorded.interactive() if self._own(e) and not e.enabled}
+        waiting = self._waiting(result.screens.get(frame.fingerprint))
         for element in reversed(self._own_interactive(screen, exclude_nav=exclude_nav)):
             key = self._element_key(element)
             if key in waiting and key not in frame.seen:
                 frame.seen.add(key)
                 frame.todo.appendleft(element)
+
+    def _waiting(self, recorded: Optional[CrawlScreen]) -> set:
+        """The keys of the app's controls ``recorded`` shows disabled: what they wait on is on the
+        screen (a topic to pick before "Done")."""
+        if recorded is None:
+            return set()
+        return {self._element_key(e) for e in recorded.interactive() if self._own(e) and not e.enabled}
+
+    def _unlocked_first(self, before: Optional[CrawlScreen], todo: Deque[CrawlElement]) -> Deque[CrawlElement]:
+        """``todo`` with the controls ``before`` showed disabled put first. A tap that enabled them
+        also turned the screen into another one (Now in Android: picking a topic enables "Done" and
+        shows the feed under it): what the selection unlocked is what the screen is for, and the
+        toggles queued before it would only undo it."""
+        waiting = self._waiting(before)
+        first = [e for e in todo if self._element_key(e) in waiting]
+        return deque(first + [e for e in todo if self._element_key(e) not in waiting])
 
     @staticmethod
     def _size_bucket(bounds: Tuple[int, int, int, int]) -> Tuple[int, int, int]:
@@ -1283,13 +1385,9 @@ class AppCrawler:
         if len(nav) >= 2:
             self._explore_tabs(result, screen, nav, on_home=on_start)
         else:
-            self._dfs(
-                result,
-                screen.fingerprint,
-                self._own_interactive(screen),
-                root_money=self._money_screen(screen),
-                root_synced=on_start,
-            )
+            root = self._root_frame(screen, self._own_interactive(screen), synced=on_start)
+            self._root_frames = [root]
+            self._dfs(result, [root])
 
     @staticmethod
     def _never_reached(result: CrawlResult, why: str) -> None:
@@ -1490,7 +1588,8 @@ class AppCrawler:
         and tapped (a ``via`` swipe is made again); every tap must open the frame's own screen. A
         control no longer on screen (it sat below the fold), a form's submit (see
         :meth:`_is_form_submit`) or a tap that opens something else ends the replay: the caller
-        then gives the frame up as before."""
+        then gives the frame up as before. So does a budget that runs out on the way: each tap is
+        one of its steps, and a walk cut short deep in a chain replays the whole chain."""
         here = self._current_fp()
         start = next((i for i in range(len(stack) - 1, -1, -1) if stack[i].fingerprint == here), None)
         if start is None:
@@ -1498,6 +1597,8 @@ class AppCrawler:
                 return False
             start = 0
         for frame in stack[start + 1 :]:
+            if not self._within_budget(result):
+                return False
             if isinstance(frame.via, _Gesture):
                 self._scroll(frame.via.direction)  # a swipe opened this screen: swipe again
             else:
@@ -1723,40 +1824,65 @@ class AppCrawler:
         self._roots |= seen_fps
         if home.fingerprint not in seen_fps:
             roots.insert(0, (None, home))
+        self._walk_sections(result, roots)
 
-        for index, (section_tab, section) in enumerate(roots):
-            if not self._within_budget(result):
-                for _tab, untried in roots[index:]:
-                    self._note_untried(
-                        result,
-                        untried.fingerprint,
-                        self._own_interactive(untried, exclude_nav=True),
-                        self._money_screen(untried),
-                    )
-                break
-            if not self._back_to_root(result, section.fingerprint, section_tab):
-                # Can't get back to this section: its root is mapped, nothing inside it is.
-                todo = self._own_interactive(section, exclude_nav=True)
-                money = self._money_screen(section)
-                left = sum(1 for e in todo if not self._blocked(e, money_context=money))
-                if left:
-                    reason = "keyboard_over_tabs" if self._bar_covered else "lost_navigation"
-                    result.note_gap(
-                        reason,
-                        _control_name(section_tab) if section_tab else "",
-                        section.fingerprint,
-                        left,
-                        after_restart=_last_restart(result),
-                    )
-                continue
-            self._dfs(
-                result,
-                section.fingerprint,
-                self._own_interactive(section, exclude_nav=True),
-                exclude_nav=True,
-                root_money=self._money_screen(section),
-                root_tab=section_tab,
-            )
+    def _walk_sections(self, result: CrawlResult, roots: List[Tuple[Optional[CrawlElement], CrawlScreen]]) -> None:
+        """Pass 2 of :meth:`_explore_tabs`: walk each section from its root (the tab that gets back
+        there, or None for a start screen no tab opens), in two rounds. In the first, each walk gets
+        its share of the steps left (they divided by the sections still to walk, so what one leaves
+        unspent goes to the next): a section that sinks every step it is given into toggles and
+        state variants can't starve the tabs after it (AntennaPod never got to Subscriptions or
+        More). The second round goes on with every walk cut short, from where it was cut (see
+        :meth:`_dfs`). Whatever a cut walk still had to try when the crawl ends goes in the ledger
+        (see :meth:`_note_cut_walks`)."""
+        walks: List[_Walk] = [
+            (tab, section, [self._root_frame(section, self._own_interactive(section, exclude_nav=True))])
+            for tab, section in roots
+        ]
+        self._root_frames = [stack[0] for _tab, _section, stack in walks]
+        for shared in (True, False):
+            cut: List[_Walk] = []
+            for index, (section_tab, section, stack) in enumerate(walks):
+                if not self._within_budget(result):
+                    # The walks this round already cut short, and the ones it never got to.
+                    self._note_cut_walks(result, cut + walks[index:])
+                    return
+                if not self._back_to_root(result, section.fingerprint, section_tab):
+                    # Can't get back to this section: its root is mapped, what it still had to try is not.
+                    left = sum(1 for f in stack for e in f.todo if not self._blocked(e, money_context=f.money))
+                    del stack[1:]
+                    stack[0].todo.clear()
+                    if left:
+                        reason = "keyboard_over_tabs" if self._bar_covered else "lost_navigation"
+                        result.note_gap(
+                            reason,
+                            _control_name(section_tab) if section_tab else "",
+                            section.fingerprint,
+                            left,
+                            after_restart=_last_restart(result),
+                        )
+                    continue
+                # On the section's root: a walk cut short above it gets back up by replaying its path.
+                stack[0].synced = True
+                stack[-1].synced = len(stack) == 1
+                share = max(1, (self.max_steps - result.steps) // (len(walks) - index)) if shared else 0
+                if self._dfs(result, stack, exclude_nav=True, root_tab=section_tab, allowance=share):
+                    cut.append((section_tab, section, stack))
+            walks = cut
+        # A walk the second round still cut short ended for another walk's root (see _walk_cut):
+        # its own root's toggles and fields were left untried.
+        self._note_cut_walks(result, walks)
+
+    def _note_cut_walks(self, result: CrawlResult, walks: List[_Walk]) -> None:
+        """Put what the frames of ``walks`` still had to try in the "not reached" ledger: under the
+        budget's name when a budget ended the crawl (see :meth:`_note_untried`), else as
+        ``moved_on`` (the crawl left them to spend its steps on the rest of the app)."""
+        for _tab, _section, stack in walks:
+            for frame in stack:
+                if result.stop_reason is None:
+                    self._note_moved_on(result, frame)
+                else:
+                    self._note_untried(result, frame.fingerprint, frame.todo, frame.money)
 
     @staticmethod
     def _element_key(element: CrawlElement) -> Tuple[str, str, str, str]:
@@ -2140,11 +2266,8 @@ class AppCrawler:
             return _stopped(result, "step_budget")
         if time.monotonic() >= self._deadline:
             return _stopped(result, "time_budget")
-        # Re-anchor the plateau counter whenever the map grew a new screen template.
-        if len(result.screens) > self._screens_high:
-            self._screens_high = len(result.screens)
-            self._step_at_last_new = result.steps
-        if self.max_novelty_gap > 0 and result.steps - self._step_at_last_new >= self.max_novelty_gap:
+        # The plateau ends the crawl only once no root has anywhere left to go (see _dfs).
+        if self._plateaued(result) and not any(self._owes_navigation(result, f) for f in self._root_frames):
             return _stopped(result, "novelty_plateau")
         return True
 
@@ -2416,23 +2539,97 @@ class AppCrawler:
         words = f"{label}\n{_id_words(via.resource_id)}".lower()
         return label in self._DISMISS_LABELS or any(_label_has_token(w, words) for w in self._BACK_WORDS)
 
+    def _root_frame(self, screen: CrawlScreen, todo: Deque[CrawlElement], synced: bool = True) -> "_Frame":
+        """The frame a walk starts from on ``screen`` (see :meth:`_dfs`). ``synced``: the crawl
+        stands on the screen as read; else the walk first gets back there."""
+        return _Frame(
+            screen.fingerprint,
+            todo,
+            {self._element_key(e) for e in todo},
+            money=self._money_screen(screen),
+            synced=synced,
+        )
+
+    def _leads_on(self, element: CrawlElement, screen: CrawlScreen) -> bool:
+        """Whether ``element`` looks like it opens another screen: a tab, a button, a link or a row
+        (see ``_NAVIGATION_ROLES``) — not a toggle, a field or a label."""
+        from framework.crawler.classify import classify
+
+        if isinstance(element, _Gesture) or self._toggles(element, screen):
+            return False
+        return self._is_primary_nav(element, screen) or classify(element)[0] in _NAVIGATION_ROLES
+
+    def _owes_navigation(self, result: CrawlResult, frame: "_Frame") -> bool:
+        """Whether a walk's root ``frame`` still holds a control of the app it may tap that looks
+        like it leads somewhere (see :meth:`_leads_on`)."""
+        screen = result.screens.get(frame.fingerprint)
+        return screen is not None and any(
+            self._own(e) and not self._blocked(e, money_context=frame.money) and self._leads_on(e, screen)
+            for e in frame.todo
+        )
+
+    def _plateaued(self, result: CrawlResult) -> bool:
+        """Whether ``max_novelty_gap`` steps in a row found no new screen (0 turns it off)."""
+        if len(result.screens) > self._screens_high:
+            self._screens_high = len(result.screens)
+            self._step_at_last_new = result.steps
+        return self.max_novelty_gap > 0 and result.steps - self._step_at_last_new >= self.max_novelty_gap
+
+    def _fresh_window(self, result: CrawlResult) -> None:
+        """Count the novelty gap from now: the crawl starts on a branch or walk of its own."""
+        self._step_at_last_new = result.steps
+
+    def _note_moved_on(self, result: CrawlResult, frame: "_Frame") -> None:
+        """Put what ``frame`` still had to try in the ledger as ``moved_on``: the crawl left it to
+        spend its budget on the rest of the app."""
+        left = sum(1 for e in frame.todo if self._own(e) and not self._blocked(e, money_context=frame.money))
+        if left:
+            result.note_gap("moved_on", where=frame.fingerprint, count=left)
+
+    def _move_on(self, result: CrawlResult, stack: List["_Frame"]) -> None:
+        """Leave the branch above the walk's root for the root: what its screens still had to try
+        goes in the ledger (``moved_on``), and the crawl goes back the way it goes back from any
+        screen it is done with (see :meth:`_leave_frame`). A step that does not land where it
+        should leaves the root to be stood on again (see :meth:`_resync`). Each step back is one
+        of the budget's: an exhausted budget stops the way back (the walk ends there anyway)."""
+        for frame in stack[1:]:
+            self._note_moved_on(result, frame)
+            frame.todo.clear()
+        while len(stack) > 1 and self._within_budget(result):
+            if not stack[-1].synced:
+                del stack[1:]
+                stack[0].synced = False
+                break
+            self._leave_frame(result, stack)
+
     def _dfs(
         self,
         result: CrawlResult,
-        root_fp: str,
-        root_todo: Deque[CrawlElement],
+        stack: List["_Frame"],
         exclude_nav: bool = False,
-        root_money: bool = False,
         root_tab: Optional[CrawlElement] = None,
-        root_synced: bool = True,
-    ) -> None:
+        allowance: int = 0,
+    ) -> bool:
         """Depth-first walk from one root screen, tapping untried elements and
-        backing out of dead ends. Shared by the single-root and per-tab crawls; ``root_tab``
-        is the tab whose root the walk starts from (see :meth:`_record_tap`). ``root_synced``:
-        the crawl stands on the root as read; else the walk first gets back there."""
-        stack: List[_Frame] = [
-            _Frame(root_fp, root_todo, {self._element_key(e) for e in root_todo}, money=root_money, synced=root_synced)
-        ]
+        backing out of dead ends. Shared by the single-root and per-tab crawls. ``stack`` holds
+        the walk's root frame, or the frames a walk cut short before left (its top frame unsynced:
+        the walk first replays its way back there); ``root_tab`` is the tab whose root the walk
+        starts from (see :meth:`_record_tap`).
+
+        The novelty plateau ends a branch, not the crawl, while a root still holds a control that
+        looks like it leads somewhere (see :meth:`_owes_navigation`): ChaosBank's Exchange churned
+        through currency states for 25 steps while Home's Add money and See all were never tapped
+        (its Transfer stays held back as moving money). The walk then leaves the branch for its
+        root, or — when its root owes nothing and another walk's does — ends for that one.
+        ``allowance`` (0: none) is the most steps the walk may take, its share of the budget (see
+        :meth:`_explore_tabs`).
+
+        Returns whether the walk was cut short: its allowance spent (``stack`` keeps every frame
+        it was on, for a later walk to go on from), or it ended for another walk's root (``stack``
+        keeps only its root; what the branch above had to try is in the ledger, ``moved_on``)."""
+        root = stack[0]
+        self._fresh_window(result)
+        started = result.steps
         # Controls a screen still owed us when we were forced off it. Tapping a persistent
         # control (a tab, a "home" link) navigates to a screen we have already mapped, and
         # Back does not come back — so the frame we were exploring is abandoned with its
@@ -2442,7 +2639,9 @@ class AppCrawler:
         # again the next time the crawl stands on that screen.
         pending: Dict[str, Deque[CrawlElement]] = {}
 
-        while stack and self._within_budget(result):
+        # The walk ends when it is done, cut short for another (see _walk_cut), or out of budget.
+        cut = False
+        while stack and not (cut := self._walk_cut(result, stack, started, allowance)) and self._within_budget(result):
             frame = stack[-1]
             current_fp, todo = frame.fingerprint, frame.todo
 
@@ -2502,7 +2701,7 @@ class AppCrawler:
                 # before we fingerprint and record it.
                 new_screen = self._await_content(new_screen)
 
-            anchor = root_tab if current_fp == root_fp else None
+            anchor = root_tab if current_fp == root.fingerprint else None
             landed = self._record_tap(result, current_fp, element, new_screen, anchor)
             if landed is None:
                 todo.appendleft(element)  # a session lock got in the way: tap the control again
@@ -2531,7 +2730,9 @@ class AppCrawler:
                 # Exercise its form both ways (invalid→error, valid). When that left the crawl off
                 # the screen, its controls are tapped only once it stands there again.
                 on_it = self._handle_form(result, new_screen, root=new_screen.fingerprint in self._roots)
-                child = self._own_interactive(new_screen, exclude_nav=exclude_nav)
+                child = self._unlocked_first(
+                    result.screens.get(current_fp), self._own_interactive(new_screen, exclude_nav=exclude_nav)
+                )
                 parked = pending.pop(new_screen.fingerprint, None)
                 if parked:  # a previous visit was cut short here — finish what it started
                     child.extend(parked)
@@ -2569,7 +2770,43 @@ class AppCrawler:
                 result.steps += 1
                 frame.synced = self._go_back(current_fp)
                 self._note_back(result, new_screen.fingerprint, current_fp, frame.synced)
-        self._note_left_behind(result, stack, pending)
+        return self._end_walk(result, stack, pending, cut)
+
+    def _walk_cut(self, result: CrawlResult, stack: List["_Frame"], started: int, allowance: int) -> bool:
+        """Whether the walk on ``stack`` (begun at step ``started``) ends here for another walk: it
+        has spent its ``allowance``, or the plateau came while its root owes nothing that looks like
+        it leads somewhere and another walk's root does. A plateau while some root owes such a
+        control ends only the branch: the crawl leaves it for the walk's root (see :meth:`_move_on`)
+        and counts the novelty gap afresh."""
+        if allowance and result.steps - started >= allowance:
+            return True
+        if self._plateaued(result) and any(self._owes_navigation(result, f) for f in self._root_frames):
+            self._move_on(result, stack)
+            if not self._owes_navigation(result, stack[0]):
+                return True
+            self._fresh_window(result)
+        return False
+
+    def _end_walk(
+        self, result: CrawlResult, stack: List["_Frame"], pending: Dict[str, Deque["CrawlElement"]], cut: bool
+    ) -> bool:
+        """Close a walk (see :meth:`_dfs`) and return whether it was ``cut`` short. A finished walk,
+        or one a budget ended, puts what it still owed in the ledger (see :meth:`_note_left_behind`).
+        A cut one keeps its frames, with the work parked for them put back, and goes back down to
+        its root the way the crawl leaves any screen it is done with, so the next walk starts from a
+        screen that shows the tab bar — while the budget lasts: max_steps is a cap, and a crawl out
+        of budget walks nothing after it."""
+        if not cut:
+            self._note_left_behind(result, stack, pending)
+            return False
+        for frame in stack:
+            frame.todo.extend(pending.pop(frame.fingerprint, ()))
+        for fingerprint, parked in pending.items():
+            self._note_moved_on(result, _Frame(fingerprint, parked, set()))
+        path = list(stack)
+        while len(path) > 1 and path[-1].synced and self._within_budget(result):
+            self._leave_frame(result, path)
+        return True
 
     def _note_left_behind(
         self, result: CrawlResult, stack: List["_Frame"], pending: Dict[str, Deque["CrawlElement"]]

@@ -319,7 +319,7 @@ class _TwoPathsApp(_CleanApp):
         "profile": _screen(
             _title("Profile", "profile_title"), _node("Settings", "profile_settings", (0, 100, 300, 200))
         ),
-        "settings": _screen(_title("Settings", "settings_title"), _node("Dark mode", "dark", (0, 100, 300, 200))),
+        "settings": _screen(_title("Settings", "settings_title"), _node("Sounds", "sounds", (0, 100, 300, 200))),
     }
     GOES = {("home", 150): "profile", ("home", 350): "settings", ("profile", 150): "settings"}
 
