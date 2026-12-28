@@ -389,7 +389,8 @@ def test_skipped_tests_are_counted_only_in_the_targets_that_hold_them(tmp_path):
 
 def test_coverage_is_read_off_the_targets_the_kit_holds(tmp_path):
     """Maestro alone: its flow checks Card, so Card is tested. With pytest too, whose Card tests
-    are skipped, a screen counts only when every target tests it. With no test written (the one
+    are skipped, a screen counts only when every target tests it. With Espresso, whose every test
+    is skipped (it has no matcher for these XPath-only locators), or with no test written (the one
     target failed), nothing is tested."""
     _, maestro = _kit(_card_app(), tmp_path / "maestro", targets=("maestro",))
     card = {s["fingerprint"]: s for s in maestro["screens"]}["card"]
@@ -399,7 +400,14 @@ def test_coverage_is_read_off_the_targets_the_kit_holds(tmp_path):
     card = {s["fingerprint"]: s for s in both["screens"]}["card"]
     assert not card["tested"] and card["covered_elements"] == 0
 
-    summary, none = _kit(_card_app(), tmp_path / "none", targets=("kotlin_espresso",))
+    summary, espresso = _kit(_card_app(), tmp_path / "espresso", targets=("kotlin_espresso",))
+    assert summary["targets"] == ["kotlin_espresso"] and espresso["tests"] == {"kotlin_espresso": 0}
+    assert espresso["screens_tested"] == 0 and espresso["elements_covered"] == 0
+
+    compose = _card_app()  # ChaosBank's own toolkit: these bare ids are Compose testTags, which refuse Espresso
+    for screen in compose.screens.values():
+        screen.toolkit = "compose"
+    summary, none = _kit(compose, tmp_path / "none", targets=("kotlin_espresso",))
     assert summary["targets"] == []
     assert none["screens_tested"] == 0 and none["elements_covered"] == 0
 

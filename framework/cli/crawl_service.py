@@ -380,7 +380,7 @@ def _emit_targets(
     written target's files in ``rendered``. Returns the targets written as frameworks (each is
     already a runnable project with its own build file, so the scaffold step skips them), the
     framework model (None for a flat kit) and the targets that failed."""
-    from framework.crawler.page_kit import generation_error_note, generation_report, target_files
+    from framework.crawler.page_kit import generation_error_note, generation_report, target_files, target_skips
 
     framework_targets: set = set()
     errors: Dict[str, str] = {}
@@ -406,7 +406,8 @@ def _emit_targets(
         else:
             report.info.append(f"Tests ({target}): {out / target}")
     fm = _framework_model(result, model, package) if style == "pom" and model.cases else None
-    _write_files(out, {"generation-report.md": generation_report(fm, errors)})
+    skips = target_skips(fm, model.toolkit, framework_targets)
+    _write_files(out, {"generation-report.md": generation_report(fm, errors, skips)})
     if fm is not None and fm.skipped:
         report.warnings.append(f"{len(fm.skipped)} scenario(s) could not be generated: {out / 'generation-report.md'}")
     return framework_targets, fm, errors
@@ -441,6 +442,7 @@ def write_kit(
     baseline: Optional[str] = None,
     only_changed: bool = False,
     udid: Optional[str] = None,
+    namespace: Optional[str] = None,
 ) -> KitReport:
     """Write every artifact of a crawl kit to ``output`` and report what was written.
 
@@ -462,6 +464,8 @@ def write_kit(
         assert_values: Also pin observed static text values (TEXT_EQUALS) in the
             generated state tests. Opt-in; off keeps output VISIBLE-only.
         udid: The device the crawl ran on, named in the README's run instructions.
+        namespace: Android: the package the app's R class is in (the Espresso kit imports it),
+            when it is not the installed package; None: assume the installed package.
 
     Returns:
         A :class:`KitReport` with info lines, non-fatal warnings, and whether tests
@@ -525,6 +529,7 @@ def write_kit(
         assert_values=assert_values,
         fuzz=fuzz,
     )
+    model.namespace = namespace
 
     # Coverage artifact — an honest map of what the crawl reached vs what the kit tests
     # (screens reachable/gated/dead-end/unreachable, element + screen test coverage, gaps).
@@ -577,8 +582,10 @@ def write_kit(
     # How many tests each target holds is known only now: coverage.md says that, not the case count.
     from framework.crawler.coverage_report import locator_advice
     from framework.crawler.kit_readme import tests_per_target
+    from framework.crawler.page_kit import target_skips
 
-    coverage.tests = tests_per_target(rendered, sorted(framework_targets), fm, len(model.cases))
+    skips = target_skips(fm, model.toolkit, framework_targets)  # what the Espresso kit alone skips
+    coverage.tests = tests_per_target(rendered, sorted(framework_targets), fm, len(model.cases), skips)
     advice = locator_advice(model.toolkit, model.platform.value, result)
     (out / "coverage.md").write_text(coverage.to_markdown(package, advice), encoding="utf-8", newline="\n")
     (out / "coverage.json").write_text(coverage.to_json(), encoding="utf-8", newline="\n")
@@ -658,6 +665,7 @@ def write_kit(
         udid=udid,
         launch_args=model.launch_args,
         cases=len(model.cases),
+        skips=skips,
     )
     report.info.append(f"How to run it: {out / 'README.md'}")
     return report

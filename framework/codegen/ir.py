@@ -265,6 +265,10 @@ class TestModel:
     # App launch arguments used during the crawl (e.g. skip a login gate). Emitted
     # into the driver setup so generated tests start in the same state the crawl did.
     launch_args: List[str] = field(default_factory=list)
+    # Android: the package the app's R class is generated in — its module's Gradle namespace,
+    # read from the source, the build or the installed app (devices.app_metadata). It is not the installed
+    # package when the build adds an applicationIdSuffix. None: not read.
+    namespace: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -276,6 +280,7 @@ class TestModel:
             "toolkit": self.toolkit,
             "stable_ids": self.stable_ids,
             "launch_args": list(self.launch_args),
+            "namespace": self.namespace,
             "cases": [c.to_dict() for c in self.cases],
         }
 
@@ -290,6 +295,7 @@ class TestModel:
             toolkit=data.get("toolkit", "native"),
             stable_ids=bool(data.get("stable_ids", False)),
             launch_args=list(data.get("launch_args", [])),
+            namespace=data.get("namespace"),
             cases=[TestCase.from_dict(c) for c in data.get("cases", [])],
         )
 

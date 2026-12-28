@@ -4,7 +4,8 @@
  * {{ model.description }}
 {% endif %}
  * Android instrumented (Espresso) test for {{ model.app_package }}.
- * Place under src/androidTest/. Espresso runs on-device against the real view
+ * Lives in the app module's src/androidTest/kotlin/mobiscout/ (copy the kit's src/
+ * into the module). Espresso runs on-device against the real view
  * hierarchy — no Appium driver. XPath locators and runtime fallback chains have
  * no Espresso equivalent and are annotated inline where they occur.
  * DO NOT EDIT BY HAND — regenerate from the recorded flow instead.
@@ -49,7 +50,9 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import {{ activity_fqn }}
-import {{ model.app_package }}.R
+{% for line in r_import %}
+{{ line }}
+{% endfor %}
 
 @RunWith(AndroidJUnit4::class)
 class {{ class_name }} {

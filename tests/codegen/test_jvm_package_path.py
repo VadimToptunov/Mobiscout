@@ -21,6 +21,7 @@ from framework.codegen.ir import (
 from framework.codegen.targets import get_emitter
 
 _PACKAGE_RE = re.compile(r"^\s*package\s+([\w.]+)", re.MULTILINE)
+_SOURCE_ROOT = re.compile(r"^src/\w+/(?:java|kotlin)/")
 
 
 def _model() -> TestModel:
@@ -53,6 +54,8 @@ def test_jvm_source_path_matches_its_package(target):
         assert m, f"{target}:{path} declares no package"
         pkg_dir = m.group(1).replace(".", "/")
         parent = path.rsplit("/", 1)[0] if "/" in path else ""
+        # A Gradle source root (Espresso's src/androidTest/kotlin/) is where the package path starts.
+        parent = _SOURCE_ROOT.sub("", parent)
         assert parent == pkg_dir, (
             f"{target}: {path} declares `package {m.group(1)}` but sits at '{parent or '<root>'}' — "
             f"won't compile in place; emit it under '{pkg_dir}/'"
