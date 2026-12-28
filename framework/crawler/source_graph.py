@@ -159,7 +159,7 @@ def source_graph(result: AnalysisResult, app_package: str = "") -> InteractionGr
     composable names (the fingerprint the source pass assigns), so the graph reads."""
     graph = build_graph(source_crawl_result(result), app_package)
     for node in graph.nodes:
-        node.name = node.fingerprint  # the source pass keys screens by their name
+        node.name = node.page = node.fingerprint  # the source pass keys screens by their name
     return graph
 
 

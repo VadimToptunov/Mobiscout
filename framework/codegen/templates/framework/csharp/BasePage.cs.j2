@@ -30,6 +30,7 @@ public abstract class BasePage({{ driver }} driver)
     private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan SettleTimeout = TimeSpan.FromSeconds(5);
     private const int ScrollTries = 4;
+    private static readonly TimeSpan ScrollAfter = TimeSpan.FromSeconds(2); // a screen's time to show an element before a wait scrolls for it
 {% if multi %}
     private static readonly string App = TargetPlatform.App;
     private static readonly By Busy =
@@ -76,26 +77,47 @@ public abstract class BasePage({{ driver }} driver)
         Settle();
     }
 
-    /// <summary>The element, waiting for it to appear and scrolling to reach it if needed.</summary>
+    /// <summary>
+    /// The element, waiting for it to appear — and, once the screen has had <see cref="ScrollAfter"/> to show
+    /// it, scrolling to reach it below the fold, then back where it began when it is not there either — all
+    /// within the one <see cref="Timeout"/>.
+    /// </summary>
     protected IWebElement Find(string name)
     {
+        var started = DateTime.UtcNow;
+        var scrolls = 0;
+        var rewound = false;
         try
         {
-            return Wait(Timeout).Until(_ => Locate(name))!;
+            return Wait(Timeout).Until(_ =>
+            {
+                var found = Locate(name);
+                if (found is not null || DateTime.UtcNow - started < ScrollAfter)
+                {
+                    return found;
+                }
+                if (scrolls < ScrollTries)
+                {
+                    Scroll("down"); // not on screen yet — it may be below the fold
+                    scrolls++;
+                }
+                else if (!rewound)
+                {
+                    // Not below the fold either: scroll back to where the wait began, so an element at
+                    // the top that renders late (a cold start, a feed still loading) is on screen.
+                    for (var i = 0; i < scrolls; i++)
+                    {
+                        Scroll("up");
+                    }
+                    rewound = true;
+                }
+                return null;
+            })!;
         }
         catch (WebDriverTimeoutException)
         {
-            // not on screen yet — it may be below the fold
+            throw new NoSuchElementException($"'{name}' not found on the {Screen} screen within {Timeout.TotalSeconds}s");
         }
-        for (var i = 0; i < ScrollTries; i++)
-        {
-            ScrollDown();
-            if (Locate(name) is { } found)
-            {
-                return found;
-            }
-        }
-        throw new NoSuchElementException($"'{name}' not found on the {Screen} screen within {Timeout.TotalSeconds}s");
     }
 
     /// <summary>
@@ -219,17 +241,17 @@ public abstract class BasePage({{ driver }} driver)
         }
     }
 
-    private void ScrollDown()
+    private void Scroll(string direction)
     {
 {% if multi %}
         if (TargetPlatform.IsIos)
         {
-            Driver.ExecuteScript("mobile: scroll", new Dictionary<string, object> { ["direction"] = "down" });
+            Driver.ExecuteScript("mobile: scroll", new Dictionary<string, object> { ["direction"] = direction });
             return;
         }
 {% endif %}
 {% if ios and not multi %}
-        Driver.ExecuteScript("mobile: scroll", new Dictionary<string, object> { ["direction"] = "down" });
+        Driver.ExecuteScript("mobile: scroll", new Dictionary<string, object> { ["direction"] = direction });
 {% else %}
         var size = Driver.Manage().Window.Size;
         Driver.ExecuteScript(
@@ -240,7 +262,7 @@ public abstract class BasePage({{ driver }} driver)
                 ["top"] = (int)(size.Height * 0.2),
                 ["width"] = (int)(size.Width * 0.8),
                 ["height"] = (int)(size.Height * 0.6),
-                ["direction"] = "down",
+                ["direction"] = direction,
                 ["percent"] = 0.8,
             });
 {% endif %}

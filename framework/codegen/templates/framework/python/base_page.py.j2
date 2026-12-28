@@ -36,6 +36,7 @@ class BasePage:
     TIMEOUT = 10  # seconds an element may take to appear
     POLL = 0.25  # how often a wait re-checks — condition-based, never a fixed sleep
     SCROLL_TRIES = 4  # scrolls tried for a below-the-fold element before giving up
+    SCROLL_AFTER = 2  # seconds a screen has to show an element before a wait scrolls for it
     SETTLE_TIMEOUT = 5  # longest a loading spinner is waited out after an action
 {% if multi %}
     BUSY_XPATH = {"android": "//android.widget.ProgressBar", "ios": "//XCUIElementTypeActivityIndicator"}[PLATFORM]
@@ -91,19 +92,33 @@ class BasePage:
         return None
 
     def _find(self, name):
-        """The element, waiting for it to appear and scrolling to reach it if needed."""
-        try:
-            return WebDriverWait(self.driver, self.TIMEOUT, poll_frequency=self.POLL).until(
-                lambda _driver: self._locate(name) or False
-            )
-        except TimeoutException:
-            pass
-        for _ in range(self.SCROLL_TRIES):
-            self._scroll_down()
+        """The element, waiting for it to appear — and, once the screen has had SCROLL_AFTER to
+        show it, scrolling to reach it below the fold, then back where it began when it is not there
+        either — all within the one TIMEOUT."""
+        started, scrolls, rewound = time.monotonic(), 0, False
+
+        def located(_driver):
+            nonlocal scrolls, rewound
             found = self._locate(name)
-            if found is not None:
-                return found
-        raise NoSuchElementException(f"{name!r} not found on the {self.SCREEN} screen within {self.TIMEOUT}s")
+            if found is not None or time.monotonic() - started < self.SCROLL_AFTER:
+                return found or False
+            if scrolls < self.SCROLL_TRIES:
+                self._scroll("down")  # not on screen yet — it may be below the fold
+                scrolls += 1
+            elif not rewound:
+                # Not below the fold either: scroll back to where the wait began, so an element at
+                # the top that renders late (a cold start, a feed still loading) is on screen.
+                for _ in range(scrolls):
+                    self._scroll("up")
+                rewound = True
+            return False
+
+        try:
+            return WebDriverWait(self.driver, self.TIMEOUT, poll_frequency=self.POLL).until(located)
+        except TimeoutException:
+            raise NoSuchElementException(
+                f"{name!r} not found on the {self.SCREEN} screen within {self.TIMEOUT}s"
+            ) from None
 
     def _on_element(self, name, action):
         """``action`` applied to the element. A screen that re-renders between finding the
@@ -204,14 +219,14 @@ class BasePage:
         except Exception:
             pass
 
-    def _scroll_down(self):
+    def _scroll(self, direction):
 {% if multi %}
         if PLATFORM == "ios":
-            self.driver.execute_script("mobile: scroll", {"direction": "down"})
+            self.driver.execute_script("mobile: scroll", {"direction": direction})
             return
 {% endif %}
 {% if platform == "ios" and not multi %}
-        self.driver.execute_script("mobile: scroll", {"direction": "down"})
+        self.driver.execute_script("mobile: scroll", {"direction": direction})
 {% else %}
         size = self.driver.get_window_size()
         self.driver.execute_script(
@@ -221,7 +236,7 @@ class BasePage:
                 "top": int(size["height"] * 0.2),
                 "width": int(size["width"] * 0.8),
                 "height": int(size["height"] * 0.6),
-                "direction": "down",
+                "direction": direction,
                 "percent": 0.8,
             },
         )

@@ -12,6 +12,7 @@
 const TIMEOUT = 10000; // ms an element may take to appear
 const POLL = 250; // how often a wait re-checks — condition-based, never a fixed pause
 const SCROLL_TRIES = 4; // scrolls tried for a below-the-fold element before giving up
+const SCROLL_AFTER = 2000; // ms a screen has to show an element before a wait scrolls for it
 const SETTLE_TIMEOUT = 5000; // longest a loading spinner is waited out after an action
 {% if multi %}
 /** Which platform this run drives — one suite serves both (MOBISCOUT_PLATFORM: android | ios). */
@@ -68,26 +69,42 @@ export default class BasePage {
         return null;
     }
 
-    /** The element, waiting for it to appear and scrolling to reach it if needed. */
+    /**
+     * The element, waiting for it to appear — and, once the screen has had SCROLL_AFTER to show it,
+     * scrolling to reach it below the fold, then back where it began when it is not there either — all
+     * within the one TIMEOUT.
+     */
     async _find(name) {
+        const started = Date.now();
         let found = null;
+        let scrolls = 0;
+        let rewound = false;
         try {
-            await driver.waitUntil(async () => (found = await this._locate(name)) !== null, {
-                timeout: TIMEOUT,
-                interval: POLL,
-            });
+            await driver.waitUntil(
+                async () => {
+                    found = await this._locate(name);
+                    if (found !== null || Date.now() - started < SCROLL_AFTER) {
+                        return found !== null;
+                    }
+                    if (scrolls < SCROLL_TRIES) {
+                        await this._scroll('down'); // not on screen yet — it may be below the fold
+                        scrolls += 1;
+                    } else if (!rewound) {
+                        // Not below the fold either: scroll back to where the wait began, so an element
+                        // at the top that renders late (a cold start, a feed still loading) is on screen.
+                        for (let i = 0; i < scrolls; i += 1) {
+                            await this._scroll('up');
+                        }
+                        rewound = true;
+                    }
+                    return false;
+                },
+                { timeout: TIMEOUT, interval: POLL },
+            );
             return found;
         } catch {
-            // not on screen yet — it may be below the fold
+            throw new Error(`'${name}' not found on the ${this.screen} screen within ${TIMEOUT / 1000}s`);
         }
-        for (let i = 0; i < SCROLL_TRIES; i += 1) {
-            await this._scrollDown();
-            found = await this._locate(name);
-            if (found) {
-                return found;
-            }
-        }
-        throw new Error(`'${name}' not found on the ${this.screen} screen within ${TIMEOUT / 1000}s`);
     }
 
     async _isVisible(name) {
@@ -188,15 +205,15 @@ export default class BasePage {
         }
     }
 
-    async _scrollDown() {
+    async _scroll(direction) {
 {% if multi %}
         if (IOS) {
-            await driver.execute('mobile: scroll', { direction: 'down' });
+            await driver.execute('mobile: scroll', { direction });
             return;
         }
 {% endif %}
 {% if ios and not multi %}
-        await driver.execute('mobile: scroll', { direction: 'down' });
+        await driver.execute('mobile: scroll', { direction });
 {% else %}
         const { width, height } = await driver.getWindowSize();
         await driver.execute('mobile: scrollGesture', {
@@ -204,7 +221,7 @@ export default class BasePage {
             top: Math.round(height * 0.2),
             width: Math.round(width * 0.8),
             height: Math.round(height * 0.6),
-            direction: 'down',
+            direction,
             percent: 0.8,
         });
 {% endif %}

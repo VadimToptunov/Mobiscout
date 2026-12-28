@@ -447,11 +447,16 @@ def test_ios_text_selector_emits_xcuitest_locator(target_id: str):
 @pytest.mark.parametrize("target_id", _ALL_APPIUM_TARGETS)
 def test_android_text_selector_still_uses_uiautomator(target_id: str):
     """Guard the other half of the fix: an Android model must keep emitting the
-    UiAutomator text() selector — the iOS branch must not regress Android."""
+    UiAutomator text() selector — the iOS branch must not regress Android. The Python
+    kits locate it by @text XPath instead: Appium-Python-Client 6.8 deprecates
+    ANDROID_UIAUTOMATOR (live gates 2026-12-27, NIA-8)."""
     src = "\n".join(get_emitter(target_id).emit(_text_only_model(Platform.ANDROID)).values())
     # "Welcome" is embedded in a host-language literal, so its quotes may be
-    # backslash-escaped; assert on the UiAutomator expression, not exact quoting.
-    assert "UiSelector().text(" in src, f"{target_id} dropped the Android UiAutomator text selector"
+    # backslash-escaped; assert on the locator expression, not exact quoting.
+    if target_id.startswith("python"):
+        assert "@text=" in src and "ANDROID_UIAUTOMATOR" not in src, f"{target_id} uses a deprecated locator"
+    else:
+        assert "UiSelector().text(" in src, f"{target_id} dropped the Android UiAutomator text selector"
     assert "Welcome" in src
     assert "@label=" not in src, f"{target_id} wrongly emitted an iOS label XPath for an Android model"
 

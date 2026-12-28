@@ -14,7 +14,7 @@ from typing import List, Tuple
 from framework.codegen.emitters._bdd_common import collect_targets, target_key  # noqa: F401
 from framework.codegen.emitters._escape import make_escaper
 from framework.codegen.ir import Selector, SelectorStrategy, TestModel
-from framework.codegen.emitters._naming import ios_text_xpath, ua_escape
+from framework.codegen.emitters._naming import android_text_xpath, ios_text_xpath
 from framework.codegen.keys import keycode  # noqa: F401  (re-exported for emitter filters)
 
 # Abstract strategy -> AppiumBy member used in generated Python code.
@@ -23,10 +23,11 @@ APPIUM_BY = {
     SelectorStrategy.ACCESSIBILITY_ID: "AppiumBy.ACCESSIBILITY_ID",
     SelectorStrategy.XPATH: "AppiumBy.XPATH",
     SelectorStrategy.CLASS_NAME: "AppiumBy.CLASS_NAME",
-    # Android text -> uiautomator selector; readable and stable enough for v1.
-    # iOS has no UiAutomator; a TEXT selector is rendered as an XPath-by-label
-    # instead (see by_value / locator_value), so this entry is Android-only.
-    SelectorStrategy.TEXT: "AppiumBy.ANDROID_UIAUTOMATOR",
+    # A TEXT selector is an XPath on both platforms (see locator_value): by @text on Android
+    # (Appium-Python-Client 6.8 deprecates ANDROID_UIAUTOMATOR, and the ANDROID_PREDICATE it
+    # suggests needs client 6.8 and UiAutomator2 10.2 — the kit allows client 4.0), by
+    # @label/@name on iOS, which has no UiAutomator.
+    SelectorStrategy.TEXT: "AppiumBy.XPATH",
     # Flutter Route B — appium-flutter-integration-driver finders. These AppiumBy
     # members carry the W3C strategy strings "-flutter key" / "-flutter semantics
     # label" / "-flutter text" / "-flutter type"; the raw value needs no wrapping.
@@ -51,19 +52,14 @@ py_str = make_escaper('"')
 def locator_value(sel: Selector, platform: str = "android") -> str:
     """Produce the locator value string as it should appear in Python."""
     if sel.strategy is SelectorStrategy.TEXT:
-        if platform == "ios":
-            # iOS has no UiAutomator text() strategy — match @label/@name by XPath.
-            return py_str(ios_text_xpath(sel.value))
-        # ua_escape handles the inner UiAutomator string layer; py_str the outer
-        # Python literal (two nested string contexts).
-        return py_str(f'new UiSelector().text("{ua_escape(sel.value)}")')
+        # By XPath: @label/@name on iOS (no UiAutomator there), @text on Android.
+        return py_str(ios_text_xpath(sel.value) if platform == "ios" else android_text_xpath(sel.value))
     return py_str(sel.value)
 
 
 def by_value(sel: Selector, platform: str = "android") -> str:
     """Render a ``(AppiumBy.X, "value")`` tuple for the _find helper."""
-    strategy = SelectorStrategy.XPATH if (sel.strategy is SelectorStrategy.TEXT and platform == "ios") else sel.strategy
-    return f"({APPIUM_BY[strategy]}, {locator_value(sel, platform)})"
+    return f"({APPIUM_BY[sel.strategy]}, {locator_value(sel, platform)})"
 
 
 def locator_chain(sel: Selector, platform: str = "android") -> str:

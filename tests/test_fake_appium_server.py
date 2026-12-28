@@ -130,3 +130,18 @@ def test_a_grant_after_the_app_asked_leaves_its_dialog_over_it():
         _execute(server, sid, "mobile: changePermissions", {"permissions": "all", "action": "grant"})
         _start_app(server, sid)
         assert _finds(server, sid, "go") == []
+
+
+def test_a_uiselector_text_lookup_finds_and_taps_what_the_text_xpath_names():
+    # The app model holds Android text as //*[@text=...] (the Python kits' spelling); the JVM and
+    # .NET kits ask for the same element as new UiSelector().text(...), as a device resolves it.
+    shown = ["xpath", "//*[@text='Say \"hi\"']"]
+    model = {"screens": [[shown], [["id", "arrived"]]], "transitions": [[0, *shown, 1]]}
+    with FakeAppiumServer(model) as server:
+        sid = _session(server)
+        partial = {"using": "-android uiautomator", "value": 'new UiSelector().text("Say")'}
+        assert _call(server, "POST", f"/session/{sid}/elements", partial)[1] == []
+        exact = {"using": "-android uiautomator", "value": 'new UiSelector().text("Say \\"hi\\"")'}
+        _, ref = _call(server, "POST", f"/session/{sid}/element", exact)
+        _call(server, "POST", f"/session/{sid}/element/{ref[ELEMENT_KEY]}/click")
+        assert _call(server, "POST", f"/session/{sid}/elements", {"using": "id", "value": "arrived"})[1]

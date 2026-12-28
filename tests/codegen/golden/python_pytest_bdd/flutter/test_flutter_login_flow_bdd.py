@@ -48,6 +48,49 @@ def _scroll_down(driver):
         "direction": "down", "percent": 0.8,
     })
 
+
+def _xpath_literal(text):
+    """``text`` as an XPath string literal, whatever quotes it holds (concat() for both kinds)."""
+    if '"' not in text:
+        return f'"{text}"'
+    if "'" not in text:
+        return f"'{text}'"
+    return "concat(" + ", '\"', ".join(f'"{part}"' for part in text.split('"')) + ")"
+
+
+_SCROLL_SEARCH_SWIPES = 30  # swipes a scroll-to tries each way: the old UiAutomator scroll-into-view's limit
+
+
+def _scroll_gesture(driver, direction):
+    """One swipe of the screen's first scrollable container (its middle when it has none). True
+    while the content can scroll further that way (the driver's own answer)."""
+    scrollable = driver.find_elements(AppiumBy.XPATH, '//*[@scrollable="true"]')
+    if scrollable:
+        area = {"elementId": scrollable[0].id}
+    else:
+        _s = driver.get_window_size()
+        area = {
+            "left": int(_s["width"] * 0.1), "top": int(_s["height"] * 0.2),
+            "width": int(_s["width"] * 0.8), "height": int(_s["height"] * 0.6),
+        }
+    return bool(driver.execute_script("mobile: scrollGesture", {**area, "direction": direction, "percent": 0.8}))
+
+
+def _scroll_into_view(driver, xpath):
+    """Scroll to the element ``xpath`` finds as the old UiAutomator scroll-into-view did, without
+    its deprecated locator: back to the top of the list, then down a swipe at a time until it
+    shows or the list ends — NoSuchElementException when it never does."""
+    if driver.find_elements(AppiumBy.XPATH, xpath):
+        return
+    for _ in range(_SCROLL_SEARCH_SWIPES):
+        if not _scroll_gesture(driver, "up"):
+            break
+    for _ in range(_SCROLL_SEARCH_SWIPES):
+        if driver.find_elements(AppiumBy.XPATH, xpath) or not _scroll_gesture(driver, "down"):
+            break
+    driver.find_element(AppiumBy.XPATH, xpath)
+
+
 # A generic "busy" indicator per platform — used by _settle to wait out a
 # transition. Not app-specific, so it's a no-op on screens that show no spinner.
 _BUSY_XPATH = "//android.widget.ProgressBar"
@@ -214,8 +257,7 @@ def _long_press(driver, target):
 
 @when(parsers.parse('I scroll to "{target}"'))
 def _scroll_to(driver, target):
-    selector = 'new UiScrollable(new UiSelector().scrollable(true)).scrollIntoView(new UiSelector().textContains("%s"))'
-    driver.find_element(AppiumBy.ANDROID_UIAUTOMATOR, selector % target)
+    _scroll_into_view(driver, f"//*[contains(@text, {_xpath_literal(target)})]")
 
 
 @when(parsers.parse('I open the deep link "{url}"'))

@@ -826,8 +826,11 @@ def _target_commands(target: str, framework: bool, defect_count: int, credential
 def _not_covered_section(coverage: Any, not_generated: int) -> List[str]:
     """What the kit does not test, with where to read more; nothing when it all is."""
     gaps = []
-    if coverage.screens_untested:
-        gaps.append(f"{len(coverage.screens_untested)} reachable screen(s) that no test exercises")
+    partly = [s for s in coverage.screens_untested if 0 < s.untested_states < s.states]
+    if len(coverage.screens_untested) > len(partly):
+        gaps.append(f"{len(coverage.screens_untested) - len(partly)} reachable screen(s) that no test exercises")
+    if partly:
+        gaps.append(f"{len(partly)} screen(s) tested in some of their recorded states, not all")
     if coverage.no_path:
         gaps.append(f"{len(coverage.no_path)} screen(s) mapped with no recorded path from the entry screen")
     if coverage.swipe_only_path:

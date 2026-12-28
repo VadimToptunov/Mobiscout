@@ -39,6 +39,8 @@ public abstract class BasePage {
     protected static final Duration POLL = Duration.ofMillis(250);
     protected static final Duration SETTLE_TIMEOUT = Duration.ofSeconds(5);
     private static final int SCROLL_TRIES = 4;
+    // How long a screen has to show an element before a wait scrolls for it.
+    private static final Duration SCROLL_AFTER = Duration.ofSeconds(2);
 {% if multi %}
     private static final By BUSY = AppiumBy.xpath(
             Platform.IOS ? "//XCUIElementTypeActivityIndicator" : "//android.widget.ProgressBar");
@@ -89,22 +91,38 @@ public abstract class BasePage {
         return null;
     }
 
-    /** The element, waiting for it to appear and scrolling to reach it if needed. */
+    /**
+     * The element, waiting for it to appear — and, once the screen has had SCROLL_AFTER to show it,
+     * scrolling to reach it below the fold, then back where it began when it is not there either — all
+     * within the one TIMEOUT.
+     */
     protected WebElement find(String name) {
+        long started = System.nanoTime();
+        int[] scrolls = {0};
+        boolean[] rewound = {false};
         try {
-            return new WebDriverWait(driver, TIMEOUT, POLL).until(d -> locate(name));
-        } catch (TimeoutException ignored) {
-            // not on screen yet — it may be below the fold
-        }
-        for (int i = 0; i < SCROLL_TRIES; i++) {
-            scrollDown();
-            WebElement found = locate(name);
-            if (found != null) {
+            return new WebDriverWait(driver, TIMEOUT, POLL).until(d -> {
+                WebElement found = locate(name);
+                boolean waited = System.nanoTime() - started >= SCROLL_AFTER.toNanos();
+                if (found == null && waited) {
+                    if (scrolls[0] < SCROLL_TRIES) {
+                        scroll("down"); // not on screen yet — it may be below the fold
+                        scrolls[0]++;
+                    } else if (!rewound[0]) {
+                        // Not below the fold either: scroll back to where the wait began, so an element
+                        // at the top that renders late (a cold start, a feed still loading) is on screen.
+                        for (int i = 0; i < scrolls[0]; i++) {
+                            scroll("up");
+                        }
+                        rewound[0] = true;
+                    }
+                }
                 return found;
-            }
+            });
+        } catch (TimeoutException e) {
+            throw new NoSuchElementException(
+                    "'" + name + "' not found on the " + screen() + " screen within " + TIMEOUT.getSeconds() + "s");
         }
-        throw new NoSuchElementException(
-                "'" + name + "' not found on the " + screen() + " screen within " + TIMEOUT.getSeconds() + "s");
     }
 
     /**
@@ -222,15 +240,15 @@ public abstract class BasePage {
         }
     }
 
-    private void scrollDown() {
+    private void scroll(String direction) {
 {% if multi %}
         if (Platform.IOS) {
-            driver.executeScript("mobile: scroll", Map.of("direction", "down"));
+            driver.executeScript("mobile: scroll", Map.of("direction", direction));
             return;
         }
 {% endif %}
 {% if ios and not multi %}
-        driver.executeScript("mobile: scroll", Map.of("direction", "down"));
+        driver.executeScript("mobile: scroll", Map.of("direction", direction));
 {% else %}
         Dimension size = driver.manage().window().getSize();
         driver.executeScript(
@@ -240,7 +258,7 @@ public abstract class BasePage {
                         "top", (int) (size.getHeight() * 0.2),
                         "width", (int) (size.getWidth() * 0.8),
                         "height", (int) (size.getHeight() * 0.6),
-                        "direction", "down",
+                        "direction", direction,
                         "percent", 0.8));
 {% endif %}
     }

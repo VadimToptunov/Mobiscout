@@ -321,15 +321,18 @@ def test_a_scenario_titled_for_a_tap_makes_that_tap(target, pom):
     titled = 0
     for feature in features:
         for title, body, background in _scenarios(feature):
-            tapped = re.match(r"Tapping (\S+) opens", title)
+            tapped = re.match(r"(?:On [^,]+, t|T)apping (.+?) opens", title)
             if tapped is None:
                 continue
             titled += 1
-            # The flat kits quote the control ('When I tap "X"'), the page-object kits do not.
-            tap = rf'When I tap "?{re.escape(tapped.group(1))}"?$'
+            # The flat kits quote the control ('When I tap "X"'), the page-object kits do not, and
+            # name the screen when another page has the same step ("... on the Home screen").
+            tap = rf'When I tap "?{re.escape(tapped.group(1))}"?( on the .+ screen)?$'
             assert re.search(tap, body, re.M), f"{target}: '{title}' never taps it:\n{body}"
             assert "When I tap" not in background, f"{target}: the Background acts for '{title}'"
-    assert titled >= 4, f"{target}: expected the gate's 'Tapping X opens' scenarios"
+    # The EUR tap's own scenario is a strict prefix of the Transactions state case, which taps it
+    # and checks the screen: three stand alone.
+    assert titled >= 3, f"{target}: expected the gate's 'Tapping X opens' scenarios"
 
 
 def test_a_given_reaches_the_screen_by_the_scenarios_own_taps():

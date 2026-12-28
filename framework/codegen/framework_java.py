@@ -26,7 +26,7 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from framework.codegen.emitters._java_common import by_expr, java_str
 from framework.codegen.emitters._naming import camel, pascal
-from framework.codegen.framework_model import Call, FrameworkModel, PageDef, Scenario, repeated
+from framework.codegen.framework_model import Call, FrameworkModel, PageDef, Scenario, doc_label, repeated
 from framework.codegen.launch_args import intent_extras
 from framework.codegen.ir import Selector
 
@@ -117,7 +117,7 @@ def _methods(fm: FrameworkModel, page: PageDef) -> List[dict]:
     used_enters = {c.element for s in fm.scenarios for c in s.calls if c.page == page.name and c.op == "enter"}
     methods: List[dict] = []
     for e in page.elements:
-        label = e.label or e.key.replace("_", " ")
+        label = doc_label(e)
         base = {"key": e.key, "label": label, "pascal": pascal(e.key), "camel": camel(e.key)}
         entered = e.role == "input" or e.key in used_enters
         if entered:
@@ -141,7 +141,7 @@ def _methods(fm: FrameworkModel, page: PageDef) -> List[dict]:
             {
                 "kind": kind,
                 "key": key,
-                "label": e.label or key.replace("_", " "),
+                "label": doc_label(e),
                 "pascal": pascal(key),
                 "camel": camel(key),
             }

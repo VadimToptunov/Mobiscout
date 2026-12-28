@@ -54,18 +54,35 @@ abstract class BasePage(protected val driver: AppiumDriver) {
     private fun locate(name: String): WebElement? =
         locators.getValue(name).firstNotNullOfOrNull { by -> driver.findElements(by).firstOrNull() }
 
-    /** The element, waiting for it to appear and scrolling to reach it if needed. */
+    /**
+     * The element, waiting for it to appear — and, once the screen has had SCROLL_AFTER to show it,
+     * scrolling to reach it below the fold, then back where it began when it is not there either — all
+     * within the one TIMEOUT.
+     */
     protected fun find(name: String): WebElement {
+        val started = System.nanoTime()
+        var scrolls = 0
+        var rewound = false
         try {
-            WebDriverWait(driver, TIMEOUT, POLL).until { locate(name) }?.let { return it }
+            return WebDriverWait(driver, TIMEOUT, POLL).until {
+                val found = locate(name)
+                val waited = System.nanoTime() - started >= SCROLL_AFTER.toNanos()
+                if (found == null && waited) {
+                    if (scrolls < SCROLL_TRIES) {
+                        scroll("down") // not on screen yet — it may be below the fold
+                        scrolls++
+                    } else if (!rewound) {
+                        // Not below the fold either: scroll back to where the wait began, so an element
+                        // at the top that renders late (a cold start, a feed still loading) is on screen.
+                        repeat(scrolls) { scroll("up") }
+                        rewound = true
+                    }
+                }
+                found
+            }
         } catch (ignored: TimeoutException) {
-            // not on screen yet — it may be below the fold
+            throw NoSuchElementException("'$name' not found on the $screen screen within ${TIMEOUT.seconds}s")
         }
-        repeat(SCROLL_TRIES) {
-            scrollDown()
-            locate(name)?.let { return it }
-        }
-        throw NoSuchElementException("'$name' not found on the $screen screen within ${TIMEOUT.seconds}s")
     }
 
     /**
@@ -158,15 +175,15 @@ abstract class BasePage(protected val driver: AppiumDriver) {
         }
     }
 
-    private fun scrollDown() {
+    private fun scroll(direction: String) {
 {% if multi %}
         if (Platform.IOS) {
-            driver.executeScript("mobile: scroll", mapOf("direction" to "down"))
+            driver.executeScript("mobile: scroll", mapOf("direction" to direction))
             return
         }
 {% endif %}
 {% if ios and not multi %}
-        driver.executeScript("mobile: scroll", mapOf("direction" to "down"))
+        driver.executeScript("mobile: scroll", mapOf("direction" to direction))
 {% else %}
         val size = driver.manage().window().size
         driver.executeScript(
@@ -176,7 +193,7 @@ abstract class BasePage(protected val driver: AppiumDriver) {
                 "top" to (size.height * 0.2).toInt(),
                 "width" to (size.width * 0.8).toInt(),
                 "height" to (size.height * 0.6).toInt(),
-                "direction" to "down",
+                "direction" to direction,
                 "percent" to 0.8,
             ),
         )
@@ -188,6 +205,8 @@ abstract class BasePage(protected val driver: AppiumDriver) {
         val POLL: Duration = Duration.ofMillis(250)
         val SETTLE_TIMEOUT: Duration = Duration.ofSeconds(5)
         const val SCROLL_TRIES = 4
+        // How long a screen has to show an element before a wait scrolls for it.
+        val SCROLL_AFTER: Duration = Duration.ofSeconds(2)
 {% if multi %}
         val BUSY: By =
             AppiumBy.xpath(if (Platform.IOS) "//XCUIElementTypeActivityIndicator" else "//android.widget.ProgressBar")
