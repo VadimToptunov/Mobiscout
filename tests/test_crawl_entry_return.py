@@ -33,7 +33,19 @@ from tests.test_crawler_compose_tabs import TABS as BANK_TABS
 from tests.test_crawler_compose_tabs import ComposeBankDriver
 from tests.test_crawler_compose_tabs import APP as BANK_APP
 from tests.test_crawler_compose_tabs import FP as BANK_FP
-from tests.test_crawler_nav_return import APP, BANK, PODS, UP, App, Phone, _crawl_app, _hierarchy, _lost
+from tests.test_crawler_nav_return import (
+    APP,
+    BANK,
+    LINKS,
+    PODS,
+    UP,
+    App,
+    Phone,
+    _crawl_app,
+    _hierarchy,
+    _lost,
+    _node,
+)
 
 # The app's bare window, as uiautomator dumps it while the activity has not drawn yet (AntennaPod
 # attempt 1, ChaosBank's 433-byte dump after a relaunch): one FrameLayout of the app, nothing in it.
@@ -95,15 +107,17 @@ def test_empty_reads_after_a_cold_launch_are_waited_out_by_time_not_by_a_count()
     assert ("queue", "queue.search") in phone.taps()
 
 
-def test_an_app_that_never_draws_is_reported_as_never_reached(monkeypatch):
-    """AP-21: the app's bare window is not a screen of it. A crawl that never saw the app draw
-    says so; it does not map the empty window and call the app explored."""
+def test_an_app_that_never_draws_ends_early_with_the_blank_screen_diagnosis(monkeypatch):
+    """AP-21: a crawl that never saw the app draw says it ended early on a blank screen; it does
+    not call the app explored. The cause is the blank screen's (still starting, or a canvas the
+    tree does not see into: the empty_screen line), not the device's: the device answered."""
     monkeypatch.setattr(AppCrawler, "_READY_SECONDS", 0.05, raising=False)
     phone = ColdStartPhone(PODS, boot=[], forever=True)
     result = _crawl_app(phone)
-    assert result.screens == {}
     assert result.ended_early and "blank" in result.ended_early
-    assert result.stop_reason == "device_error"
+    assert [g.reason for g in result.not_explored] == ["empty_screen"]
+    assert result.stop_reason == "explored_with_gaps"
+    assert phone.taps() == []
 
 
 def test_a_slow_cold_launch_back_to_the_start_tab_still_walks_it():
@@ -488,3 +502,233 @@ def test_a_control_that_opens_another_app_is_a_hand_off_not_a_transition():
     assert feedback == []
     assert [g.what for g in result.not_explored if g.reason == "external_app"] == ["Feedback"]
     assert phone.current_package() == APP
+
+
+# -- Roots typed into, code forms, a warm browser, slow relaunches, back ids, a lasting loader --
+
+SEARCH_FIELD = (40, 1900, 900, 2040)
+SEARCH_SIDE = (920, 1900, 1040, 2040)
+
+
+class SearchFieldPhone(Phone):
+    """A screen (``search_on``) with a search field whose "Voice search" button turns into "Clear"
+    once text is typed: the common Android search shape. Typing removes a control of the screen,
+    but the screen is still a root of the app, so Back there closes it."""
+
+    def __init__(self, app: App, search_on: str):
+        super().__init__(app)
+        self.search_on, self.query, self.focused = search_on, "", False
+
+    def page_source(self) -> str:
+        page = super().page_source()
+        if self.foreground != APP or self.screen != self.search_on:
+            return page
+        x1, y1, x2, y2 = SEARCH_FIELD
+        field = (
+            f'<node class="android.widget.EditText" resource-id="{APP}:id/search" text="{self.query}" '
+            f'content-desc="" package="{APP}" clickable="true" focusable="true" enabled="true" '
+            f'bounds="[{x1},{y1}][{x2},{y2}]"/>'
+        )
+        side = ("clear", SEARCH_SIDE, "Clear") if self.query else ("mic", SEARCH_SIDE, "Voice search")
+        return page.replace("</node></hierarchy>", field + _node(side) + "</node></hierarchy>")
+
+    def tap(self, x: int, y: int) -> None:
+        if self.foreground == APP and self.screen == self.search_on:
+            for name, (x1, y1, x2, y2) in (("search", SEARCH_FIELD), ("side", SEARCH_SIDE)):
+                if x1 <= x <= x2 and y1 <= y <= y2:
+                    side = "clear" if self.query else "mic"
+                    self.log.append(("tap", self.screen, side if name == "side" else name))
+                    self.focused = name == "search"
+                    if name == "side":
+                        self.query = ""
+                    return
+        super().tap(x, y)
+
+    def type_text(self, text: str) -> None:
+        if self.focused:
+            self.query = text
+
+    def clear_field(self) -> None:
+        if self.focused:
+            self.query = ""
+
+    def hide_keyboard(self) -> None:
+        self.focused = False
+
+    def relaunch(self, package: str) -> bool:
+        self.query = ""
+        return super().relaunch(package)
+
+
+NEWS = App(
+    content={
+        "home": [("home.news", "News"), ("home.about", "About")],
+        "news": [("news.item", "Item")],
+        "about": [("about.licenses", "Licenses")],
+    },
+    opens={("home", "home.news"): "news", ("home", "home.about"): "about"},
+    entry="home",
+)
+
+
+@pytest.mark.parametrize(
+    "app, search_on, clears",
+    [(NEWS, "home", True), (NEWS, "home", False), (PODS, "home", True), (PODS, "queue", True)],
+    ids=["start-screen", "start-screen-no-clear", "start-tab", "other-tab"],
+)
+def test_typing_that_changes_a_root_screen_never_presses_back_there(app, search_on, clears):
+    """typing turns "Voice search" into "Clear" on a root screen (the start screen, a tab's
+    root). Back there would close the app, so the screen is not brought back by Back: clearing
+    what was typed brings the mic back, and a driver that cannot clear a field gets back to the
+    screen the walk's own way (here a cold launch). All of the screen's controls are tapped."""
+    phone = SearchFieldPhone(app, search_on)
+    if not clears:
+        phone.clear_field = None  # type: ignore[assignment,method-assign]
+    result = _crawl_app(phone)
+    assert phone.exits == 0, phone.log
+    own = [rid for rid, _text in app.content[search_on]]
+    tapped = {rid for screen, rid in phone.taps() if screen == search_on}
+    assert set(own) <= tapped, (own, phone.log)
+    assert not _lost(result)
+
+
+SECURITY = App(
+    content={
+        "home": [("home.settings", "Settings")],
+        "settings": [("settings.change", "Change passcode"), ("settings.security", "Security")],
+        "change": [("change.cancel", "Cancel")],
+        "security": [("security.cancel", "Cancel")],
+    },
+    opens={
+        ("home", "home.settings"): "settings",
+        ("settings", "settings.change"): "change",
+        ("settings", "settings.security"): "security",
+        ("change", "change.cancel"): UP,
+        ("security", "security.cancel"): UP,
+    },
+    entry="home",
+)
+
+
+class CodeFormPhone(Phone):
+    """An app that never locks, with two code forms of its own: Settings > Change passcode
+    ("Enter current passcode") and Settings > Security ("Enter PIN code"), each with a field."""
+
+    PROMPTS = {"change": "Enter current passcode", "security": "Enter PIN code"}
+
+    def page_source(self) -> str:
+        page = super().page_source()
+        prompt = self.PROMPTS.get(self.screen) if self.foreground == APP else None
+        if prompt is None:
+            return page
+        extra = (
+            f'<node class="android.widget.TextView" resource-id="" text="{prompt}" content-desc="" '
+            f'package="{APP}" clickable="false" bounds="[40,1300][1040,1360]"/>'
+            f'<node class="android.widget.EditText" resource-id="{APP}:id/code" text="" content-desc="" '
+            f'package="{APP}" clickable="true" focusable="true" bounds="[40,1400][1040,1500]"/>'
+        )
+        return page.replace("</node></hierarchy>", extra + "</node></hierarchy>")
+
+    def type_text(self, text: str) -> None:
+        pass
+
+
+def test_a_code_form_a_control_opens_is_not_taken_for_a_lock_that_came_up_on_its_own():
+    """A control named "Change passcode" says what it opens: no restart for it, and the edge is recorded.
+    "Security" does not, so the crawl first takes its PIN form for a re-lock; tapped again after
+    the restart, it opens the form again — the edge is recorded, and the restart's note no longer
+    says a lock came up on its own (the app never locked)."""
+    phone = CodeFormPhone(SECURITY)
+    result = _crawl_app(phone)
+    opened = {t.element.resource_id.rsplit("/", 1)[-1]: t.dst for t in result.transitions if t.kind == "tap"}
+    forms = {
+        fp for fp, screen in result.screens.items() if any(e.resource_id.endswith("/code") for e in screen.elements)
+    }
+    assert opened.get("settings.change") in forms, opened
+    assert opened.get("settings.security") in forms, opened
+    assert phone.log.count(("relaunch",)) <= 2, phone.log  # the start, then at most Security's retry
+    assert len(result.restarts) == phone.log.count(("relaunch",)) - 1
+    for note in result.restarts:
+        assert "Security" in note and "not a lock that came up on its own" in note, note
+    assert not any("Change passcode" in note for note in result.restarts)
+
+
+class WarmChromePhone(HandOffPhone):
+    """NIA-12 with a warm Chrome: it is already in front when the screen is read after the tap
+    (the foreground check right after the tap still saw the app)."""
+
+    def current_package(self) -> str:
+        return self.foreground
+
+    def page_source(self) -> str:
+        if self.chrome_in is not None:
+            self.foreground, self.chrome_in = "com.android.chrome", None
+        return super().page_source()
+
+
+def test_a_hand_off_seen_only_in_the_post_tap_read_is_a_hand_off_not_an_unreadable_screen():
+    """the read after Feedback shows Chrome. That is the hand-off, in the ledger as such —
+    not "a tap there got no answer from the device" — and nothing is done in Chrome but Back."""
+    phone = WarmChromePhone(NIA)
+    result = _crawl_app(phone)
+    assert [(g.reason, g.what) for g in result.not_explored] == [("external_app", "Feedback")]
+    after = phone.log[phone.log.index(("tap", "settings", "settings.feedback")) + 1 :]
+    assert after[0] == ("back", "chrome"), after[:3]
+    assert phone.current_package() == APP
+
+
+class OneSlowLaunchPhone(ColdStartPhone):
+    """The ``slow``-th cold launch shows the app's loader for longer than the crawl waits (a busy
+    emulator); every other launch is quick."""
+
+    def __init__(self, app: App, boot: List[str], slow: int):
+        super().__init__(app, boot)
+        self.slow = slow
+
+    def relaunch(self, package: str) -> bool:
+        ok = super().relaunch(package)
+        self.pending = list(self.boot) if self.relaunches == self.slow else []
+        return ok
+
+
+def test_a_cold_launch_that_was_still_loading_does_not_give_the_start_screen_up(monkeypatch):
+    """Home has no tab to get back by (LINKS: its tab is not clickable while selected, and its
+    links open other tabs), so each return to it is a cold launch. One that still showed the
+    loader when the wait ran out is no sign the app opens elsewhere: the next return launches
+    again, and Home's links are all walked. (The 3rd launch is the first return from a link.)"""
+    monkeypatch.setattr(AppCrawler, "_READY_SECONDS", 0.0)
+    phone = OneSlowLaunchPhone(LINKS, boot=[_loader_page(LINKS, "home")] * 20, slow=3)
+    result = _crawl_app(phone)
+    assert phone.relaunches >= 4, phone.log  # the slow one is followed by another
+    assert {("home", "home.toMarkets"), ("home", "home.toCard")} <= set(phone.taps())
+    assert not _lost(result)
+
+
+@pytest.mark.parametrize(
+    "rid", ["menu_zh.back", "menu_zh.close"], ids=["compose-testtag-back", "compose-testtag-close"]
+)
+def test_a_back_control_is_known_by_its_id_when_its_label_is_not_english(rid):
+    """after the language switch the menu's back reads "返回". Its id still says what it is,
+    so the home it closes onto is not left by Back (which exits the app there)."""
+    content = {
+        **WONDERS_ZH.content,
+        "menu_zh": [(rid, "返回"), ("menu_zh.petra", "佩特拉"), ("menu_zh.lang", "English")],
+    }
+    opens = {k: v for k, v in WONDERS_ZH.opens.items() if k != ("menu_zh", "menu_zh.back")}
+    app = App(content=content, opens={**opens, ("menu_zh", rid): "home_zh"}, entry="home", in_place={"menu_zh": None})
+    app.roots.add("home_zh")
+    phone = LanguagePhone(app)
+    _crawl_app(phone)
+    assert phone.exits == 0, phone.log
+
+
+def test_a_start_screen_still_loading_when_the_wait_ran_out_is_in_the_ledger(monkeypatch):
+    """the loader outlasted the wait. The crawl starts from it, but says so: a still_loading
+    line on the start screen, so the crawl does not read as having explored everything."""
+    monkeypatch.setattr(AppCrawler, "_READY_SECONDS", 0.0)
+    phone = ColdStartPhone(PODS, boot=[_loader_page(PODS, "home")] * 3)
+    result = _crawl_app(phone)
+    loader = parse_screen(_loader_page(PODS, "home")).fingerprint
+    assert next(iter(result.screens)) == loader
+    assert [g.where for g in result.not_explored if g.reason == "still_loading"] == [{loader: 1}]
+    assert result.stop_reason != "explored"

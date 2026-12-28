@@ -199,7 +199,8 @@ BUDGET_STOPS = ("step_budget", "time_budget", "novelty_plateau")
 # screen the crawl lost its way back to, a tab it could not explore because a keyboard it raised
 # covered the tab bar, a tab whose tap brought up a screen another tab had already opened, a
 # tab a gate kept coming up in place of, a tab never tapped because the crawl could not get back
-# to a screen showing the tab bar, a screen it could read nothing on, a control opening
+# to a screen showing the tab bar, a screen it could read nothing on, a start screen still showing
+# the app's loading indicator when the crawl's wait for it ran out, a control opening
 # a screen the device returned nothing for, a control that stayed disabled however the crawl
 # filled or toggled its screen, a control that opens another app, a control leading past the
 # depth limit, a control opening a terminal obstacle the crawl never goes past (see
@@ -217,6 +218,7 @@ NOT_EXPLORED_REASONS = (
     "gate_over_tab",
     "tab_bar_lost",
     "empty_screen",
+    "still_loading",
     "unreadable_screen",
     "disabled",
     "external_app",
