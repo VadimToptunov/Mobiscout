@@ -12,6 +12,7 @@
 const TIMEOUT = 10000; // ms an element may take to appear
 const POLL = 250; // how often a wait re-checks — condition-based, never a fixed pause
 const SCROLL_TRIES = 4; // scrolls tried for a below-the-fold element before giving up
+const SCROLL_AFTER = 2000; // ms a screen has to show an element before a wait scrolls for it
 const SETTLE_TIMEOUT = 5000; // longest a loading spinner is waited out after an action
 {% if multi %}
 /** Which platform this run drives — one suite serves both (MOBISCOUT_PLATFORM: android | ios). */
@@ -68,26 +69,30 @@ export default class BasePage {
         return null;
     }
 
-    /** The element, waiting for it to appear and scrolling to reach it if needed. */
+    /**
+     * The element, waiting for it to appear — and, once the screen has had SCROLL_AFTER to show it,
+     * scrolling to reach it below the fold — all within the one TIMEOUT.
+     */
     async _find(name) {
+        const started = Date.now();
         let found = null;
+        let scrolls = 0;
         try {
-            await driver.waitUntil(async () => (found = await this._locate(name)) !== null, {
-                timeout: TIMEOUT,
-                interval: POLL,
-            });
+            await driver.waitUntil(
+                async () => {
+                    found = await this._locate(name);
+                    if (found === null && Date.now() - started >= SCROLL_AFTER && scrolls < SCROLL_TRIES) {
+                        await this._scrollDown(); // not on screen yet — it may be below the fold
+                        scrolls += 1;
+                    }
+                    return found !== null;
+                },
+                { timeout: TIMEOUT, interval: POLL },
+            );
             return found;
         } catch {
-            // not on screen yet — it may be below the fold
+            throw new Error(`'${name}' not found on the ${this.screen} screen within ${TIMEOUT / 1000}s`);
         }
-        for (let i = 0; i < SCROLL_TRIES; i += 1) {
-            await this._scrollDown();
-            found = await this._locate(name);
-            if (found) {
-                return found;
-            }
-        }
-        throw new Error(`'${name}' not found on the ${this.screen} screen within ${TIMEOUT / 1000}s`);
     }
 
     async _isVisible(name) {

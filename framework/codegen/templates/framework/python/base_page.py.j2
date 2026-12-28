@@ -36,6 +36,7 @@ class BasePage:
     TIMEOUT = 10  # seconds an element may take to appear
     POLL = 0.25  # how often a wait re-checks — condition-based, never a fixed sleep
     SCROLL_TRIES = 4  # scrolls tried for a below-the-fold element before giving up
+    SCROLL_AFTER = 2  # seconds a screen has to show an element before a wait scrolls for it
     SETTLE_TIMEOUT = 5  # longest a loading spinner is waited out after an action
 {% if multi %}
     BUSY_XPATH = {"android": "//android.widget.ProgressBar", "ios": "//XCUIElementTypeActivityIndicator"}[PLATFORM]
@@ -91,19 +92,24 @@ class BasePage:
         return None
 
     def _find(self, name):
-        """The element, waiting for it to appear and scrolling to reach it if needed."""
-        try:
-            return WebDriverWait(self.driver, self.TIMEOUT, poll_frequency=self.POLL).until(
-                lambda _driver: self._locate(name) or False
-            )
-        except TimeoutException:
-            pass
-        for _ in range(self.SCROLL_TRIES):
-            self._scroll_down()
+        """The element, waiting for it to appear — and, once the screen has had SCROLL_AFTER to
+        show it, scrolling to reach it below the fold — all within the one TIMEOUT."""
+        started, scrolls = time.monotonic(), 0
+
+        def located(_driver):
+            nonlocal scrolls
             found = self._locate(name)
-            if found is not None:
-                return found
-        raise NoSuchElementException(f"{name!r} not found on the {self.SCREEN} screen within {self.TIMEOUT}s")
+            if found is None and scrolls < self.SCROLL_TRIES and time.monotonic() - started >= self.SCROLL_AFTER:
+                self._scroll_down()  # not on screen yet — it may be below the fold
+                scrolls += 1
+            return found or False
+
+        try:
+            return WebDriverWait(self.driver, self.TIMEOUT, poll_frequency=self.POLL).until(located)
+        except TimeoutException:
+            raise NoSuchElementException(
+                f"{name!r} not found on the {self.SCREEN} screen within {self.TIMEOUT}s"
+            ) from None
 
     def _on_element(self, name, action):
         """``action`` applied to the element. A screen that re-renders between finding the

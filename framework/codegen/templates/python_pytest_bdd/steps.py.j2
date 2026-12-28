@@ -324,8 +324,13 @@ def _scroll_to(driver, target):
 {% if model.platform.value == "ios" %}
     driver.execute_script("mobile: scroll", {"predicateString": f'name == "{target}" OR label == "{target}"', "toVisible": True})
 {% else %}
-    selector = 'new UiScrollable(new UiSelector().scrollable(true)).scrollIntoView(new UiSelector().textContains("%s"))'
-    driver.find_element(AppiumBy.ANDROID_UIAUTOMATOR, selector % target)
+    quote = "'" if '"' in target else '"'
+    contains = f"//*[contains(@text, {quote}{target}{quote})]"
+    for _ in range(SCROLL_TRIES):  # scroll until the text is on screen
+        if driver.find_elements(AppiumBy.XPATH, contains):
+            return
+        _scroll_down(driver)
+    driver.find_element(AppiumBy.XPATH, contains)  # still off screen: NoSuchElementException
 {% endif %}
 
 

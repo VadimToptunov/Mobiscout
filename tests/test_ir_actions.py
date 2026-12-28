@@ -52,8 +52,10 @@ def test_python_pytest_renders_and_compiles(platform):
     _compiles(code)
     if platform is Platform.ANDROID:
         assert "mobile: deepLink" in code
-        # Android emits the UiAutomator2-only gestures.
-        assert "longClickGesture" in code and "scrollIntoView" in code and "press_keycode(4)" in code
+        # Android emits the UiAutomator2-only gestures; scrolls to a text by XPath, not through the
+        # ANDROID_UIAUTOMATOR strategy Appium-Python-Client 6.8 deprecates.
+        assert "longClickGesture" in code and "contains(@text, " in code and "press_keycode(4)" in code
+        assert "ANDROID_UIAUTOMATOR" not in code
     else:
         assert 'driver.get("myapp://profile")' in code
         # iOS emits XCUITest gestures, never the Android-only calls (which throw on a real iOS run).

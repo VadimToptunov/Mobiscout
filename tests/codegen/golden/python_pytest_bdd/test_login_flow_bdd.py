@@ -35,7 +35,7 @@ LOCATORS = {
     "password_field": [(AppiumBy.ID, "password_field")],
     "otp_field": [(AppiumBy.ID, "otp_field")],
     "login_btn": [(AppiumBy.ACCESSIBILITY_ID, "login_btn")],
-    "Welcome": [(AppiumBy.ANDROID_UIAUTOMATOR, "new UiSelector().text(\"Welcome\")")],
+    "Welcome": [(AppiumBy.XPATH, "//*[@text=\"Welcome\"]")],
 }
 
 
@@ -281,8 +281,13 @@ def _long_press(driver, target):
 
 @when(parsers.parse('I scroll to "{target}"'))
 def _scroll_to(driver, target):
-    selector = 'new UiScrollable(new UiSelector().scrollable(true)).scrollIntoView(new UiSelector().textContains("%s"))'
-    driver.find_element(AppiumBy.ANDROID_UIAUTOMATOR, selector % target)
+    quote = "'" if '"' in target else '"'
+    contains = f"//*[contains(@text, {quote}{target}{quote})]"
+    for _ in range(SCROLL_TRIES):  # scroll until the text is on screen
+        if driver.find_elements(AppiumBy.XPATH, contains):
+            return
+        _scroll_down(driver)
+    driver.find_element(AppiumBy.XPATH, contains)  # still off screen: NoSuchElementException
 
 
 @when(parsers.parse('I open the deep link "{url}"'))

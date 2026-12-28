@@ -87,11 +87,51 @@ def ios_text_xpath(value: str) -> str:
     both. The result is a plain XPath string; each language's own literal
     escaper wraps it for its host syntax.
     """
-    if '"' not in value:
-        lit = f'"{value}"'
-    elif "'" not in value:
-        lit = f"'{value}'"
-    else:  # contains both quote kinds — build a concat() literal
-        pieces = value.split('"')
-        lit = "concat(" + ", '\"', ".join(f'"{p}"' for p in pieces) + ")"
+    lit = _xpath_string(value)
     return f"//*[@label={lit} or @name={lit}]"
+
+
+def android_text_xpath(value: str) -> str:
+    """An XPath that locates an Android element by its exact visible text (``@text``) — what
+    ``new UiSelector().text(...)`` matches, through a strategy no Appium client deprecates.
+    Quote-safe as :func:`ios_text_xpath`."""
+    return f"//*[@text={_xpath_string(value)}]"
+
+
+def android_text_contains_xpath(value: str) -> str:
+    """An XPath that finds the Android element whose visible text contains ``value`` — what
+    ``new UiSelector().textContains(...)`` matches. Quote-safe as :func:`ios_text_xpath`."""
+    return f"//*[contains(@text, {_xpath_string(value)})]"
+
+
+def _xpath_string(value: str) -> str:
+    """``value`` as an XPath string literal: in whichever quote it lacks, or ``concat()`` if it
+    has both."""
+    if '"' not in value:
+        return f'"{value}"'
+    if "'" not in value:
+        return f"'{value}'"
+    pieces = value.split('"')  # contains both quote kinds — build a concat() literal
+    return "concat(" + ", '\"', ".join(f'"{p}"' for p in pieces) + ")"
+
+
+# An id naming an app's tab bar (``tabBar.card``, ``bottom_navigation_home``).
+TAB_BAR_ID = re.compile(r"tab[._-]?bar|bottom[._-]?nav", re.IGNORECASE)
+
+# An Android view id's package prefix (``de.danoeh.antennapod:id/``).
+_ANDROID_ID_PREFIX = re.compile(r"^[\w.]+:id/")
+
+
+def id_words(ident: str) -> str:
+    """An id (a resource id, a testTag, a list's id prefix) as the words in it: its namespace (the
+    screen it is on) dropped, the rest read last part first, camelCase and underscores split —
+    ``home.notificationsBell`` -> "notifications bell", ``markets.segment.stocks`` -> "stocks
+    segment", ``tabBar.portfolio`` -> "portfolio tab", ``de.pkg:id/filter_chips`` -> "filter chips"."""
+    parts = [p for p in re.split(r"[.:/]", _ANDROID_ID_PREFIX.sub("", ident)) if p]
+    tab = len(parts) > 1 and bool(TAB_BAR_ID.search(parts[0]))
+    words = [
+        w if w.isupper() else w.lower()
+        for part in reversed(parts[1:] if len(parts) > 1 else parts)
+        for w in re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+", part)
+    ]
+    return " ".join(words + (["tab"] if tab else [])) or ident

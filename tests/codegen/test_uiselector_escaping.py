@@ -22,12 +22,13 @@ def _text_sel(value):
     return Selector(strategy=SelectorStrategy.TEXT, value=value)
 
 
-def test_python_text_locator_is_valid_balanced_uiautomator():
-    # locator_value returns a Python string *literal*; evaluate it and assert the
-    # runtime UiAutomator expression has the inner quotes escaped (== balanced).
+def test_python_text_locator_is_a_balanced_xpath():
+    # locator_value returns a Python string *literal*; evaluate it and assert the runtime XPath
+    # quotes the text in the quote it lacks (== balanced). Python kits locate text by XPath:
+    # Appium-Python-Client 6.8 deprecates ANDROID_UIAUTOMATOR.
     out = locator_value(_text_sel('Say "hi"'))
     runtime = ast.literal_eval(out)
-    assert runtime == 'new UiSelector().text("Say \\"hi\\"")'
+    assert runtime == """//*[@text='Say "hi"']"""
 
 
 def test_java_kotlin_text_expr_escape_quote():

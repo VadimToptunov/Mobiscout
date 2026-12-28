@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Tuple
 
-from framework.codegen.emitters._naming import snake
+from framework.codegen.emitters._naming import android_text_contains_xpath, snake
 from framework.codegen.emitters._naming import ua_escape
 from framework.codegen.emitters._python_common import DOTENV_CODE, TOTP_CODE, by_value, keycode, py_str
 from framework.codegen.emitters.base import Emitter
@@ -34,9 +34,10 @@ class PythonPytestEmitter(Emitter):
     _platform: str = "android"
 
     def _register_filters(self) -> None:
-        # by_value is platform-aware (TEXT -> UiAutomator on Android, XPath-by-label
-        # on iOS); bind the current model's platform captured at emit time.
+        # by_value is platform-aware (TEXT -> XPath by @text on Android, by label on iOS);
+        # bind the current model's platform captured at emit time.
         self.env.filters["by_value"] = lambda sel: by_value(sel, self._platform)
+        self.env.filters["text_contains_xpath"] = android_text_contains_xpath
         self.env.filters["ua_escape"] = ua_escape
         self.env.filters["py_str"] = py_str
         self.env.filters["keycode"] = keycode

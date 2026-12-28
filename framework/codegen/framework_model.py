@@ -23,9 +23,10 @@ import keyword
 import re
 from collections import Counter
 from dataclasses import dataclass, field, replace
-from typing import AbstractSet, Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
-from framework.codegen.emitters._naming import pascal, snake
+from framework.codegen.emitters._naming import TAB_BAR_ID as _TAB_BAR_ID
+from framework.codegen.emitters._naming import id_words, pascal, snake
 from framework.codegen.ir import (
     ActionType,
     AssertionType,
@@ -41,6 +42,7 @@ from framework.crawler.models import CrawlElement, CrawlResult, CrawlScreen, is_
 from framework.crawler.screen_union import ScreenAnalysis, analyze
 from framework.crawler.to_codegen import (
     _ASSERTABLE_SCORE,
+    _BAR_CLASSES,
     Chrome,
     Owned,
     _assertable,
@@ -104,6 +106,16 @@ class ElementDef:
     # A collection: the ``id()`` of each crawled element it stands for -> the index of the item it
     # is, or is in — what a call on item N (or a check that the list shows its first) exercises.
     indexes: Dict[int, int] = field(default_factory=dict, repr=False, compare=False)
+    # True for an item of the app's tab bar (:func:`_in_tab_bar`): app-wide navigation, which opens
+    # the same page from every page that shows it. Never rendered.
+    tab: bool = field(default=False, repr=False, compare=False)
+    # True when its locator finds an element on every other page too, and there are at least two
+    # (a bottom bar's label the chrome count missed): seeing it proves nothing about this page.
+    # With one other page, sharing a control is no sign of app-wide chrome. Never rendered.
+    everywhere: bool = field(default=False, repr=False, compare=False)
+    # True for an empty state's content (:func:`_in_empty_state`: a "Welcome" panel, "No saved
+    # updates"): gone once the account holds data, so no check rests on it. Never rendered.
+    transient: bool = field(default=False, repr=False, compare=False)
 
 
 @dataclass
@@ -132,6 +144,9 @@ class PageDef:
     # Each crawled element in a list (:func:`_node`) -> (the collection's key, its item's index):
     # which item a crawled tap was on. Never rendered.
     items: Dict[tuple, Tuple[str, Optional[int]]] = field(default_factory=dict, repr=False, compare=False)
+    # The screen states (fingerprints) this page holds, ``fingerprint`` first: what the coverage
+    # report counts a call on the page against. Never rendered.
+    states: List[str] = field(default_factory=list, repr=False, compare=False)
 
     @property
     def class_name(self) -> str:
@@ -427,18 +442,19 @@ def _page_groups(result: CrawlResult, app_package: str, analysis: ScreenAnalysis
 
 def _page_names(
     result: CrawlResult, app_package: str, chrome: Chrome, analysis: Optional[ScreenAnalysis] = None
-) -> Dict[str, Tuple[str, str, str]]:
-    """Per screen: (class stem, title, name). The stem is unique — two screens titled the same
+) -> Dict[str, Tuple[str, str, str, str]]:
+    """Per screen: (class stem, title, name, its page's name). The stem is unique — two screens titled the same
     are AccountPage / Account5Page, the number being the second one's place in the crawl,
     re-checked since a numbered stem can itself be taken ("Step 3", "Step", "Step" -> Step3,
     Step, Step4); the name is the title numbered the same way ("Account 5"), which the
     reports use, so a screen reads the same in them as in its page class. States of one logical
     screen (:func:`screen_union.analyze`: a segment picked, a toggle flipped) are one page, named
-    after the first of them the crawl recorded. The reports list each state apart (their graph and
-    coverage are per state), so the others are named as states of that page: "Markets (state 2)"."""
+    after the first of them the crawl recorded. A state the reports list apart (the inventory, the
+    flows) is named as a state of that page, "Markets (state 2)"; its page's name ("Markets") is
+    what the graph and the coverage report group the states under."""
     analysis = analysis or analyze(result, app_package)
     order = list(result.screens)
-    names: Dict[str, Tuple[str, str, str]] = {}
+    names: Dict[str, Tuple[str, str, str, str]] = {}
     stems: List[str] = []
     for members in _page_groups(result, app_package, analysis, chrome):
         head = members[0]
@@ -451,17 +467,23 @@ def _page_names(
             candidate, n = f"{stem}{n}", n + 1
         stems.append(candidate)
         name = title if candidate == stem else f"{title} {candidate[len(stem):]}"
-        names.update({fp: (candidate, title, name) for fp in members[:1]})
-        names.update({fp: (candidate, title, f"{name} (state {k})") for k, fp in enumerate(members[1:], 2)})
+        names.update({fp: (candidate, title, name, name) for fp in members[:1]})
+        names.update({fp: (candidate, title, f"{name} (state {k})", name) for k, fp in enumerate(members[1:], 2)})
     return {fp: names[fp] for fp in order}
 
 
 def screen_names(result: CrawlResult, app_package: str) -> Dict[str, str]:
     """Each screen's name in the kit's reports (fingerprint -> name): the title its page class is
     named after (HomePage -> "Home"), "Screen N" only when nothing on it names it."""
-    return {
-        fp: name for fp, (_stem, _title, name) in _page_names(result, app_package, _chrome(result, app_package)).items()
-    }
+    return {fp: name for fp, (name, _page) in screen_pages(result, app_package).items()}
+
+
+def screen_pages(result: CrawlResult, app_package: str) -> Dict[str, Tuple[str, str]]:
+    """Each screen state's (name, its page's name) in the kit's reports: ("Markets (state 2)",
+    "Markets") — the states of one logical screen share the page's name, which is what the graph
+    and the coverage report show them as, one node and one row per page."""
+    pages = _page_names(result, app_package, _chrome(result, app_package))
+    return {fp: (name, page) for fp, (_stem, _title, name, page) in pages.items()}
 
 
 def _located_by_value(el: ElementDef) -> bool:
@@ -934,8 +956,22 @@ def _unique_key(base: str, taken: Set[str]) -> str:
     return key
 
 
-# An id naming an app's tab bar (``tabBar.card``, ``bottom_navigation_home``).
-_TAB_BAR_ID = re.compile(r"tab[._-]?bar|bottom[._-]?nav", re.IGNORECASE)
+def readable_label(el: ElementDef) -> str:
+    """How prose — a Gherkin step, a scenario's title — names an element: by what it shows, and
+    an element the crawl knew only by its id (``home.notificationsBell``, ``searchTextField``) or a
+    list named by its id (``markets.asset``) by the words in that id (``id_words``) — the id itself
+    stays in the page object, where its locator is. A field is never named by the value it held
+    ("2000"), but by its id."""
+    ids = [s.resource_id.strip() for s in el.sources if s.resource_id.strip()]
+    label = el.label.strip()
+    if ids and el.role == "input" and _looks_like_data(label):
+        label = ids[0]
+    # An iOS element's name echoes its label when the app gave it no identifier: "Home" is no id.
+    shown = {t.strip() for s in el.sources for t in (s.text, s.content_desc)}
+    if not el.collection and (label not in ids or label in shown):
+        return label
+    words = " ".join(t if t == "list" else id_words(t) for t in label.split())
+    return words if not el.collection or words.endswith("list") else f"{words} list"
 
 
 def _in_tab_bar(e: CrawlElement, owned: Sequence[CrawlElement]) -> bool:
@@ -988,6 +1024,43 @@ def _redundant(e: CrawlElement, owned: Owned, elements: Sequence[CrawlElement], 
     if not label:
         return not e.scrollable and ("id", e.resource_id.strip()) in chrome
     return any(_inside(o, e, elements) and (o.content_desc or o.text).strip() == label for o in owned)
+
+
+Screens = List[Tuple[List[CrawlElement], str]]  # recorded screens: (what a locator searches there, platform)
+
+
+def _other_screens(result: CrawlResult, app_package: str, states: List[str]) -> Callable[[], Screens]:
+    """The recorded screens of every page but the one holding ``states``, read on first use."""
+    read: List[Screens] = []
+
+    def screens() -> Screens:
+        if not read:
+            owned = [(_owned(s, app_package), s.platform) for fp, s in result.screens.items() if fp not in states]
+            read.append([([*o, *o.hidden], platform) for o, platform in owned])
+        return read[0]
+
+    return screens
+
+
+def _heading_in_place(e: CrawlElement, sel: Selector, owned: Owned, platform: str, others: Screens) -> bool:
+    """Whether a text whose words alone prove nothing — they are crawl chrome, as the "Home" tab's
+    label is on every screen — proves its page through the locator that scopes it to its own
+    container (``//*[@resource-id="toolbar"]//*[@text="Home"]``: the title, not the tab): that
+    locator finds it alone here and nothing on any other page's recorded screen. Never a control,
+    an item of a bar, chrome on every screen (a Back) or the value an adjustable control is set to."""
+    if e.clickable or not (e.text.strip() or e.content_desc.strip()):
+        return False
+    if _is_universal_chrome(e) or shows_adjusted_value(e, owned):
+        return False
+    if any(o.class_name.removeprefix("XCUIElementType") in _BAR_CLASSES and _contains(o, e) for o in owned):
+        return False
+    if not resolves_to(sel, e, [*owned, *owned.hidden], platform):
+        return False
+    for elements, other_platform in others:
+        hits = resolve(sel, elements, other_platform)
+        if hits is None or hits:
+            return False
+    return True
 
 
 def _ambiguous_layout(e: CrawlElement, sel: Selector, owned: Owned, platform: str) -> bool:
@@ -1095,6 +1168,7 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
         # Per crawl locator of an element in a list: every (collection, item index) it was on.
         row_items: Dict[Tuple[str, str], Set[Tuple[str, int]]] = {}
         varying = _varying_labels(result, app_package, group)
+        others = _other_screens(result, app_package, group)
         for fp in group:
             screen = result.screens[fp]
             owned = _owned(screen, app_package)
@@ -1141,6 +1215,8 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
                     # A control the crawl may have tapped stays drivable, but a check on a locator
                     # that is not its alone proves nothing.
                     sel, checks = proved or crawled, False
+                elif not checks and _sel_key(sel) != _sel_key(proved or crawled):
+                    checks = _heading_in_place(e, sel, owned, screen.platform, others())
                 same = by_locator.get(_sel_key(sel))
                 if same is not None:
                     # One locator is one element of the page, whatever else it found (a wrapper and
@@ -1169,7 +1245,16 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
                     base = f"{base}_tab"  # the Card tab beside a "Card" quick action: tap_card_tab, not tap_card_3
                 key = _unique_key(base, taken)
                 elements.append(
-                    ElementDef(key=key, selector=sel, role=role, label=label, assertable=checks, sources=[e])
+                    ElementDef(
+                        key=key,
+                        selector=sel,
+                        role=role,
+                        label=label,
+                        assertable=checks,
+                        sources=[e],
+                        tab=_in_tab_bar(e, owned),
+                        transient=_in_empty_state(e, owned, screen.elements),
+                    )
                 )
                 by_locator[_sel_key(sel)] = elements[-1]
                 found_on[id(elements[-1])] = {fp}
@@ -1179,19 +1264,37 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
             continue
         head = group[0]
         owned = _owned(result.screens[head], app_package)
-        stem, title, _name = names[head]
+        stem, title, _name, _page = names[head]
         root = _screen_root(owned, chrome)
         root_id = root.resource_id if root is not None and _root_title(owned, chrome) else ""
         for sel_key, on in row_items.items():
             first = min(on)
             aliases[sel_key] = first if len(on) == 1 else (first[0], None)  # a row's locator: the list's
         page = PageDef(
-            name=stem, title=title, elements=elements, fingerprint=head, root_id=root_id, aliases=aliases, items=items
+            name=stem,
+            title=title,
+            elements=elements,
+            fingerprint=head,
+            root_id=root_id,
+            aliases=aliases,
+            items=items,
+            states=list(group),
         )
         pages.append(page)
         members[page.name] = group
         by_fp.update({fp: page for fp in group})
 
+    _choose_identities(pages, members, found_on, data)
+    return pages, by_fp
+
+
+def _choose_identities(
+    pages: List[PageDef], members: Dict[str, List[str]], found_on: Dict[int, Set[str]], data: Set[int]
+) -> None:
+    """Set each page's identity (and mark the elements every other page shows too).
+
+    ``members``: each page's states; ``found_on``: the states each element was found on;
+    ``data``: the crawled elements that are a list's data items."""
     # Identity: an element whose locator resolves on this page and on no other the crawl saw
     # (never shared chrome such as a logo or app bar, which is on screen before a tap too —
     # asserting it passes even when the tap navigated nowhere). Chosen by LOCATOR, not label:
@@ -1204,7 +1307,10 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
     # scores such a locator below the assertion bar.
     values = {p.name: {s.value for e in p.elements for s in [e.selector, *e.selector.fallbacks]} for p in pages}
     for page in pages:
-        elsewhere: Set[str] = set().union(*(values[p.name] for p in pages if p is not page))
+        others = [values[p.name] for p in pages if p is not page]
+        elsewhere: Set[str] = set().union(*others)
+        for e in page.elements:
+            e.everywhere = len(others) >= 2 and all(e.selector.value in other for other in others)
         # Never an error message: it is the bug, and the page must still be recognised once
         # the bug is fixed and the message is gone.
         # Nor one found by a value it shows (:func:`_located_by_value`), nor a list's data item
@@ -1224,13 +1330,59 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
             and not any(id(source) in data for source in e.sources)
             and found_on[id(e)] == set(members[page.name])
         ]
-        titled = [e for e in distinctive if e.label == page.title]
-        pool = titled or distinctive
+        # The screen's own root first (``portfolio.root``), then its title; an empty state's content
+        # (a "Welcome" panel, "No saved updates") last: it is gone once the account holds data, and
+        # the page is still that page.
+        pool = sorted(distinctive, key=lambda e: _identity_rank(e, page))
         page.identity = pool[0].key if pool else None
         if pool:
-            sel = pool[0].selector
-            pool[0].selector = replace(sel, fallbacks=[f for f in sel.fallbacks if f.value not in elsewhere])
-    return pages, by_fp
+            crawled, pool[0].selector = pool[0].selector, _identity_selector(pool[0].selector, elsewhere)
+            if _sel_key(crawled) != _sel_key(pool[0].selector):  # a crawl step on it still finds it
+                page.aliases.setdefault(_sel_key(crawled), (pool[0].key, None))
+
+
+def _identity_rank(e: ElementDef, page: PageDef) -> int:
+    """How strongly ``e`` proves ``page`` (lower is stronger): its root id, its title, anything
+    else, an empty state's content."""
+    if page.root_id and any(s.resource_id == page.root_id for s in e.sources):
+        return 0
+    if e.transient:
+        return 3
+    return 1 if e.label == page.title else 2
+
+
+def _identity_selector(sel: Selector, elsewhere: Set[str]) -> Selector:
+    """An identity's locator: without the fallbacks that find something on another page, and —
+    when it is found by its text alone — by the fallback that pins that text to its id
+    (``//*[@resource-id="titleLabel" and @text="Episodes"]``): the same words on a control of
+    another page in another app state ("Episodes" on Home's button once a podcast is subscribed)
+    must not prove this page, so the bare text is no tier of it."""
+    kept = [f for f in sel.fallbacks if f.value not in elsewhere]
+    if sel.strategy is SelectorStrategy.TEXT:
+        pinned = next(
+            (
+                f
+                for f in kept
+                if f.strategy is SelectorStrategy.XPATH and "@resource-id=" in f.value and f.score >= _ASSERTABLE_SCORE
+            ),
+            None,
+        )
+        if pinned is not None:
+            rest = [f for f in kept if f is not pinned and f.strategy is not SelectorStrategy.TEXT]
+            return replace(pinned, fallbacks=rest, description=sel.description)
+    return replace(sel, fallbacks=kept)
+
+
+# An id naming an empty state — what a screen shows while it holds no data (``welcomeContainer``,
+# ``bookmarks:empty``, ``emptyView``, ``no_results``).
+_EMPTY_STATE_ID = re.compile(
+    r"(?:^|[._:/-])(?:empty|welcome|placeholder|zero[._-]?state|no[._-]?(?:results?|items?|data|content))", re.I
+)
+
+
+def _in_empty_state(e: CrawlElement, owned: Sequence[CrawlElement], elements: Sequence[CrawlElement]) -> bool:
+    """Whether ``e`` is an empty state's (see ``_EMPTY_STATE_ID``) or inside one."""
+    return any(_EMPTY_STATE_ID.search(o.resource_id.strip()) and (o is e or _inside(o, e, elements)) for o in owned)
 
 
 def _defect_edges(result: CrawlResult) -> List[Tuple[str, CrawlElement, str]]:
@@ -1271,10 +1423,24 @@ def _wire_navigation(result: CrawlResult, app_package: str, by_fp: Dict[str, Pag
             el.target_states[index] = transition[0]
         elif el.navigates_to is None:
             el.navigates_to = dst.name
-    for page in by_fp.values():
+    pages = list({id(p): p for p in by_fp.values()}.values())
+    for page in pages:
         for el in page.elements:
             if el.collection and len(set(el.targets.values())) == 1:
                 el.navigates_to = next(iter(el.targets.values()))
+    # A tab bar is the app's own navigation: its tab opens one page whichever page shows the bar.
+    # Where the crawl tapped a tab on another page only, ``tap_x()`` still returns the page it opens
+    # — never the page it was tapped on, whose methods a chained call would then run on another screen.
+    opens: Dict[Tuple[str, str], Set[str]] = {}
+    for page in pages:
+        for el in page.elements:
+            if el.tab and el.navigates_to:
+                opens.setdefault(_sel_key(el.selector), set()).add(el.navigates_to)
+    for page in pages:
+        for el in page.elements:
+            known = opens.get(_sel_key(el.selector), set()) if el.tab and el.navigates_to is None else set()
+            if len(known) == 1 and page.name not in known:
+                el.navigates_to = next(iter(known))
 
 
 def _tapped(
@@ -1328,7 +1494,8 @@ def _navigation_scenarios(pages: List[PageDef], skipped: List[Scenario], launch:
             continue
         for index, target in _taps_to_pages(el, entry.fingerprint):
             dst = next(p for p in pages if p.name == target)
-            what = el.label or el.key if index is None else f"item {index + 1} of {el.label or el.key}"
+            label = readable_label(el) or el.key
+            what = label if index is None else f"item {index + 1} of {label}"
             sc = Scenario(
                 name=f"{el.key}_opens_{snake(dst.name)}",
                 description=f"On {entry.title}, tapping {what} opens {dst.title}.",
@@ -1526,6 +1693,7 @@ def _flow_scenarios(
         name, description = _named_for_page(
             snake(case.name) or "scenario", _sentence(case.description or case.name), last_asserted or current
         )
+        description = _state_described(name, description, calls, last_asserted or current)
         out.append(
             Scenario(
                 name=name,
@@ -1551,6 +1719,17 @@ def _named_for_page(name: str, description: str, page: PageDef) -> Tuple[str, st
     if name == f"{slug}{_STATE_CASE}":
         return name, description
     return f"{slug}{_STATE_CASE}", _sentence(f"The {slug.replace('_', ' ')} screen shows its expected controls")
+
+
+def _state_described(name: str, description: str, calls: List[Call], page: PageDef) -> str:
+    """A screen's state case that first taps a control of that very page (a segment, a toggle)
+    checks the state the tap shows, and says so — "The markets screen shows its expected controls
+    after tapping stocks segment" — so the cases of two states of one page do not read the same."""
+    taps = [c for c in calls if c.op == "tap" and c.page == page.name and c.element is not None]
+    if not re.search(rf"{_STATE_CASE}(?:_\d+)?$", name) or not taps:
+        return description
+    tapped = page.element(taps[-1].element or "")
+    return _sentence(f"{description.rstrip('.')} after tapping {readable_label(tapped)}")
 
 
 def _item_index(page: PageDef, el: ElementDef, index: Optional[int], step: Step) -> Optional[int]:
@@ -1595,6 +1774,9 @@ def _assert_call(page: PageDef, el: ElementDef, step: Step) -> Optional[Call]:
     or not at all."""
     if not el.assertable:
         return None  # another screen shows it just the same: it proves nothing here
+    if el.transient and step.assertion in (None, AssertionType.VISIBLE):
+        # An empty state proves the page only while it holds no data: the page's identity proves it always.
+        return Call(page.name, "is_displayed") if page.identity is not None else None
     if el.collection:
         # A list's item proves the list shows items; its value, or its absence, is data.
         return Call(page.name, "has", el.key) if step.assertion in (None, AssertionType.VISIBLE) else None
@@ -1607,8 +1789,8 @@ def _assert_call(page: PageDef, el: ElementDef, step: Step) -> Optional[Call]:
     exact = step.selector is not None and not step.selector.fallbacks and bool(el.selector.fallbacks)
     if el.key == page.identity or (exact and page.identity is not None):
         return Call(page.name, "is_displayed")
-    if exact:
-        return None
+    if exact or el.everywhere:
+        return None  # an element every page shows (a bottom bar's label) proves nothing about this one
     return Call(page.name, "has", el.key)
 
 

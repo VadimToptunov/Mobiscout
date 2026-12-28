@@ -23,7 +23,7 @@ import json
 import re
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field, replace
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from framework.codegen.ir import ActionType, AssertionType, Selector, Step, TestCase
 from framework.crawler.app_crawler import CrawlElement, CrawlResult, CrawlScreen
@@ -58,6 +58,10 @@ class GraphNode:
     # (screen_names: "Home" for HomePage), a source-built graph by the composable / view name;
     # exporters fall back to "Screen <id>" only for a node built without one.
     name: str = ""
+    # The logical screen (page) this state is of — "Markets" for both "Markets" and "Markets
+    # (state 2)" (framework_model.screen_pages). The graph's pictures draw one node per page; ""
+    # for a node built without one, which is its own page.
+    page: str = ""
 
     def to_dict(self) -> Dict:
         """Serialize this node to a JSON-safe dict."""
@@ -65,6 +69,7 @@ class GraphNode:
             "id": self.id,
             "fingerprint": self.fingerprint,
             "name": self.name,
+            "page": self.page or self.name,
             "platform": self.platform,
             "toolkit": self.toolkit,
             "element_count": self.element_count,
@@ -400,9 +405,9 @@ def build_graph(result: CrawlResult, app_package: str = "") -> InteractionGraph:
 
     classify_many([e for screen in result.screens.values() for e in screen.elements])
 
-    from framework.codegen.framework_model import screen_names  # lazy: framework_model <- to_codegen
+    from framework.codegen.framework_model import screen_pages  # lazy: framework_model <- to_codegen
 
-    names = screen_names(result, app_package)
+    names = screen_pages(result, app_package)
     nodes: List[GraphNode] = []
     for fp, screen in result.screens.items():
         owned = _owned(screen, app_package)
@@ -417,7 +422,8 @@ def build_graph(result: CrawlResult, app_package: str = "") -> InteractionGraph:
                 type_histogram=dict(hist),
                 is_entry=(fp == fps[0]) if fps else False,
                 edge_case=_classify_screen(screen),
-                name=names.get(fp, ""),
+                name=names.get(fp, ("", ""))[0],
+                page=names.get(fp, ("", ""))[1],
             )
         )
 
@@ -591,27 +597,30 @@ def multi_step_cases(
         # The terminal screen's form is not filled: nothing after it would check the input.
 
         seen_paths.add(node_path)
-        # Describe the journey by the screens it crosses, the way a person would.
-        titles = []
+        # Describe the journey by the screens it crosses, the way a person would — a screen once
+        # however many of its states the walk passes ("Markets" on Watchlist, then on Stocks).
+        titles: List[str] = []
         for n in node_path:
             screen = result.screens.get(fp_of[n])
-            titles.append((_screen_title(_owned(screen, app_package), chrome) if screen else "") or f"screen {n}")
+            title = (_screen_title(_owned(screen, app_package), chrome) if screen else "") or f"screen {n}"
+            if not titles or titles[-1] != title:
+                titles.append(title)
         via = f" through {', '.join(titles[1:-1])}" if len(titles) > 2 else ""
-        story = f"The journey from {titles[0]}{via} to {titles[-1]}"
-        # Name the journey after the controls it taps, so it reads like a story:
-        # journey_from_transfer_to_confirm. A label-less Compose wrapper is only a
-        # bare framework class ("android.view.View" -> android_view_view), which
-        # names nothing — drop those and fall back to the destination screen's title
-        # (journey_to_checkout), then the path. (_screen_title/_slug hoisted above.)
+        story = f"The journey from {titles[0]}{via} to {titles[-1]}" if len(titles) > 1 else f"The {titles[0]} journey"
+        # Name the journey after the screens it crosses too (journey_from_home_via_markets_to_card),
+        # never after a control it happens to tap last ("back"); a screen nothing names falls back to
+        # the controls it taps, then to the path. A label-less Compose wrapper is only a bare
+        # framework class ("android.view.View" -> android_view_view), which names nothing.
+        stops = [s for s in (_slug(t) for t in titles if not t.startswith("screen ")) if s]
         tap_slugs = [s for s in (_slug(t) for t in taps) if s and not s.startswith("android_")]
-        dest_screen = result.screens.get(fp_of[node_path[-1]])
-        dest_title = _slug(_screen_title(_owned(dest_screen, app_package), chrome)) if dest_screen else ""
-        if len(tap_slugs) >= 2:
+        if len(stops) >= 2:
+            journey = f"journey_from_{stops[0]}{f'_via_{stops[1]}' if len(stops) > 2 else ''}_to_{stops[-1]}"
+        elif len(tap_slugs) >= 2:
             journey = f"journey_from_{tap_slugs[0]}_to_{tap_slugs[-1]}"
         elif tap_slugs:
             journey = f"journey_via_{tap_slugs[0]}"
-        elif dest_title:
-            journey = f"journey_to_{dest_title}"
+        elif stops:
+            journey = f"journey_to_{stops[-1]}"
         else:
             journey = f"journey_{'_'.join(str(n) for n in node_path)}"
         case = TestCase(
@@ -1064,20 +1073,57 @@ def _mm_escape(text: str) -> str:
     return text.replace('"', "&quot;").replace("\n", " ")[:40]
 
 
+@dataclass
+class _Picture:
+    """The graph as its pictures draw it: one node per page (``GraphNode.page``) — the first state
+    the crawl recorded stands for them all —, each tap between two pages once, and a tap that
+    switches a page's state a loop on it. The data (``to_json``) keeps every state apart."""
+
+    nodes: List[GraphNode]
+    edges: List[GraphEdge]
+    entry: Set[int]  # the pages' nodes holding the entry
+    dead_ends: Set[int]  # the pages' nodes every state of which is a dead end
+
+
+def _picture(graph: InteractionGraph) -> _Picture:
+    """:class:`_Picture` of ``graph``. A node with no page of its own (a source-built graph) is its own."""
+    heads: Dict[str, GraphNode] = {}
+    head_of: Dict[int, int] = {}
+    for n in graph.nodes:
+        head_of[n.id] = heads.setdefault(n.page or f"#{n.id}", n).id
+    edges: List[GraphEdge] = []
+    seen = set()
+    for e in graph.edges:
+        drawn = replace(e, src=head_of.get(e.src, e.src), dst=head_of.get(e.dst, e.dst))
+        key = (drawn.src, drawn.dst, drawn.action, drawn.label, drawn.element_type)
+        if key not in seen:
+            seen.add(key)
+            edges.append(drawn)
+    dead = set(graph.dead_ends())
+    return _Picture(
+        nodes=list(heads.values()),
+        edges=edges,
+        entry={head_of[n.id] for n in graph.nodes if n.is_entry},
+        dead_ends={h for h in set(head_of.values()) if all(n in dead for n, of in head_of.items() if of == h)},
+    )
+
+
 def to_mermaid(graph: InteractionGraph) -> str:
     """Mermaid flowchart source, as a ``.mmd`` file holds it (no Markdown fence — a
-    renderer or ``mmdc`` reads it as is); :func:`mermaid_block` embeds it in Markdown."""
+    renderer or ``mmdc`` reads it as is); :func:`mermaid_block` embeds it in Markdown. One node
+    per page (see :class:`_Picture`)."""
+    picture = _picture(graph)
     out = ["flowchart TD"]
-    for n in graph.nodes:
-        top = _mm_escape(n.name or f"Screen {n.id}")  # a screen title can hold a quote
+    for n in picture.nodes:
+        top = _mm_escape(n.page or n.name or f"Screen {n.id}")  # a screen title can hold a quote
         sub = f"{n.toolkit}·{n.platform} · {n.element_count} el"
-        shape_l, shape_r = ("([", "])") if n.is_entry else ("[", "]")
+        shape_l, shape_r = ("([", "])") if n.id in picture.entry else ("[", "]")
         out.append(f'    N{n.id}{shape_l}"{top}<br/>{sub}"{shape_r}')
-    for e in graph.edges:
+    for e in picture.edges:
         lbl = _mm_escape(f"{e.action} {e.label} ({e.element_type})")
         out.append(f'    N{e.src} -->|"{lbl}"| N{e.dst}')
     # highlight unreachable / dead-end screens
-    for nid in graph.dead_ends():
+    for nid in sorted(picture.dead_ends):
         out.append(f"    class N{nid} deadend;")
     out.append("    classDef deadend stroke-dasharray: 5 5;")
     return "\n".join(out)
@@ -1090,13 +1136,14 @@ def mermaid_block(graph: InteractionGraph) -> str:
 
 
 def to_dot(graph: InteractionGraph) -> str:
-    """Graphviz DOT."""
+    """Graphviz DOT, one node per page (see :class:`_Picture`)."""
+    picture = _picture(graph)
     out = ["digraph InteractionGraph {", "  rankdir=TB;", '  node [shape=box, fontname="Helvetica"];']
-    for n in graph.nodes:
-        shape = "doublecircle" if n.is_entry else "box"
-        title = (n.name or f"Screen {n.id}").replace('"', "'")
+    for n in picture.nodes:
+        shape = "doublecircle" if n.id in picture.entry else "box"
+        title = (n.page or n.name or f"Screen {n.id}").replace('"', "'")
         out.append(f'  N{n.id} [label="{title}\\n{n.toolkit}·{n.platform} ({n.element_count} el)", shape={shape}];')
-    for e in graph.edges:
+    for e in picture.edges:
         lbl = f"{e.action} {e.label} ({e.element_type})".replace('"', "'")[:40]
         out.append(f'  N{e.src} -> N{e.dst} [label="{lbl}"];')
     out.append("}")

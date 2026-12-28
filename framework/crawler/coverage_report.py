@@ -36,6 +36,7 @@ the test quota.
 from __future__ import annotations
 
 import json
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -83,7 +84,9 @@ _ACT_OPS = ("tap", "enter")
 def _exercised(fm: Any) -> Tuple[Dict[str, Set[int]], Dict[str, Set[int]], Set[str]]:
     """What the kit's runnable tests do, per screen fingerprint: the crawled elements (by
     ``id``) a test checks or acts on there, those it taps or types into, and the screens a test
-    calls anything on. Skipped scenarios (``fm.skipped``) run nothing, so they count for nothing.
+    calls anything on — a call on a page is on every state of it (``PageDef.states``): its
+    elements stand for each state's. Skipped scenarios (``fm.skipped``) run nothing, so they count
+    for nothing.
 
     Each element is counted on the page the call is made on, through the crawled elements its
     page element stands for (``ElementDef.sources``): a tab tapped on Home covers Home's tab,
@@ -99,14 +102,16 @@ def _exercised(fm: Any) -> Tuple[Dict[str, Set[int]], Dict[str, Set[int]], Set[s
             page = pages.get(call.page)
             if page is None:
                 continue
-            tested.add(page.fingerprint)
+            states = page.states or [page.fingerprint]
+            tested.update(states)
             key = page.identity if call.op == "is_displayed" else call.element
             if key is None or call.op not in _CHECK_OPS + _ACT_OPS:
                 continue
             ids = _exercised_sources(page.element(key), call)
-            used.setdefault(page.fingerprint, set()).update(ids)
-            if call.op in _ACT_OPS:
-                acted.setdefault(page.fingerprint, set()).update(ids)
+            for fp in states:
+                used.setdefault(fp, set()).update(ids)
+                if call.op in _ACT_OPS:
+                    acted.setdefault(fp, set()).update(ids)
     return used, acted, tested
 
 
@@ -749,7 +754,7 @@ def _ledger_line(gap: NotExplored, name_of: Dict[str, str]) -> Dict[str, object]
     """One ledger line for coverage.json and the Markdown: the crawl's record, its screens by
     name, and the sentence and fix a QA reads. A way back the crawl lost after it restarted the
     app (``gap.after_restart``) is put down to that restart, not to chance."""
-    names = [name_of.get(fp, "a screen the kit does not hold") for fp in gap.where]
+    names = list(dict.fromkeys(name_of.get(fp, "a screen the kit does not hold") for fp in gap.where))
     screens = _screens_phrase(names)
     key = "lost_tab" if gap.reason == "lost_navigation" and gap.what else gap.reason
     text, fix = _LEDGER_TEXT.get(key, ("{what}{on}: not reached ({reason}).", ""))
@@ -810,8 +815,24 @@ def _no_path_clause(no_path: int, by_swipe: int = 0) -> str:
 
 def _screen_names(by_fp: Dict[str, GraphNode]) -> Dict[str, str]:
     """Each screen as the ledger names it: as its page object and every other report do
-    ("**Home**"; "**Screen 2**" only for one nothing on it names)."""
-    return {fp: f"**{node.name or f'Screen {node.id}'}**" for fp, node in by_fp.items()}
+    ("**Home**"; "**Screen 2**" only for one nothing on it names) — a state by its page's name."""
+    return {fp: f"**{node.page or node.name or f'Screen {node.id}'}**" for fp, node in by_fp.items()}
+
+
+def _pages(result: CrawlResult, by_fp: Dict[str, GraphNode]) -> List[List[str]]:
+    """The crawl's screen states grouped by the page they are of (``GraphNode.page``), in crawl
+    order — a state with no page of its own alone."""
+    groups: Dict[str, List[str]] = {}
+    for fp in result.screens:
+        node = by_fp.get(fp)
+        groups.setdefault(node.page if node is not None and node.page else f"#{fp}", []).append(fp)
+    return list(groups.values())
+
+
+def _element_key(el: CrawlElement) -> tuple:
+    """An interactive element as the same control in every state of its page (the Markets tab on
+    Watchlist and on Stocks): what it is and shows, wherever it is drawn."""
+    return (el.class_name, el.resource_id, el.text, el.content_desc)
 
 
 # The ledger lines that already say why the crawl got no further from a screen: a pager it did
@@ -966,31 +987,45 @@ def build_coverage(
     name_of = _screen_names(by_fp)
     by_swipe = _by_swipe(result)
     screens: List[ScreenCoverage] = []
-    for fp, screen in result.screens.items():
-        node = by_fp.get(fp)
-        interactive: List[CrawlElement] = (
-            [e for e in screen.interactive() if e.package in owned_packages] if isinstance(screen, CrawlScreen) else []
-        )
-        covered = sum(1 for el in interactive if exercised(el, fp, on_screen, used))
-        tapped = sum(1 for el in interactive if exercised(el, fp, acted_on_screen, acted))
-        targetable = sum(1 for el in interactive if _element_targetable(el))
+    # One row per page: its states (a segment picked, a toggle flipped) are one screen to a tester,
+    # and a control in several of them is one control, exercised when a test exercises it in any.
+    for states in _pages(result, by_fp):
+        nodes = [by_fp[fp] for fp in states if fp in by_fp]
+        head = nodes[0] if nodes else None
+        controls: Dict[tuple, List[bool]] = {}  # per control: (exercised, acted on, targetable)
+        for fp in states:
+            screen = result.screens[fp]
+            seen: Counter = Counter()  # two alike controls of one state (each row's "Follow") stay two
+            for el in screen.interactive() if isinstance(screen, CrawlScreen) else []:
+                if el.package not in owned_packages:
+                    continue
+                key = (_element_key(el), seen[_element_key(el)])
+                seen[_element_key(el)] += 1
+                facts = [
+                    exercised(el, fp, on_screen, used),
+                    exercised(el, fp, acted_on_screen, acted),
+                    _element_targetable(el),
+                ]
+                controls[key] = [a or b for a, b in zip(controls.get(key, facts), facts)]
+        covered = sum(1 for facts in controls.values() if facts[0])
+        depths = [n.depth for n in nodes if n.depth >= 0]
         screens.append(
             ScreenCoverage(
-                screen_id=node.id if node else -1,
-                fingerprint=fp,
-                depth=node.depth if node else -1,
-                elements=len(screen.elements),
-                interactive=len(interactive),
+                screen_id=head.id if head else -1,
+                fingerprint=states[0],
+                depth=min(depths) if depths else -1,
+                elements=max(len(result.screens[fp].elements) for fp in states),
+                interactive=len(controls),
                 covered_elements=covered,
-                tapped_elements=tapped,
-                targetable=targetable,
-                is_entry=bool(node and node.is_entry),
-                dead_end=bool(node and node.id in dead_end_ids),
-                gated=fp in gated_fps,
-                edge_case=node.edge_case if node else None,
-                name=node.name if node else "",
-                has_test=_has_test(fp in tested, covered, fm is not None, flat),
-                by_swipe=fp in by_swipe,
+                tapped_elements=sum(1 for facts in controls.values() if facts[1]),
+                targetable=sum(1 for facts in controls.values() if facts[2]),
+                is_entry=any(n.is_entry for n in nodes),
+                dead_end=bool(nodes) and all(n.id in dead_end_ids for n in nodes),
+                gated=all(fp in gated_fps for fp in states),
+                edge_case=head.edge_case if head else None,
+                name=(head.page or head.name) if head else "",
+                has_test=_has_test(any(fp in tested for fp in states), covered, fm is not None, flat),
+                by_swipe=all(fp in by_swipe for fp in states),
             )
         )
     return CoverageReport(

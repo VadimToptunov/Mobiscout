@@ -30,6 +30,7 @@ public abstract class BasePage({{ driver }} driver)
     private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan SettleTimeout = TimeSpan.FromSeconds(5);
     private const int ScrollTries = 4;
+    private static readonly TimeSpan ScrollAfter = TimeSpan.FromSeconds(2); // a screen's time to show an element before a wait scrolls for it
 {% if multi %}
     private static readonly string App = TargetPlatform.App;
     private static readonly By Busy =
@@ -76,26 +77,31 @@ public abstract class BasePage({{ driver }} driver)
         Settle();
     }
 
-    /// <summary>The element, waiting for it to appear and scrolling to reach it if needed.</summary>
+    /// <summary>
+    /// The element, waiting for it to appear — and, once the screen has had <see cref="ScrollAfter"/> to show
+    /// it, scrolling to reach it below the fold — all within the one <see cref="Timeout"/>.
+    /// </summary>
     protected IWebElement Find(string name)
     {
+        var started = DateTime.UtcNow;
+        var scrolls = 0;
         try
         {
-            return Wait(Timeout).Until(_ => Locate(name))!;
+            return Wait(Timeout).Until(_ =>
+            {
+                var found = Locate(name);
+                if (found is null && DateTime.UtcNow - started >= ScrollAfter && scrolls < ScrollTries)
+                {
+                    ScrollDown(); // not on screen yet — it may be below the fold
+                    scrolls++;
+                }
+                return found;
+            })!;
         }
         catch (WebDriverTimeoutException)
         {
-            // not on screen yet — it may be below the fold
+            throw new NoSuchElementException($"'{name}' not found on the {Screen} screen within {Timeout.TotalSeconds}s");
         }
-        for (var i = 0; i < ScrollTries; i++)
-        {
-            ScrollDown();
-            if (Locate(name) is { } found)
-            {
-                return found;
-            }
-        }
-        throw new NoSuchElementException($"'{name}' not found on the {Screen} screen within {Timeout.TotalSeconds}s");
     }
 
     /// <summary>

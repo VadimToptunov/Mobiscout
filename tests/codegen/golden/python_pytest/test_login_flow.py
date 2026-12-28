@@ -336,5 +336,5 @@ def test_login(driver):
     driver.back()
     _settle(driver)
     # Welcome message shown
-    assert _on_element(driver, (AppiumBy.ANDROID_UIAUTOMATOR, "new UiSelector().text(\"Welcome\")"), [], lambda e: e.is_displayed())
+    assert _on_element(driver, (AppiumBy.XPATH, "//*[@text=\"Welcome\"]"), [], lambda e: e.is_displayed())
 

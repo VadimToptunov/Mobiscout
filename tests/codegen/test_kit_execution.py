@@ -83,9 +83,20 @@ def _chain(sel, platform):
     return [_runtime_locator(s, platform) for s in [sel, *sel.fallbacks]]
 
 
+def _page_object_tiers(result: CrawlResult, package: str) -> list:
+    """Every locator tier the page objects use. Some are no ``selector_for`` of any element — a
+    title scoped to its toolbar, an identity pinned to its id and its text, a list's collection —
+    so a screen shows them only where the crawler's own matcher finds them on it, as a device does."""
+    from framework.codegen.framework_model import build_framework_model
+
+    fm = build_framework_model(result, build_test_model(result, package), package)
+    return [t for p in fm.pages for e in p.elements for t in [e.selector, *e.selector.fallbacks]]
+
+
 def _fake_app(result: CrawlResult, package: str) -> dict:
     fps = list(result.screens)
     idx = {fp: i for i, fp in enumerate(fps)}
+    page_tiers = _page_object_tiers(result, package)
     screens = []
     for fp in fps:
         screen = result.screens[fp]
@@ -95,6 +106,11 @@ def _fake_app(result: CrawlResult, package: str) -> dict:
             sel = selector_for(e, owned, screen.platform)
             if sel is not None:
                 locs.extend([list(loc) for loc in _chain(sel, screen.platform)])
+        locs.extend(
+            list(_runtime_locator(t, screen.platform))
+            for t in page_tiers
+            if resolve(t, [*owned, *screen.hidden], screen.platform)
+        )
         screens.append(locs)
     transitions = []
     for from_fp, element, to_fp in result.transitions:
@@ -115,6 +131,12 @@ def _fake_app(result: CrawlResult, package: str) -> dict:
                 continue
             by, value = _runtime_locator(tier, platform)
             transitions.append([idx[from_fp], by, value, idx[to_fp]])
+        # A page object's own locator taps it too, when the first element it finds is this one.
+        for tier in page_tiers:
+            hits = resolve(tier, owned, platform)
+            if hits and hits[0] is element:
+                by, value = _runtime_locator(tier, platform)
+                transitions.append([idx[from_fp], by, value, idx[to_fp]])
     return {"start": 0, "screens": screens, "transitions": transitions}
 
 

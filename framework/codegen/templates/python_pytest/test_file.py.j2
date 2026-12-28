@@ -435,7 +435,12 @@ def test_{{ case.name }}(driver):
 {% if model.platform.value == "ios" %}
     driver.execute_script("mobile: scroll", {"predicateString": {{ ('name == "' ~ ((step.selector.description or step.selector.value) | ua_escape) ~ '" OR label == "' ~ ((step.selector.description or step.selector.value) | ua_escape) ~ '"') | py_str }}, "toVisible": True})
 {% else %}
-    driver.find_element(AppiumBy.ANDROID_UIAUTOMATOR, {{ ('new UiScrollable(new UiSelector().scrollable(true)).scrollIntoView(new UiSelector().textContains("' ~ ((step.selector.description or step.selector.value) | ua_escape) ~ '"))') | py_str }})
+    for _ in range(_SCROLL_TRIES):  # scroll until the text is on screen
+        if driver.find_elements(AppiumBy.XPATH, {{ (step.selector.description or step.selector.value) | text_contains_xpath | py_str }}):
+            break
+        _scroll_down(driver)
+    else:
+        driver.find_element(AppiumBy.XPATH, {{ (step.selector.description or step.selector.value) | text_contains_xpath | py_str }})  # still off screen: NoSuchElementException
 {% endif %}
 {% elif step.action.value == "deep_link" %}
 {% if model.platform.value == "ios" %}

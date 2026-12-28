@@ -26,7 +26,15 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 
-from framework.codegen.framework_model import Call, FrameworkModel, PageDef, Scenario, repeated
+from framework.codegen.framework_model import (
+    Call,
+    FrameworkModel,
+    PageDef,
+    Scenario,
+    _pascal_ident,
+    readable_label,
+    repeated,
+)
 
 PARAM = "{string}"
 
@@ -160,9 +168,21 @@ def table_cell(value: str) -> str:
 
 
 def _label(page: PageDef, key: str) -> str:
-    """How a step names an element — its crawl label, else its key in words."""
-    e = page.element(key)
-    return _words(e.label) or key.replace("_", " ")
+    """How a step names an element — by what it shows, or the words in its id
+    (:func:`readable_label`: "notifications bell", never ``home.notificationsBell``), else its key
+    in words."""
+    return _words(readable_label(page.element(key))) or key.replace("_", " ")
+
+
+def _screen(fm: FrameworkModel, page: PageDef) -> str:
+    """How steps and feature titles name a page's screen: its title — numbered as its page class
+    and the reports number it ("Search 7") only when another page bears that title too."""
+    title = _words(page.title) or page.name
+    stem = _pascal_ident(page.title)
+    if sum(p.title == page.title for p in fm.pages) < 2 or not stem or not page.name.startswith(stem):
+        return title
+    number = page.name[len(stem) :]
+    return f"{title} {number}" if number else title
 
 
 def item_number(d: StepDef) -> Optional[int]:
@@ -170,10 +190,8 @@ def item_number(d: StepDef) -> Optional[int]:
     return int(d.sample) + 1 if d.op == "tap" and d.sample is not None else None
 
 
-def _phrase(op: str, page: PageDef, key: Optional[str], sample: Optional[str] = None) -> Tuple[str, str]:
-    """(keyword, phrase) for a page call."""
-    title = _words(page.title) or page.name
-    label = _label(page, key) if key else ""
+def _phrase(op: str, title: str, label: str, sample: Optional[str] = None) -> Tuple[str, str]:
+    """(keyword, phrase) for a page call on the ``title`` screen, about the element named ``label``."""
     return {
         "arrive": ("Given", f"I am on the {title} screen"),
         "tap": ("When", f"I tap item {int(sample) + 1} of {label}" if op == "tap" and sample else f"I tap {label}"),
@@ -254,24 +272,41 @@ class _Catalog:
         """The step definition for a page call, created on first use."""
         key = (page, op, element, sample)
         if key not in self.defs:
-            keyword, text = _phrase(op, self.fm.page(page), element, sample)
+            p = self.fm.page(page)
+            keyword, text = _phrase(op, _screen(self.fm, p), _label(p, element) if element else "", sample)
             self.defs[key] = StepDef(keyword, text, page, op, element, list(self.paths.get(page, [])), sample)
         return self.defs[key]
 
-    def finish(self) -> List[StepDef]:
-        """Disambiguate phrases shared by steps on different pages, then order by page."""
+    def _clashes(self) -> List[List[StepDef]]:
+        """The step definitions sharing one phrase, in groups."""
         by_text: Dict[str, List[StepDef]] = {}
         for d in self.defs.values():
             by_text.setdefault(d.text, []).append(d)
-        for clash in (group for group in by_text.values() if len(group) > 1):
+        return [group for group in by_text.values() if len(group) > 1]
+
+    def finish(self) -> List[StepDef]:
+        """Disambiguate phrases shared by steps, then order by page. Two elements of one page that
+        read the same are named by their keys instead ("topic selection" and "topic selection
+        view"); one phrase on several pages names its screen ("I tap search on the Queue screen") —
+        never the page class."""
+        for clash in self._clashes():
             for d in clash:
-                page = self.fm.page(d.page)
-                d.text = f"{d.text} on the {_words(page.title) or page.name} screen"
+                same_page = sum(o.page == d.page for o in clash) > 1
+                if same_page and d.element is not None:
+                    _, d.text = _phrase(
+                        d.op, _screen(self.fm, self.fm.page(d.page)), _words(d.element.replace("_", " ")), d.sample
+                    )
+        for clash in self._clashes():
+            if len({d.page for d in clash}) > 1:
+                for d in clash:
+                    d.text = f"{d.text} on the {_screen(self.fm, self.fm.page(d.page))} screen"
         seen: Set[str] = set()
-        for d in self.defs.values():  # two same-titled pages: fall back to the class stem
-            if d.text in seen:
-                d.text = f"{d.text} {d.page}"
-            seen.add(d.text)
+        for d in self.defs.values():  # still shared (nothing else tells them apart): numbered
+            text, n = d.text, 2
+            while text in seen:
+                text, n = f"{d.text} {n}", n + 1
+            d.text = text
+            seen.add(text)
         order = {p.name: i for i, p in enumerate(self.fm.pages)}
         clause = {"Given": 0, "When": 1, "Then": 2}
         return sorted(self.defs.values(), key=lambda d: (order[d.page], clause[d.keyword]))
@@ -397,7 +432,7 @@ def build_bdd_model(fm: FrameworkModel) -> BddModel:
         missing = [(_title(sc), sc.skip or "") for sc in fm.skipped if sc.group == page.name]
         if page.name not in by_group:
             if missing:  # nothing runnable, but the spec still says what is missing and why
-                features.append(Feature(page.name, page.title, [], [], _titled_apart(missing, set())))
+                features.append(Feature(page.name, _screen(fm, page), [], [], _titled_apart(missing, set())))
             continue
         scenarios: List[GherkinScenario] = []
         titles: Set[str] = set()
@@ -405,9 +440,9 @@ def build_bdd_model(fm: FrameworkModel) -> BddModel:
             start, calls = _split(fm, sc, paths)
             # "Given I am on <start>" needs something to prove it — the start page's identity.
             with_given = fm.page(start).identity is not None
-            title = _title(sc)
-            if title in titles:
-                title = f"{title} ({sc.name.replace('_', ' ')})"
+            title, n = _title(sc), 2
+            while title in titles:  # a runner names its tests by the title: two of one name report as one
+                title, n = f"{_title(sc)} ({n})", n + 1
             titles.add(title)
             tags = (["defect"] if sc.defect else []) + list(sc.platforms or [])
             scenarios.append(GherkinScenario(title, _lines(catalog, start, calls, with_given), tags=tags))
@@ -425,7 +460,7 @@ def build_bdd_model(fm: FrameworkModel) -> BddModel:
                 if gs.steps and gs.steps[0].keyword == "And":
                     gs.steps[0].keyword = gs.steps[0].step.keyword
         missing = _titled_apart(missing, {gs.title for gs in scenarios})
-        features.append(Feature(page.name, page.title, background, scenarios, missing))
+        features.append(Feature(page.name, _screen(fm, page), background, scenarios, missing))
     return BddModel(fm=fm, features=features, steps=catalog.finish())
 
 

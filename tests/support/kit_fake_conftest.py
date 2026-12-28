@@ -320,22 +320,25 @@ class _Driver:
 
 
 class _WebDriverWait:
-    def __init__(self, driver, timeout=0, poll_frequency=0.0, *_a, **_k):
+    def __init__(self, driver, timeout=0, poll_frequency=0.5, *_a, **_k):
         self._driver = driver
-        self._timeout = timeout
+        self._timeout = float(timeout)
+        self._poll = float(poll_frequency) or 0.5  # Selenium's own default
 
     def until(self, method, message=""):
-        last = None
-        for _ in range(5):
+        # Polls like Selenium's: the condition, then a poll's sleep — on the virtual clock, so a
+        # condition that acts after some seconds in the wait (a scroll) gets its chance.
+        last, deadline = None, _monotonic() + self._timeout
+        while True:
             try:
                 value = method(self._driver)
+                if value:
+                    return value
             except NoSuchElementException as exc:
                 last = exc
-                continue
-            if value:
-                return value
-        _waited[0] += float(self._timeout)  # a wait that gives up has waited its whole timeout
-        raise TimeoutException(message or (str(last) if last else "condition not met"))
+            _waited[0] += self._poll
+            if _monotonic() > deadline:
+                raise TimeoutException(message or (str(last) if last else "condition not met"))
 
 
 def _install(model):

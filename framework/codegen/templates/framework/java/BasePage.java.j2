@@ -39,6 +39,8 @@ public abstract class BasePage {
     protected static final Duration POLL = Duration.ofMillis(250);
     protected static final Duration SETTLE_TIMEOUT = Duration.ofSeconds(5);
     private static final int SCROLL_TRIES = 4;
+    // How long a screen has to show an element before a wait scrolls for it.
+    private static final Duration SCROLL_AFTER = Duration.ofSeconds(2);
 {% if multi %}
     private static final By BUSY = AppiumBy.xpath(
             Platform.IOS ? "//XCUIElementTypeActivityIndicator" : "//android.widget.ProgressBar");
@@ -89,22 +91,27 @@ public abstract class BasePage {
         return null;
     }
 
-    /** The element, waiting for it to appear and scrolling to reach it if needed. */
+    /**
+     * The element, waiting for it to appear — and, once the screen has had SCROLL_AFTER to show it,
+     * scrolling to reach it below the fold — all within the one TIMEOUT.
+     */
     protected WebElement find(String name) {
+        long started = System.nanoTime();
+        int[] scrolls = {0};
         try {
-            return new WebDriverWait(driver, TIMEOUT, POLL).until(d -> locate(name));
-        } catch (TimeoutException ignored) {
-            // not on screen yet — it may be below the fold
-        }
-        for (int i = 0; i < SCROLL_TRIES; i++) {
-            scrollDown();
-            WebElement found = locate(name);
-            if (found != null) {
+            return new WebDriverWait(driver, TIMEOUT, POLL).until(d -> {
+                WebElement found = locate(name);
+                boolean waited = System.nanoTime() - started >= SCROLL_AFTER.toNanos();
+                if (found == null && waited && scrolls[0] < SCROLL_TRIES) {
+                    scrollDown(); // not on screen yet — it may be below the fold
+                    scrolls[0]++;
+                }
                 return found;
-            }
+            });
+        } catch (TimeoutException e) {
+            throw new NoSuchElementException(
+                    "'" + name + "' not found on the " + screen() + " screen within " + TIMEOUT.getSeconds() + "s");
         }
-        throw new NoSuchElementException(
-                "'" + name + "' not found on the " + screen() + " screen within " + TIMEOUT.getSeconds() + "s");
     }
 
     /**
