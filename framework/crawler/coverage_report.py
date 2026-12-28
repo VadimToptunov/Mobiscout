@@ -671,8 +671,8 @@ _LEDGER_TEXT = {
     ),
     "system_alert": (
         "The rest of the app: the system alert **{what}** came up over it with no button the crawl may "
-        "tap (it grants a permission to go on, and never declines one or leaves the app), so the crawl "
-        "stopped there rather than tap under the alert.",
+        "tap (it grants a permission, declines tracking or taps **Not Now** to go on, and never leaves the "
+        "app), so the crawl stopped there rather than tap under the alert.",
         "Answer the alert on the device (or set the permission in Settings), then crawl again.",
     ),
     "swipe_only": (

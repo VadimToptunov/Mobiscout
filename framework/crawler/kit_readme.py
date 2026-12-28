@@ -395,9 +395,7 @@ def kit_readme(
     for note in getattr(result, "restarts", []):
         found.append(f"The crawl {note}.")
     for note in getattr(result, "system_alerts", []):
-        found.append(
-            f"A system alert came up over the app and the crawl answered it: {note}. A fresh install shows it too."
-        )
+        found.append(f"A system alert came up over the app and the crawl answered it: {note}.")
     mapped = len(result.transitions) if transitions is None else transitions
     found.append(f"**{len(result.screens)}** screen(s) and **{mapped}** transition(s) mapped.")
     if not tests_elsewhere:  # this platform's cases are merged with the other's: the top README counts them
@@ -702,9 +700,9 @@ def _app_state_lines(platforms: Sequence[str], framework_targets: Sequence[str],
     lines = []
     if "android" in platforms:
         lines.append(
-            "- Android permissions: when the session opens, the tests grant the app every runtime "
-            "permission it asks for (`mobile: changePermissions`), so a permission dialog does not cover "
-            "the app — Android 13+ asks to post notifications on a fresh install. "
+            "- Android permissions: when the session opens, before the app starts, the tests grant it every "
+            "runtime permission it asks for (`mobile: changePermissions`), so a permission dialog does not "
+            "cover the app — Android 13+ asks to post notifications on a fresh install. "
             "(`appium:autoGrantPermissions` would not do it: it grants only when Appium installs or "
             "resets the app, and these tests keep it as it is.)"
         )

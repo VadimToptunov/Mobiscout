@@ -78,6 +78,9 @@ def _options():
 {% endif %}
     # Window animations only cost time in a test run.
     options.set_capability("appium:disableWindowAnimation", True)
+    # Don't start the app with the session: it would ask for a permission before the grant
+    # below, which is not known to take that dialog down. Each test starts the app after the grant.
+    options.set_capability("appium:autoLaunch", False)
 {% endif %}
     # Keep the app's data between tests; each test restarts the app itself (below).
     options.set_capability("appium:noReset", True)
@@ -245,6 +248,9 @@ def _options():
 {% endif %}
         # Window animations only cost time in a test run.
         options.set_capability("appium:disableWindowAnimation", True)
+        # Don't start the app with the session: it would ask for a permission before the grant
+        # below, which is not known to take that dialog down. Each test starts the app after the grant.
+        options.set_capability("appium:autoLaunch", False)
     # Keep the app's data between tests; each test restarts the app itself (below).
     options.set_capability("appium:noReset", True)
     for capability, value in _device().items():

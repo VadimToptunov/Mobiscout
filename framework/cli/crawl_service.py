@@ -209,6 +209,7 @@ def build_crawl_driver(
                 device_name=device_name or "iPhone 17",
                 server=server,
                 process_args=list(launch_args) or None,
+                answer_system_alerts=True,  # a crawl: get past a permission prompt (see the driver)
             )
         except Exception as e:
             if managed is not None:

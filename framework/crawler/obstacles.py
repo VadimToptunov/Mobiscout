@@ -59,6 +59,38 @@ def safe_dialog_button(labels: Iterable[str]) -> Optional[str]:
     return min(ranked)[2] if ranked else None
 
 
+# App Tracking Transparency's decline ("Ask App Not to Track"). Its other button, "Allow", is what
+# the permission policy would pick, but tracking is consent, and the crawl declines consent
+# (privacy-first, as for a cookie banner below).
+_TRACKING_DECLINE = "not to track"
+
+
+def system_alert_button(labels: Iterable[str]) -> Optional[str]:
+    """The button of a system alert (SpringBoard's, which the page source does not show) the crawl
+    taps to go on, by the policy it already applies on screen:
+
+    * tracking consent is declined ("Ask App Not to Track"), as a consent banner is;
+    * a permission is granted (safe_dialog_button): the crawl needs the app usable;
+    * a prompt with nothing to grant ("Save Password?", "Sign in to Apple Account", a review
+      prompt) is dismissed with its "Not Now" (_NAG_DISMISS), as an in-app nag is.
+
+    None when none of its buttons is one of these: "Settings" leaves the app."""
+    labels = [label.strip() for label in labels]
+    lowered = [label.lower().replace("\u2019", "'") for label in labels]
+    for label, low in zip(labels, lowered):
+        if _TRACKING_DECLINE in low:
+            return label
+    grant = safe_dialog_button(labels)
+    if grant is not None:
+        return grant
+    dismiss = [
+        (len(label), label)
+        for label, low in zip(labels, lowered)
+        if any(_label_has_token(t, low) for t in _NAG_DISMISS)
+    ]
+    return min(dismiss)[1] if dismiss else None
+
+
 # --- non-terminal obstacles: signal words on the screen + a safe control to tap.
 
 # Cookie/consent banners. Decline is preferred (privacy-first); accept is the

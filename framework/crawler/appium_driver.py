@@ -16,8 +16,9 @@ the pipeline (inventory, IR, codegen) is unchanged.
 
 A system (SpringBoard) alert — a permission prompt — is NOT in that XML: the source
 holds only the app under it, so a crawl reading the source alone taps under the alert
-and every tap does nothing. The alert API does see it, so every read checks it first
-and answers it with the crawl's dialog policy (see _answer_system_alerts).
+and every tap does nothing. The alert API does see it, so in a crawl
+(``answer_system_alerts``) every read checks it first and answers it with the crawl's
+system-alert policy (see _answer_system_alerts).
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ import xml.etree.ElementTree as ET
 from typing import List, Optional, Tuple, cast
 
 from framework.crawler.errors import SystemAlertError
-from framework.crawler.obstacles import safe_dialog_button
+from framework.crawler.obstacles import system_alert_button
 from framework.crawler.settle import settle_until_stable
 
 
@@ -44,6 +45,7 @@ class IOSCrawlerDriver:
         server: str = "http://localhost:4723",
         settle: float = 0.4,
         process_args: Optional[List[str]] = None,
+        answer_system_alerts: bool = False,
     ) -> None:
         # Imported lazily so the package works without Appium installed (adb-only
         # users never pay for it, and unit tests can stub the driver).
@@ -56,8 +58,16 @@ class IOSCrawlerDriver:
         self._cache: Optional[Tuple[float, str]] = None  # (monotonic ts, source)
         self._web: Optional[dict] = None  # active WebView snapshot (Mode 2), or None
         self._web_served = False  # have we ever served web content (gates the launch-race readiness poll)
+        # Whether a read answers a system alert over the app (see _answer_system_alerts). Only a
+        # crawl asks for it: tapping an alert's button changes the device (it grants a permission),
+        # and a read-only look at the screen (the IDE's UI tree) must not.
+        self.answer_system_alerts = answer_system_alerts
         # Each system alert answered so far, as "<title> (tapped <button>)" (CrawlResult.system_alerts).
         self.system_alerts: List[str] = []
+        # How many times a read has answered a system alert. An alert that came up after the
+        # crawl's last read swallowed whatever it tapped next: the crawl compares this before and
+        # after a tap, so that tap is made again rather than recorded as going nowhere.
+        self.alerts_answered = 0
 
         options = XCUITestOptions()
         options.platform_name = "iOS"
@@ -152,25 +162,30 @@ class IOSCrawlerDriver:
 
     def _answer_system_alerts(self, native: str) -> str:
         """``native``, or — when a system alert was over the app — the source read after answering
-        it. The alert is answered with the button the crawl's dialog policy picks (a grant —
-        "Allow", never "Don't Allow": the crawl needs the app usable) and recorded in
-        ``system_alerts``. Raises SystemAlertError when the policy allows none of its buttons:
-        a tap from here would land on the alert, not the app.
+        it. The alert is answered with the button the crawl's policy picks (obstacles.
+        system_alert_button: decline tracking, grant a permission, dismiss a prompt with "Not
+        Now") and recorded in ``system_alerts``. Raises SystemAlertError when the policy allows
+        none of its buttons: a tap from here would land on the alert, not the app.
 
-        The app's own alert is left alone: it is in the source, so the crawl maps it like any
-        screen and its tap guard keeps it off a "Delete" button."""
+        The app's own alert or action sheet is left alone: it is in the source, so the crawl maps
+        it like any screen and its tap guard keeps it off a "Delete" button.
+
+        Does nothing unless ``answer_system_alerts``: a read outside a crawl changes nothing."""
+        if not self.answer_system_alerts:
+            return native
         for _ in range(self._MAX_ALERTS):
             alert = self._system_alert()
             if alert is None or self._app_shows_alert(native):
                 return native
             title, buttons = alert
-            button = safe_dialog_button(buttons)
+            button = system_alert_button(buttons)
             if button is None:
                 raise SystemAlertError(title, buttons)
             try:
                 self._driver.execute_script("mobile: alert", {"action": "accept", "buttonLabel": button})
             except Exception:
                 continue  # gone by itself, or the tap did not take: the next look says which
+            self.alerts_answered += 1
             note = f"{title} (tapped {button})"
             if note not in self.system_alerts:
                 self.system_alerts.append(note)
@@ -199,9 +214,17 @@ class IOSCrawlerDriver:
         title = text.strip().splitlines()[0] if text.strip() else "(untitled)"
         return title, [str(b) for b in buttons or []]
 
+    # The element types of the app's own alerts and action sheets. WebDriverAgent's alert API
+    # reports both as "the alert" (XCUIApplication+FBAlert fb_alertElement looks for an Alert or a
+    # Sheet), so a "..." menu or a "Mark all as read?" confirmation (UIAlertController
+    # .actionSheet, SwiftUI confirmationDialog) reads as one there.
+    _APP_ALERT_TYPES = ("Alert", "Sheet")
+
     def _app_shows_alert(self, native: str) -> bool:
-        """Whether the app under test's own tree holds an alert (its UIAlertController), which the
-        alert API reports too. A system alert lives in SpringBoard, not in the app's tree."""
+        """Whether the app under test's own tree holds an alert or an action sheet, which the alert
+        API reports too. That one is the app's: the crawl maps it like any screen, and its blocklist
+        and money guards decide what to tap on it. A system alert lives in SpringBoard, not in the
+        app's tree."""
         try:
             root = ET.fromstring(native)
         except ET.ParseError:
@@ -210,7 +233,7 @@ class IOSCrawlerDriver:
             kind = app.get("type") or app.tag
             if not kind.endswith("Application") or app.get("bundleId", self.bundle_id) != self.bundle_id:
                 continue
-            if any((node.get("type") or node.tag).endswith("Alert") for node in app.iter()):
+            if any((node.get("type") or node.tag).endswith(self._APP_ALERT_TYPES) for node in app.iter()):
                 return True
         return False
 

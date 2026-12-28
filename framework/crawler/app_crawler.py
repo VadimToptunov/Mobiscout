@@ -301,6 +301,9 @@ class AppCrawler:
         # (screen, control) taps already made again after a session lock came up in their
         # place (see _record_tap): each gets one retry.
         self._relock_retried: set = set()
+        # (screen, control) taps already made again because a system alert answered on the read
+        # after them may have swallowed them (see _swallowed_by_alert): each gets one retry.
+        self._alert_retried: set = set()
 
     def _note_screen(self, result: CrawlResult, fingerprint: str) -> None:
         """Tag a just-recorded screen as behind-auth if a gate has been passed."""
@@ -447,6 +450,19 @@ class AppCrawler:
 
     def _on_app(self) -> bool:
         return self.driver.current_package() == self.app_package
+
+    def _alerts_answered(self) -> int:
+        """How many system alerts the driver has answered so far (IOSCrawlerDriver answers the ones
+        its page source cannot show); 0 for a driver that answers none."""
+        return int(getattr(self.driver, "alerts_answered", 0))
+
+    def _swallowed_by_alert(self, alerts_before: int, before_fp: str, after: CrawlScreen) -> bool:
+        """Whether a tap made with ``alerts_before`` alerts answered, on ``before_fp``, may have
+        landed on a system alert instead of the app. The alert came up after the read the tap was
+        planned on (a permission asked for a beat after launch, or after a fetch) and was answered
+        on the read after it; when that read still shows ``before_fp``, the tap went nowhere
+        because of the alert, not because the control leads nowhere."""
+        return self._alerts_answered() != alerts_before and after.fingerprint == before_fp
 
     # What the system shows when an app crashes, and the home screens a crash drops you on.
     # A tap that opens the browser or a share sheet leaves the app too — but lands in
@@ -1208,22 +1224,31 @@ class AppCrawler:
         tap opened (None when it left the app, or a gate kept coming up instead).
 
         A gate in place of a section that shows the bar is a session that locked while the
-        crawl was busy, not where the tab leads: it is passed and the tab tapped again."""
+        crawl was busy, not where the tab leads: it is passed and the tab tapped again. So is a
+        tap a system alert took (see :meth:`_swallowed_by_alert`)."""
         target: Optional[CrawlElement] = None
-        for _ in range(self._TAB_TRIES):
+        tries = 0
+        while tries < self._TAB_TRIES:
             here = self._stand_on_start(result, here, home, home_tab)
             target = self._on_screen(here, tab)
             if target is None:
                 return here, None, None
+            alerts = self._alerts_answered()
             self.driver.tap(*target.center)
             result.steps += 1
             if not self._on_app():
                 self._recover()
                 return here, target, None
             section = self._settled_screen()
+            retry = (here.fingerprint, self._element_key(tab))
+            if self._swallowed_by_alert(alerts, here.fingerprint, section) and retry not in self._alert_retried:
+                self._alert_retried.add(retry)  # the alert took the tap: make it again
+                here = section
+                continue
             if self._shows_bar(section) or not self._pass_gates(section):
                 return here, target, section
             here = self._settled_screen()
+            tries += 1
         result.note_gap("gate_over_tab", _control_name(tab), home.fingerprint)
         return here, target, None
 
@@ -1774,6 +1799,7 @@ class AppCrawler:
                 continue
 
             x, y = element.center
+            alerts = self._alerts_answered()
             self.driver.tap(x, y)
             result.steps += 1
 
@@ -1798,6 +1824,13 @@ class AppCrawler:
                 result.note_gap("unreadable_screen", _control_name(element), current_fp)
                 continue
             self._relaunched = False  # the crawl stands on a screen it has just read
+
+            retry = (current_fp, self._element_key(element))
+            if self._swallowed_by_alert(alerts, current_fp, new_screen) and retry not in self._alert_retried:
+                # Not a self-loop: the alert took the tap. Make it again, now that it is answered.
+                self._alert_retried.add(retry)
+                todo.appendleft(element)
+                continue
 
             if new_screen.fingerprint != current_fp:
                 # Navigated somewhere new — give async-loaded content a second look

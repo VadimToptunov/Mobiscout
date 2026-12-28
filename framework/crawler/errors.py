@@ -24,7 +24,7 @@ class CrawlerDriverError(RuntimeError):
 
 class SystemAlertError(CrawlerDriverError):
     """A system alert is over the app and the crawl may tap none of its buttons (see
-    obstacles.safe_dialog_button). Every tap would land on the alert, not the app, so the crawl
+    obstacles.system_alert_button). Every tap would land on the alert, not the app, so the crawl
     ends here rather than record taps that went nowhere. ``title``: the alert's first line."""
 
     def __init__(self, title: str, buttons: Sequence[str]) -> None:

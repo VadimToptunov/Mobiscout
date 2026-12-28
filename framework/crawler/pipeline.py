@@ -473,6 +473,7 @@ def _make_driver(config: Dict[str, Any]) -> Any:
                 device_name=config.get("device_name") or "iPhone 17",
                 server=server,
                 process_args=config.get("process_args"),
+                answer_system_alerts=True,  # a crawl: get past a permission prompt (see the driver)
             )
         except Exception:
             if managed is not None:

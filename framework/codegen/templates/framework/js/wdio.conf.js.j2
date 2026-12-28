@@ -60,6 +60,9 @@ const CAPABILITIES = {
         'appium:optionalIntentArguments': {{ apps["android"].launch_args | join(" ") | js_str }},
 {% endif %}
         'appium:disableWindowAnimation': true, // animations only cost time
+        // Don't start the app with the session: it would ask for a permission before the grant
+        // below, which is not known to take that dialog down. Each test starts the app after the grant.
+        'appium:autoLaunch': false,
         // Don't wait for the UI to go idle after every command: a live app rarely does, and
         // UiAutomator2 would otherwise stall up to 10 s per command.
         'appium:settings[waitForIdleTimeout]': 100,
@@ -167,6 +170,9 @@ export const config = {
             'appium:optionalIntentArguments': {{ launch_args | join(" ") | js_str }},
 {% endif %}
             'appium:disableWindowAnimation': true, // animations only cost time
+            // Don't start the app with the session: it would ask for a permission before the grant
+            // below, which is not known to take that dialog down. Each test starts the app after the grant.
+            'appium:autoLaunch': false,
             // Don't wait for the UI to go idle after every command: a live app rarely does, and
             // UiAutomator2 would otherwise stall up to 10 s per command.
             'appium:settings[waitForIdleTimeout]': 100,

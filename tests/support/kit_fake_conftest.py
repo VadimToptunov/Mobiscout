@@ -33,6 +33,17 @@ Model JSON: {"start": int, "screens": [[[by, value], ...], ...],
                                   # each relaunch (of a stopped app) is `script` with `params`;
                                   # activate_app is a relaunch without them. Every relaunch is
                                   # logged to $MOBISCOUT_FAKE_APP.launch.log as {"how", "ok"}
+             "asks_permission": bool}  # the app asks for a runtime permission each time it starts
+                                  # (Android 13+ POST_NOTIFICATIONS) and, unless it was granted
+                                  # before that start, the system's dialog covers it: nothing of the
+                                  # app is found. The dialog belongs to the system, so stopping the
+                                  # app does not take it down, nor does a grant made while it is up
+                                  # (whether Android takes it down then is not established: the
+                                  # fake assumes it does not). The permission starts revoked (a
+                                  # fresh install, or `pm clear`); a session with noReset off
+                                  # clears the app first and grants only with
+                                  # autoGrantPermissions; `mobile: clearApp` revokes it, and
+                                  # `mobile: changePermissions` grants it.
 """
 
 import json
@@ -149,16 +160,31 @@ class _Driver:
         self._launch = model.get("launch")
         self._gate = model.get("gate")
         self.current = self._start
+        given = {k.replace("appium:", "", 1): v for k, v in (caps or {}).items()}
         if self._launch:
-            given = {k.replace("appium:", "", 1): v for k, v in (caps or {}).items()}
             if any(given.get(k.replace("appium:", "", 1)) != v for k, v in self._launch["caps"].items()):
                 self.current = self._gate
+        self._asks = model.get("asks_permission", False)
+        self._dialog = False  # the system's permission dialog is over the app
+        # noReset off: the driver clears the app's data first, and grants only with autoGrantPermissions.
+        self._granted = given.get("noReset") is not True and bool(given.get("autoGrantPermissions"))
+        # The session starts the app unless autoLaunch is off.
+        self._running = given.get("autoLaunch", True) is not False
+        if self._running:
+            self._started()
+
+    def _started(self):
+        """The app has just started: it asks for its permission, and unless that was granted
+        before, the system's dialog comes up over it."""
+        if self._asks and not self._granted:
+            self._dialog = True
 
     def _relaunch(self, how, ok):
         """Start the stopped app: where it opens depends on whether it got its launch arguments."""
         with open(os.environ["MOBISCOUT_FAKE_APP"] + ".launch.log", "a", encoding="utf-8") as log:
             log.write(json.dumps({"how": how, "ok": ok}) + "\n")
         self._running = True
+        self._started()
         self._history = []
         self.current = self._start if ok else self._gate
         self._revealed.clear()
@@ -206,7 +232,7 @@ class _Driver:
             self._typed.clear()
 
     def _present(self, by, value):
-        if not self._running:
+        if not self._running or self._dialog:
             return False
         if (by, value) in self._screens[self.current]:
             return True
@@ -227,6 +253,8 @@ class _Driver:
             if not self._running:  # a running app just comes to the front
                 self._relaunch("activateApp", False)
             return
+        if not self._running:
+            self._started()
         self._running = True
         self._history = []
         self.current = self._start
@@ -237,6 +265,8 @@ class _Driver:
         self._check()
         if self._present(by, value):
             return _Element(self, by, value)
+        if self._dialog:
+            raise NoSuchElementException(f"{by}={value}: a permission dialog covers the app")
         raise NoSuchElementException(f"{by}={value} not on screen {self.current}")
 
     def find_elements(self, by, value):
@@ -244,6 +274,22 @@ class _Driver:
         return [_Element(self, by, value)] if self._present(by, value) else []
 
     def execute_script(self, name, *args):
+        if name == "mobile: changePermissions":
+            self._granted = True  # what is already on screen stays (see "asks_permission")
+            return None
+        if self._asks and name == "mobile: clearApp":
+            self._granted = False  # pm clear revokes the app's runtime permissions too
+            if not self._launch:
+                self._running = False
+        if (
+            self._asks
+            and not self._launch
+            and name in ("mobile: launchApp", "mobile: startActivity", "mobile: activateApp")
+        ):
+            if not self._running:
+                self._running = True
+                self._started()
+            return None
         if self._launch and name in ("mobile: clearApp", "mobile: terminateApp"):
             self._running = False
         if self._launch and name in ("mobile: launchApp", "mobile: startActivity", "mobile: activateApp"):

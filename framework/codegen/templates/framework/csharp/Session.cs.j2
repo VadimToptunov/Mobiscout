@@ -226,6 +226,9 @@ public static class Session
         android.AddAdditionalAppiumOption("optionalIntentArguments", {{ apps["android"].launch_args | join(" ") | cs_str }});
 {% endif %}
         android.AddAdditionalAppiumOption("disableWindowAnimation", true); // animations only cost time
+        // Don't start the app with the session: it would ask for a permission before the grant
+        // below, which is not known to take that dialog down. Each test starts the app after the grant.
+        android.AddAdditionalAppiumOption("autoLaunch", false);
         android.AddAdditionalAppiumOption("noReset", true); // keep app data; each test restarts the app itself
         PickDevice(android);
         var androidSession = new AndroidDriver(Server, android);
@@ -377,6 +380,9 @@ public static class Session
         options.AddAdditionalAppiumOption("optionalIntentArguments", {{ launch_args | join(" ") | cs_str }});
 {% endif %}
         options.AddAdditionalAppiumOption("disableWindowAnimation", true); // animations only cost time
+        // Don't start the app with the session: it would ask for a permission before the grant
+        // below, which is not known to take that dialog down. Each test starts the app after the grant.
+        options.AddAdditionalAppiumOption("autoLaunch", false);
 {% endif %}
         options.AddAdditionalAppiumOption("noReset", true); // keep app data; each test restarts the app itself
         PickDevice(options);

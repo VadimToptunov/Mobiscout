@@ -303,8 +303,7 @@ class CrawlResult:
     # structural invariants need before they call a screen a trap or one-way.
     back_failed: List[str] = field(default_factory=list)
     # Each system alert the crawl answered to go on (a permission prompt the page source does not
-    # show, see IOSCrawlerDriver), as "<its title> (tapped <button>)". A fresh install of the app
-    # shows it too, so the kit says so.
+    # show, see IOSCrawlerDriver), as "<its title> (tapped <button>)". The kit names each one.
     system_alerts: List[str] = field(default_factory=list)
 
     def note_gap(

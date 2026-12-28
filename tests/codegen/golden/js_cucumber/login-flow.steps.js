@@ -52,6 +52,13 @@ async function resetApp() {
     } catch (e) {
         // clearApp isn't supported by every driver/version — tolerate and rely on relaunch.
     }
+    try {
+        // Clearing revoked the app's runtime permissions: grant them again before it starts, or a
+        // permission dialog (Android 13+ asks to post notifications) covers it.
+        await driver.execute('mobile: changePermissions', { permissions: 'all', action: 'grant', appPackage: APP_PACKAGE });
+    } catch (e) {
+        // a driver without it: the test runs as before
+    }
     await driver.activateApp(APP_PACKAGE);
 }
 

@@ -66,6 +66,10 @@ class {{ class_name }} {
         val options = UiAutomator2Options()
         options.setPlatformName("Android")
         options.setAppPackage({{ model.app_package | kotlin_str }})
+        // The session clears the app's data (noReset is off), which revokes its runtime permissions;
+        // this grants them again before the app starts, so a permission dialog (Android 13+ asks to
+        // post notifications) does not cover it.
+        options.setCapability("autoGrantPermissions", true)
 {% if model.app_activity %}
         options.setAppActivity({{ model.app_activity | kotlin_str }})
 {% endif %}
