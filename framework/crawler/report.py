@@ -100,10 +100,14 @@ def inventory_json(result: CrawlResult, app_package: str = "") -> Dict[str, Any]
             }
         )
     flows: List[Dict[str, Any]] = []
-    for f, el, t in result.transitions:
+    for transition in result.transitions:
+        f, el, t = transition
         if f not in fps or t not in fps:
             continue
-        flow = {"from": fps.index(f) + 1, "tap": el.label or el.class_name, "to": fps.index(t) + 1}
+        action = el.label or el.class_name
+        if getattr(transition, "kind", "tap") == "swipe":
+            action = f"swipe on {action}"  # a gesture, not a tap on it
+        flow = {"from": fps.index(f) + 1, "tap": action, "to": fps.index(t) + 1}
         if flow not in flows:  # a tap the crawl recorded twice is one flow
             flows.append(flow)
     return {"app_package": app_package, "screen_count": len(screens), "screens": screens, "flows": flows}

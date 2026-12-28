@@ -33,6 +33,7 @@ class CrawlerDriver(Protocol):
 
     # Optional: reveal off-screen content. Drivers that implement it let the crawl
     # reach below-the-fold links and long-list rows; those that don't still work.
+    # ``direction`` is what to reveal: "down"/"up", or "right"/"left" (a pager's next/previous page).
     def scroll(self, direction: str = "down") -> None: ...
 
 
@@ -73,9 +74,10 @@ class CrawlElement:
 @dataclass
 class ExtraState:
     """Another snapshot of the same screen (same fingerprint): what a scroll revealed
-    (``scroll``), or the form after a rejected invalid submit (``probe``)."""
+    (``scroll``), a pager's next page that shares the layout (``swipe``), or the form after a
+    rejected invalid submit (``probe``)."""
 
-    kind: str  # "scroll" | "probe"
+    kind: str  # "scroll" | "swipe" | "probe"
     elements: List[CrawlElement]
 
 
@@ -113,14 +115,16 @@ class Transition:
     ``kind`` distinguishes a real tap from synthetic edges so codegen can treat them
     differently: a ``probe`` edge (a form submitted with invalid data to reach its error
     state) must never become a positive journey, and a ``gate`` edge is the synthetic
-    auth crossing. Iterable and indexable as the legacy ``(src, element, dst)`` triple, so
+    auth crossing. A ``swipe`` edge is a gesture, not a tap: a horizontal swipe through a pager, or
+    a scroll that opened another screen; ``element`` is the pager or scrolled container, and codegen
+    never replays it as a tap. Iterable and indexable as the legacy ``(src, element, dst)`` triple, so
     existing ``for a, b, c in transitions`` / ``t[0]`` consumers keep working unchanged.
     """
 
     src: str
     element: "CrawlElement"
     dst: str
-    kind: str = "tap"  # "tap" | "gate" | "probe"
+    kind: str = "tap"  # "tap" | "gate" | "probe" | "swipe"
 
     def __iter__(self) -> Iterator[Any]:
         return iter((self.src, self.element, self.dst))
@@ -192,7 +196,8 @@ BUDGET_STOPS = ("step_budget", "time_budget", "novelty_plateau")
 # covered the tab bar, a tab whose tap brought up a screen another tab had already opened, a
 # tab a gate kept coming up in place of, a tab never tapped because the crawl could not get back
 # to a screen showing the tab bar, a screen it could read nothing on, a control opening
-# a screen the device returned nothing for, a control leading past the depth limit, a control
+# a screen the device returned nothing for, a control that stayed disabled however the crawl
+# filled or toggled its screen, a control leading past the depth limit, a control
 # opening a terminal obstacle the crawl never goes past (see obstacles.terminal_obstacle),
 # controls a budget left untried, the rest of the app after the device stopped answering, or the
 # rest of the app behind a system alert the crawl may not answer (errors.SystemAlertError).
@@ -209,6 +214,7 @@ NOT_EXPLORED_REASONS = (
     "tab_bar_lost",
     "empty_screen",
     "unreadable_screen",
+    "disabled",
     "depth_limit",
     "paywall",
     "captcha",

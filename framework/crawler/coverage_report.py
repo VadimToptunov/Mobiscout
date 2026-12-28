@@ -36,7 +36,6 @@ the test quota.
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -631,6 +630,11 @@ _LEDGER_TEXT = {
         "while). If it repeats, the screen likely never stops moving (a live chart, a video, an "
         "animation), and the device cannot read it while it does.",
     ),
+    "disabled": (
+        "**{what}**{on} stayed disabled: nothing the crawl tapped or typed there enabled it, so where it "
+        "leads was not explored.",
+        "Fill in or select what it waits for by hand, or give the crawl that data, then crawl again.",
+    ),
     "depth_limit": (
         "**{what}**{on} opens a screen deeper than the crawl's depth limit, which was not explored.",
         "Crawl again with a larger depth limit (max_depth).",
@@ -768,17 +772,12 @@ def _screen_names(by_fp: Dict[str, GraphNode]) -> Dict[str, str]:
     return {fp: f"**{node.name or f'Screen {node.id}'}**" for fp, node in by_fp.items()}
 
 
-# What marks a pager on a screen: a pager widget (an Android ViewPager, an iOS page indicator),
-# or a label saying the screen is one page of several or to swipe on. The crawl taps; it never
-# swipes one sideways, so whatever its other pages hold is beyond it.
-_PAGER_CLASSES = ("ViewPager", "ViewPager2", "XCUIElementTypePageIndicator")
-_PAGER_LABEL = re.compile(r"\bpage \d+ of \d+\b|\bswipe (?:left|right)\b", re.I)
-
 # The ledger lines that already say why the crawl got no further from a screen: a pager it does
-# not swipe, a screen it could not read, a wall it never goes past. On the entry, any of them is
+# not swipe, a control that stayed disabled, a screen it could not read, a wall it never goes past. On the entry, any of them is
 # the diagnosis, and a generic "no way on" line beside it would contradict it.
 _HOLDS_THE_CRAWL = (
     "swipe_only",
+    "disabled",
     "empty_screen",
     "unreadable_screen",
     "paywall",
@@ -793,19 +792,19 @@ _DONE_STOPS = ("explored", "explored_with_gaps", "novelty_plateau")
 
 
 def _pager(screen: CrawlScreen, app_package: str) -> str:
-    """The label of the app's pager on ``screen`` (its class when it has none), or ""."""
-    for e in screen.elements:
-        if e.package not in ("", app_package):
-            continue
-        label = (e.content_desc or e.text or "").strip()
-        if e.class_name.rsplit(".", 1)[-1] in _PAGER_CLASSES or _PAGER_LABEL.search(label):
-            return label or e.class_name.rsplit(".", 1)[-1]
-    return ""
+    """The label of the app's pager on ``screen`` (its class when it has none), or "" (see
+    classify.pager)."""
+    from framework.crawler.classify import pager  # lazy: classify loads the crawler
+
+    found = pager(screen, app_package)
+    if found is None:
+        return ""
+    return (found.content_desc or found.text or "").strip() or found.class_name.rsplit(".", 1)[-1]
 
 
 def with_untried_interactions(result: CrawlResult, app_package: str) -> CrawlResult:
     """``result`` with the gaps its own record shows, which the walk does not note, added to its
-    "not reached" ledger: each screen with a pager the crawl does not swipe (``swipe_only``), and
+    "not reached" ledger: each screen with a pager no swipe of the crawl started on (``swipe_only``), and
     a first screen no tap of the crawl got off (``no_way_on`` — an alert, an onboarding or a
     sign-in holding it), unless a line on it already says why (``_HOLDS_THE_CRAWL``). A crawl that
     stopped "explored" then says "explored_with_gaps": the kit must not claim it explored
@@ -814,9 +813,10 @@ def with_untried_interactions(result: CrawlResult, app_package: str) -> CrawlRes
     if result.stop_reason is None or not result.screens:
         return result
     result = replace(result, not_explored=[replace(g, where=dict(g.where)) for g in result.not_explored])
+    swiped = {t[0] for t in result.transitions if getattr(t, "kind", "tap") == "swipe"}
     for fp, screen in result.screens.items():
         label = _pager(screen, app_package)
-        if label:
+        if label and fp not in swiped:  # a pager the crawl swiped is no gap
             result.note_gap("swipe_only", label, fp)
     entry = next(iter(result.screens))
     moved = any(t[0] == entry and t[2] != entry and getattr(t, "kind", "tap") != "probe" for t in result.transitions)

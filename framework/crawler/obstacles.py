@@ -267,9 +267,26 @@ def terminal_obstacle(screen: CrawlScreen) -> Optional[str]:
         return "integrity_block"
     if any(w in blob for w in _UPDATE_WORDS):
         return "update_wall"
-    if any(w in blob for w in _PAYWALL_WORDS):
+    if _paywall_signal(screen):
         return "paywall"
     return None
+
+
+# A paywall states its offer in short lines — its buttons ("Start free trial", "Subscribe"), its
+# price ("$4.99 per month"), its title. A paywall word inside a longer text is content: an article
+# row of a feed reader that mentions "kWh per month" or a subscription list.
+_PAYWALL_LINE_MAX = 60
+
+
+def _paywall_signal(screen: CrawlScreen) -> bool:
+    """Whether a short line of ``screen`` names a paywall word as a whole word ("subscribed" and
+    "subscription" are not "subscribe")."""
+    for e in screen.elements:
+        for line in (e.text, e.content_desc):
+            line = (line or "").strip().lower()
+            if line and len(line) <= _PAYWALL_LINE_MAX and any(_label_has_token(w, line) for w in _PAYWALL_WORDS):
+                return True
+    return False
 
 
 def error_retry(driver: Any, screen: CrawlScreen) -> Optional[str]:

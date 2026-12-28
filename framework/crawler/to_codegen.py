@@ -1174,10 +1174,10 @@ def _navigation_cases(result: CrawlResult, app_package: str) -> List[TestCase]:
     from_platform = from_screen.platform if from_screen else "android"
     locator_values = _locator_values(result, app_package)
     for t in result.transitions:
-        if getattr(t, "kind", "tap") in ("probe", "gate"):
+        if getattr(t, "kind", "tap") in ("probe", "gate", "swipe"):
             # a negative-data probe isn't a navigation; a synthetic gate edge (e.g.
             # tap-email -> home) isn't a real tap — reaching a gated screen needs the
-            # auth prefix, handled by the per-screen cases.
+            # auth prefix, handled by the per-screen cases; a swipe is no tap either.
             continue
         from_fp, element, to_fp = t
         if from_fp != start_fp or to_fp == start_fp:

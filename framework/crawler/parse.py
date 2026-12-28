@@ -101,6 +101,10 @@ def _android_element(node: ET.Element, bounds: Tuple[int, int, int, int], parent
     )
 
 
+# Android list widgets whose item rows are tapped through the list (AdapterView.onItemClick).
+_ADAPTER_VIEWS = ("ListView", "GridView", "ExpandableListView")
+
+
 def _parse_android(root: ET.Element) -> Tuple[List[CrawlElement], List[CrawlElement]]:
     """The on-screen elements, and the zero-size nodes the dump also carries (see
     ``CrawlScreen.hidden``)."""
@@ -129,6 +133,17 @@ def _parse_android(root: ET.Element) -> Tuple[List[CrawlElement], List[CrawlElem
         index_of[id(node)] = len(elements)
         elements.append(element)
 
+    # An AdapterView (a ListView, e.g. the rows of a ListPopupWindow / overflow menu, or a GridView)
+    # takes the tap on its item rows itself, so the dump reports each row clickable="false". Each
+    # enabled row is still a control: mark it so, and the pass below hands it to its caption.
+    for node in root.iter():
+        if node.get("class", "").rsplit(".", 1)[-1] not in _ADAPTER_VIEWS:
+            continue
+        for child in node:
+            row = by_node.get(id(child))
+            if row is not None and row.enabled:
+                row.clickable = True
+
     # Compose: hand each anonymous clickable's role to the child that carries its caption,
     # so the control has a locator that actually resolves on the device. Copying the caption
     # onto the parent instead would invent an accessibility id the UI tree does not have —
@@ -145,6 +160,9 @@ def _parse_android(root: ET.Element) -> Tuple[List[CrawlElement], List[CrawlElem
         target = by_node.get(id(captioned)) if captioned is not None else None
         if target is not None:
             target.clickable = True  # the caption is the handle; its bounds are inside ours
+            # ...of the wrapper's state too: the caption of a disabled control ("Done" until a
+            # topic is picked) is itself enabled, but tapping it does nothing.
+            target.enabled = target.enabled and wrapper.enabled
             wrapper.clickable = False  # ...and this anonymous wrapper is no longer a duplicate
     return elements, hidden
 
@@ -248,7 +266,34 @@ def _parse_ios(root: ET.Element) -> Tuple[List[CrawlElement], List[CrawlElement]
             _walk(child, package, parent)
 
     _walk(root, "", -1)
+    _tag_keyboard(elements)
     return elements, hidden
+
+
+# The package the iOS software keyboard's elements are tagged with, so the crawler's ``_own`` and
+# codegen's owned-element filter leave them out like another app's: the keyboard is system UI.
+IOS_KEYBOARD = "keyboard"
+
+
+def _tag_keyboard(elements: List[CrawlElement]) -> None:
+    """Tag the software keyboard as system UI. iOS draws it in a window of its own inside the app's
+    tree: its keys sit in the XCUIElementTypeKeyboard, and its "Next keyboard" (globe) and
+    "Dictate" buttons in the same window below it. Every element of that window from the keyboard's
+    top edge down is the keyboard's; an app's input accessory bar ("Done" above the keys) is not.
+    Parents precede their children in ``elements``, so one ancestor walk per element finds its
+    window."""
+    for keyboard in (e for e in elements if e.class_name == "Keyboard"):
+        window = keyboard.parent
+        while window >= 0 and elements[window].class_name != "Window":
+            window = elements[window].parent
+        if window < 0:
+            continue
+        for element in elements:
+            ancestor = element.parent
+            while ancestor >= 0 and ancestor != window:
+                ancestor = elements[ancestor].parent
+            if ancestor == window and element.bounds[1] >= keyboard.bounds[1]:
+                element.package = IOS_KEYBOARD
 
 
 def _stable_text(text: str) -> str:

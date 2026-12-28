@@ -20,6 +20,7 @@ Exports to Mermaid (renders on GitHub / in a README), Graphviz DOT, and JSON.
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Tuple
@@ -294,7 +295,8 @@ def _classify_screen(screen: CrawlScreen) -> Optional[str]:
     tester should treat specially. None for an ordinary screen."""
     texts = " ".join(f"{e.text} {e.content_desc}" for e in screen.elements).lower()
     for kind, keywords in _EDGE_CASE_KEYWORDS:
-        if any(keyword in texts for keyword in keywords):
+        # A keyword must start a word: "loading" is not in "Add an episode by downloading it".
+        if any(re.search(r"\b" + re.escape(keyword), texts) for keyword in keywords):
             return kind
     return None
 
@@ -329,8 +331,8 @@ def navigation_steps(
 
     by_pair: Dict[Tuple[str, str], List[CrawlElement]] = defaultdict(list)
     for t in result.transitions:
-        if getattr(t, "kind", "tap") == "probe":
-            continue  # a negative-data probe is not a real navigation
+        if getattr(t, "kind", "tap") in ("probe", "swipe"):
+            continue  # a negative-data probe is not a real navigation; a swipe is no tap a test can make
         from_fp, elem, to_fp = t
         by_pair[(from_fp, to_fp)].append(elem)
 
@@ -420,8 +422,8 @@ def build_graph(result: CrawlResult, app_package: str = "") -> InteractionGraph:
     edges: List[GraphEdge] = []
     seen = set()
     for t in result.transitions:
-        if getattr(t, "kind", "tap") == "probe":
-            continue  # negative-data probes never become graph edges / positive journeys
+        if getattr(t, "kind", "tap") in ("probe", "swipe"):
+            continue  # negative-data probes never become graph edges / positive journeys; nor do swipes (no tap)
         from_fp, element, to_fp = t
         if from_fp not in id_of or to_fp not in id_of:
             continue
@@ -499,8 +501,8 @@ def multi_step_cases(
 
     by_pair: Dict[Tuple[str, str], List] = defaultdict(list)
     for t in result.transitions:
-        if getattr(t, "kind", "tap") == "probe":
-            continue  # a negative-data probe is not a real navigation edge (as in build_graph)
+        if getattr(t, "kind", "tap") in ("probe", "swipe"):
+            continue  # a negative-data probe is not a real navigation edge, nor a swipe (as in build_graph)
         from_fp, elem, to_fp = t  # Transition or the legacy (src, element, dst) tuple
         by_pair[(from_fp, to_fp)].append(elem)
 
