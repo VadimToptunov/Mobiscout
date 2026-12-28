@@ -36,7 +36,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
-from framework.crawler.graph import InteractionGraph
+from framework.crawler.graph import InteractionGraph, screens_text
 
 
 @dataclass
@@ -199,7 +199,19 @@ def check_invariants(
                 f"{len(unreachable)} screen(s) can't be reached from the entry: {_fmt(graph, unreachable)}.",
             )
         )
-    no_path = [n for n in graph.unreachable() if fp_of[n] in stood_on]
+    no_path = [n for n in graph.unreachable() if fp_of[n] in stood_on and n not in graph.swipe_reached]
+    by_swipe = [n for n in graph.unreachable() if n in graph.swipe_reached]
+    if by_swipe:
+        out.append(
+            Invariant(
+                "path_by_swipe_only",
+                "info",
+                by_swipe,
+                f"{len(by_swipe)} screen(s) the crawl reached through a swipe (a pager's page turn, or a scroll "
+                f"that opened a screen), as its record shows, but by no tap, so how a user gets there by tapping "
+                f"is not verified: {_fmt(graph, by_swipe)}.",
+            )
+        )
     if no_path:
         out.append(
             Invariant(
@@ -297,13 +309,14 @@ def invariants_markdown(
     What the crawl could not verify is listed apart from the findings, so the count of findings
     here is the one the kit's summary gives (:func:`claims`)."""
     violations = check_invariants(graph, returns, unanswered, back_failed, unverified, reached)
+    mapped = screens_text(graph)
     out = ["# Structural invariants", ""]
     if not violations:
         if not graph.nodes or graph.entry is None:
             out.append("Not checked: there is no crawled entry screen to check from.")
             return "\n".join(out) + "\n"
         out.append(
-            f"No structural issues among the {len(graph.nodes)} screen(s) the crawl mapped. Checked: each is "
+            f"No structural issues among the {mapped} the crawl mapped. Checked: each is "
             "reachable from the entry, each has a way forward or a way back the crawl used, and each has a path "
             "back to the entry over the taps and returns the crawl saw. Screens it did not reach are not covered."
         )
@@ -311,11 +324,11 @@ def invariants_markdown(
     icon = {"error": "🔴", "warning": "🟡", "info": "⚪"}
     found = claims(violations)
     if found:
-        out.append(f"**{len(found)}** structural finding(s) among the {len(graph.nodes)} screen(s) the crawl mapped:")
+        out.append(f"**{len(found)}** structural finding(s) among the {mapped} the crawl mapped:")
         out.append("")
         out += [f"- {icon.get(v.severity, '•')} **{v.name}** — {v.message}" for v in found]
     else:
-        out.append(f"No structural findings among the {len(graph.nodes)} screen(s) the crawl mapped.")
+        out.append(f"No structural findings among the {mapped} the crawl mapped.")
     unchecked = [v for v in violations if v not in found]
     if unchecked:
         out += ["", "## Not verified", "", "What the crawl could not check either way — not findings:", ""]

@@ -460,11 +460,20 @@ def test_the_reports_count_only_the_tests_the_espresso_kit_runs(tmp_path):
     _, out = _kit(tmp_path, result, targets=["kotlin_espresso", "python_pytest"])
     coverage = json.loads((out / "coverage.json").read_text(encoding="utf-8"))
     tests = coverage["tests"]
-    # The notes screen only Espresso's skipped tests reach: tested by pytest, not by the whole kit.
+    # The notes screen only Espresso's skipped tests reach: tested — pytest's tests test it —, and
+    # named as untested in the Espresso kit, never taken from it (antennapod AP-13, 2026-12-28).
     _, pytest_only = _kit(tmp_path / "pytest", result, targets=["python_pytest"])
     pytest_coverage = json.loads((pytest_only / "coverage.json").read_text(encoding="utf-8"))
     assert {s["fingerprint"]: s["tested"] for s in pytest_coverage["screens"]}["s3"]
-    assert not {s["fingerprint"]: s["tested"] for s in coverage["screens"]}["s3"]
+    s3 = {s["fingerprint"]: s for s in coverage["screens"]}["s3"]
+    assert s3["tested"] and s3["untested_in"] == ["kotlin_espresso"], s3
+    assert coverage["screens_tested"] == pytest_coverage["screens_tested"]
+    in_espresso = sum(1 for s in coverage["screens"] if s["tested"] and not s["untested_in"])
+    assert (
+        coverage["screens_tested_in"] == {"kotlin_espresso": in_espresso} and in_espresso < coverage["screens_tested"]
+    )
+    md = (out / "coverage.md").read_text(encoding="utf-8")
+    assert "untested in `kotlin_espresso`" in md and "`kotlin_espresso` tests **" in md, md
     assert tests == {"kotlin_espresso": len(fm.scenarios) - len(skipped), "python_pytest": len(fm.scenarios)}, tests
     espresso = "\n".join(text for path, text in _sources(out / "kotlin_espresso").items() if "/tests/" in path)
     assert espresso.count("@Test") - espresso.count("@Ignore(") == tests["kotlin_espresso"]  # what the runner runs
@@ -552,11 +561,11 @@ def test_the_espresso_kit_refuses_a_flutter_app_with_why(tmp_path, style):
     out = tmp_path / "kit"
     config = {"package": "com.example.wonders", "output": str(out), "style": style}
     summary = build_kit(_flutter_crawl(), {**config, "targets": ["kotlin_espresso", "python_pytest"]})
-    assert "Flutter" in summary["errors"]["kotlin_espresso"], summary["errors"]
+    assert "Flutter" in summary["refused"]["kotlin_espresso"], summary["refused"]
     espresso = out / "kotlin_espresso"
-    assert [p.name for p in espresso.rglob("*") if p.is_file()] == ["GENERATION_ERROR.md"]
-    note = (espresso / "GENERATION_ERROR.md").read_text(encoding="utf-8")
-    assert "Flutter" in note and "Appium" in note, note
+    assert [p.name for p in espresso.rglob("*") if p.is_file()] == ["NOT_GENERATED.md"]
+    note = (espresso / "NOT_GENERATED.md").read_text(encoding="utf-8")
+    assert "Flutter" in note and "Appium" in note and "by design" in note, note
     assert "python_pytest" in summary["targets"]
 
 
@@ -677,7 +686,7 @@ def test_build_kit_reads_flutter_off_the_source_and_refuses_espresso(tmp_path):
             "targets": ["kotlin_espresso", "python_pytest"],
         },
     )
-    assert "Flutter" in summary["errors"]["kotlin_espresso"], summary["errors"]
+    assert "Flutter" in summary["refused"]["kotlin_espresso"], summary["refused"]
     assert "· flutter · android" in (out / "inventory.md").read_text(encoding="utf-8")
 
 
@@ -694,7 +703,7 @@ def test_build_kit_reads_flutter_off_the_apk(tmp_path):
             "targets": ["kotlin_espresso"],
         },
     )
-    assert "Flutter" in summary["errors"]["kotlin_espresso"], summary["errors"]
+    assert "Flutter" in summary["refused"]["kotlin_espresso"], summary["refused"]
 
 
 def test_run_kit_asks_the_device_when_nothing_else_tells(tmp_path, monkeypatch):
@@ -715,7 +724,7 @@ def test_run_kit_asks_the_device_when_nothing_else_tells(tmp_path, monkeypatch):
         driver=object(),
     )
     assert asked == ["com.example.wonders"]
-    assert "Flutter" in summary["errors"]["kotlin_espresso"], summary["errors"]
+    assert "Flutter" in summary["refused"]["kotlin_espresso"], summary["refused"]
 
 
 # --- WND-7: a Flutter tab bar is a row of tabs ----------------------------------------------------

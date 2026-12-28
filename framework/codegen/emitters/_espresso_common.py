@@ -27,6 +27,7 @@ from framework.codegen.ir import (
     FLUTTER_STRATEGIES,
     Selector,
     SelectorStrategy,
+    TargetRefused,
     TestModel,
     bare_resource_id,
     unsupported_flutter,
@@ -79,7 +80,7 @@ def unsupported_compose_tag(tag: str) -> ValueError:
     Compose semantics node, not a View, so ``withId(R.id.home.currencySegment.EUR)`` would not
     compile, nor would ``withId(R.id.loginButton)`` in an app with no such R.id, and no View
     matcher would find the node if it did."""
-    return ValueError(
+    return TargetRefused(
         f"The Espresso kit refuses this app: {tag!r} is a Jetpack Compose testTag, not an Android "
         f"View id, and Espresso's View matchers (withId(R.id...)) can neither name nor find a Compose "
         f"node, so the tests would not compile. Generate an Appium kit instead (python_pytest, "
@@ -97,7 +98,7 @@ def refuse_flutter(model: TestModel) -> None:
     never Android Views. A ``withContentDescription(...)`` on one compiles and finds nothing."""
     if model.toolkit != "flutter":
         return
-    raise ValueError(
+    raise TargetRefused(
         "The Espresso kit refuses this app: it is a Flutter app. Flutter draws its UI into one "
         "FlutterView, and the controls the crawl found are Flutter semantics nodes, not Android Views, "
         "so Espresso's View matchers (withId, withContentDescription, withText) cannot find them. "

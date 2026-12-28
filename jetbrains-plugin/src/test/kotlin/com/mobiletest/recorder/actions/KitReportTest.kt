@@ -213,6 +213,28 @@ class KitReportTest {
         assertEquals(9, KitReport.testCount(summary("""{"cases": 9}""")))
     }
 
+    @Test
+    fun `a target refused by design is named, never a silent test count`() {
+        // NIA-16 review: the Espresso kit refuses a Compose app. Alone, the kit holds no test: the
+        // crawl's 3 cases are no count of it.
+        val alone = summary("""{"cases": 3, "tests": {}, "errors": {}, "refused": {"kotlin_espresso": "Compose"}}""")
+        assertEquals("no tests (kotlin_espresso not generated, by design)", KitReport.testsText(alone))
+        assertEquals(" · ℹ️ kotlin_espresso not generated, by design → generation-report.md", KitReport.gapNote(alone))
+        // Beside a written target, it does not drop out of the notification unnoticed.
+        val beside = summary(
+            """{"cases": 3, "tests": {"python_pytest": 3}, "not_generated": 1, "errors": {"maestro": "boom"},
+               "refused": {"kotlin_espresso": "Compose"}}""",
+        )
+        assertEquals("3 test case(s)", KitReport.testsText(beside))
+        assertEquals(
+            " · ⚠️ 1 not generated · ℹ️ kotlin_espresso not generated, by design · ❌ 1 target(s) failed → generation-report.md",
+            KitReport.gapNote(beside),
+        )
+        // An engine without `refused`, and a kit that left nothing out, read as before.
+        assertEquals("", KitReport.gapNote(summary("""{"cases": 3, "tests": {"python_pytest": 3}, "errors": {}}""")))
+        assertEquals(" · ❌ 1 target(s) failed → generation-report.md", KitReport.gapNote(summary("""{"errors": {"x": "y"}}""")))
+    }
+
     // --- review prompt -----------------------------------------------------------------
 
     @Test

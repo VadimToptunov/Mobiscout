@@ -3,8 +3,8 @@
 A Compose ``testTag`` exposed with ``testTagsAsResourceId`` reaches the crawl as a bare
 resource-id (``home.currencySegment.EUR``): no ``<package>:id/`` prefix, no valid ``R.id`` name.
 The Espresso kit rendered it as ``withId(R.id.home.currencySegment.EUR)``, which does not compile,
-and no View matcher would find a Compose node if it did. Now the target is refused with a
-``GENERATION_ERROR.md`` that says why and what to generate instead; View apps are unchanged, and
+and no View matcher would find a Compose node if it did. Now the target is refused, by design, with a
+``NOT_GENERATED.md`` that says why and what to generate instead (never counted as a failure); View apps are unchanged, and
 their Espresso kit compiles against real Espresso in an Android project where
 ``MOBISCOUT_REAL_COMPILE=1`` and an Android SDK are available."""
 
@@ -143,8 +143,11 @@ def test_a_compose_crawl_with_identifier_shaped_tags_is_refused_and_reported(tag
         _result(login, home, edges=[("login", login.elements[1], "home")]),
         {"package": "com.x", "output": str(tmp_path), "targets": ["kotlin_espresso"], "scaffold": True},
     )
-    assert "Jetpack Compose testTag" in summary["errors"]["kotlin_espresso"], summary
-    assert (tmp_path / "kotlin_espresso" / "GENERATION_ERROR.md").exists()
+    # Refused by design (NIA-16): said as such, and never counted as a failed target.
+    assert "Jetpack Compose testTag" in summary["refused"]["kotlin_espresso"], summary
+    assert not summary["errors"], summary
+    assert (tmp_path / "kotlin_espresso" / "NOT_GENERATED.md").exists()
+    assert not (tmp_path / "kotlin_espresso" / "GENERATION_ERROR.md").exists()
     assert not any("R.id." in p.read_text(encoding="utf-8") for p in tmp_path.rglob("*.kt"))
 
 
@@ -228,18 +231,23 @@ def test_the_kit_writes_the_refusal_and_reports_it(tmp_path):
         },
     )
     espresso = tmp_path / "kotlin_espresso"
-    assert [p.name for p in espresso.rglob("*") if p.is_file()] == ["GENERATION_ERROR.md"]
-    note = (espresso / "GENERATION_ERROR.md").read_text(encoding="utf-8")
+    assert [p.name for p in espresso.rglob("*") if p.is_file()] == ["NOT_GENERATED.md"]
+    note = (espresso / "NOT_GENERATED.md").read_text(encoding="utf-8")
     assert "Jetpack Compose testTag" in note and "Appium kit" in note, note
+    # NIA-16: a refusal by design, never presented as a failure ("failed", "report it").
+    assert "by design" in note and "failed" not in note and "report it" not in note.lower(), note
     # Reported, not silently empty: in the summary, the generation report and the README.
     assert (
         "kotlin_espresso" not in summary["targets"]
-        and "Jetpack Compose testTag" in summary["errors"]["kotlin_espresso"]
+        and "Jetpack Compose testTag" in summary["refused"]["kotlin_espresso"]
+        and not summary["errors"]
     )
     report = (tmp_path / "generation-report.md").read_text(encoding="utf-8")
-    assert "kotlin_espresso/GENERATION_ERROR.md" in report and "Jetpack Compose testTag" in report, report
+    assert "kotlin_espresso/NOT_GENERATED.md" in report and "Jetpack Compose testTag" in report, report
+    assert "Targets that failed" not in report and "not generated, by design" in report, report
     readme = (tmp_path / "README.md").read_text(encoding="utf-8")
-    assert "Espresso kit refuses" in readme and "kotlin_espresso/GENERATION_ERROR.md" in readme, readme
+    assert "Espresso kit refuses" in readme and "kotlin_espresso/NOT_GENERATED.md" in readme, readme
+    assert "Not generated, by design" in readme, readme
     # No project shell for a target with no tests, and nowhere the uncompilable locator.
     assert not (tmp_path / "espresso.gradle.kts").exists()
     assert not any(f"R.id.{_TAG}" in p.read_text(encoding="utf-8") for p in tmp_path.rglob("*") if p.is_file())
@@ -261,9 +269,11 @@ def test_the_cli_kit_skips_the_project_shell_of_a_refused_target(tmp_path):
         app_activity=None,
         launch_args=(),
     )
-    assert (tmp_path / "kotlin_espresso" / "GENERATION_ERROR.md").exists()
+    assert (tmp_path / "kotlin_espresso" / "NOT_GENERATED.md").exists()
     assert not (tmp_path / "espresso.gradle.kts").exists()
-    assert any("kotlin_espresso failed to generate" in w and "Jetpack Compose" in w for w in report.warnings)
+    # Refused by design (NIA-16): said so, and no warning that it failed.
+    assert any("kotlin_espresso not generated, by design" in i and "Jetpack Compose" in i for i in report.info)
+    assert not any("kotlin_espresso" in w for w in report.warnings), report.warnings
 
 
 # --- the View fixture compiles against real Espresso --------------------------------------------

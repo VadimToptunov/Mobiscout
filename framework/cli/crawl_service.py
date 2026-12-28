@@ -305,16 +305,16 @@ def ensure_foreground(crawl_driver: Any, package: str, platform: str) -> Foregro
     return ForegroundCheck(ok=False, current=current, found=found, launched=launched, hint=hint)
 
 
-def _write_coverage(out: Path, package: str, result: Any, graph: Any, model: Any) -> Tuple[List[str], Any]:
+def _write_coverage(
+    out: Path, package: str, result: Any, graph: Any, model: Any, coverage: Any = None
+) -> Tuple[List[str], Any]:
     """Write coverage.md / coverage.json; return the lines to show in the summary and the
-    report (the kit README reads it).
-
-    Computed from the FULL model, before any diff filtering, so it describes the whole
-    crawl rather than the delta.
-    """
+    report (the kit README reads it). ``coverage``: the report of the kit's tests, as
+    :func:`~framework.crawler.pipeline.measured_coverage` computes it (default: ``model``'s cases,
+    read off their locators)."""
     from framework.crawler.coverage_report import build_coverage, locator_advice
 
-    coverage = build_coverage(result, graph, model)
+    coverage = build_coverage(result, graph, model) if coverage is None else coverage
     advice = locator_advice(model.toolkit, model.platform.value, result)
     (out / "coverage.md").write_text(coverage.to_markdown(package, advice), encoding="utf-8", newline="\n")
     (out / "coverage.json").write_text(coverage.to_json(), encoding="utf-8", newline="\n")
@@ -374,22 +374,36 @@ def _emit_targets(
     out: Path,
     report: Any,
     rendered: Dict[str, Dict[str, str]],
-) -> Tuple[set, Any, Dict[str, str]]:
+) -> Tuple[set, Any, Dict[str, str], Dict[str, str]]:
     """Write each requested target's tests under ``out/<target>/`` — a Page-Object framework
     when ``style == "pom"`` and the target has one, else the flat emitter — recording each
     written target's files in ``rendered``. Returns the targets written as frameworks (each is
     already a runnable project with its own build file, so the scaffold step skips them), the
-    framework model (None for a flat kit) and the targets that failed."""
-    from framework.crawler.page_kit import generation_error_note, generation_report, target_files, target_skips
+    framework model (None for a flat kit), the targets that failed, and those not generated for
+    this app by design (each with why)."""
+    from framework.codegen.ir import TargetRefused
+    from framework.crawler.page_kit import (
+        generation_error_note,
+        generation_report,
+        refused_note,
+        target_files,
+        target_skips,
+    )
 
     framework_targets: set = set()
     errors: Dict[str, str] = {}
+    refused: Dict[str, str] = {}
     for target in requested:
         if target not in target_ids:
             report.warnings.append(f"Unknown target '{target}'. Available: {', '.join(sorted(target_ids))}")
             continue
         try:
             files, is_framework = target_files(target, result, model, package, style == "pom")
+        except TargetRefused as exc:
+            refused[target] = str(exc)
+            _write_files(out / target, {"NOT_GENERATED.md": refused_note(target, refused[target])})
+            report.info.append(f"{target} not generated, by design: {refused[target]}")
+            continue
         except Exception as exc:  # one target's failure must not cost the kit the others
             errors[target] = f"{type(exc).__name__}: {exc}"
             _write_files(out / target, {"GENERATION_ERROR.md": generation_error_note(target, errors[target])})
@@ -407,10 +421,10 @@ def _emit_targets(
             report.info.append(f"Tests ({target}): {out / target}")
     fm = _framework_model(result, model, package) if style == "pom" and model.cases else None
     skips = target_skips(fm, model.toolkit, framework_targets)
-    _write_files(out, {"generation-report.md": generation_report(fm, errors, skips)})
+    _write_files(out, {"generation-report.md": generation_report(fm, errors, skips, refused)})
     if fm is not None and fm.skipped:
         report.warnings.append(f"{len(fm.skipped)} scenario(s) could not be generated: {out / 'generation-report.md'}")
-    return framework_targets, fm, errors
+    return framework_targets, fm, errors, refused
 
 
 def _framework_model(result: Any, model: Any, package: str) -> Any:
@@ -474,7 +488,7 @@ def write_kit(
     from framework.codegen import available_targets
     from framework.crawler import build_test_model
     from framework.crawler.page_kit import FRAMEWORK_ONLY_TARGETS
-    from framework.crawler.graph import build_graph, findings_markdown, to_dot, to_json, to_mermaid
+    from framework.crawler.graph import build_graph, findings_markdown, screens_text, to_dot, to_json, to_mermaid
     from framework.crawler.report import inventory_json_str, inventory_markdown
     from framework.crawler.pipeline import _cap_screens  # noqa: WPS437 — shared quota trim
     from framework.licensing import allow_targets, cap_screens, cap_tests
@@ -508,9 +522,7 @@ def write_kit(
     (out / "graph.dot").write_text(to_dot(graph), encoding="utf-8", newline="\n")
     (out / "graph.json").write_text(to_json(graph), encoding="utf-8", newline="\n")
     gm = graph.metrics()
-    report.info.append(
-        f"Graph: {gm['screens']} screens, {gm['transitions']} transitions, {gm['dead_ends']} dead-end(s)"
-    )
+    report.info.append(f"Graph: {screens_text(graph)}, {gm['transitions']} transitions, {gm['dead_ends']} dead-end(s)")
 
     # Defects the crawl ran into — each also becomes a `defect`-marked test in the kit.
     (out / "defects.md").write_text(findings_markdown(result, package), encoding="utf-8", newline="\n")
@@ -530,12 +542,6 @@ def write_kit(
         fuzz=fuzz,
     )
     model.namespace = namespace
-
-    # Coverage artifact — an honest map of what the crawl reached vs what the kit tests
-    # (screens reachable/gated/dead-end/unreachable, element + screen test coverage, gaps).
-    # Computed from the FULL model, before any diff filtering, so it describes the whole crawl.
-    coverage_lines, coverage = _write_coverage(out, package, result, graph, model)
-    report.info.extend(coverage_lines)
 
     # Diff-aware regeneration: compare against a baseline manifest (a prior kit's
     # manifest.json) and write CHANGES.md; with only_changed, keep just the added+changed
@@ -576,19 +582,20 @@ def write_kit(
     requested = allow_targets([t.strip() for t in targets.split(",") if t.strip()])
 
     rendered: Dict[str, Dict[str, str]] = {}
-    framework_targets, fm, errors = _emit_targets(
+    framework_targets, fm, errors, refused = _emit_targets(
         requested, target_ids, style, result, model, package, out, report, rendered
     )
-    # How many tests each target holds is known only now: coverage.md says that, not the case count.
-    from framework.crawler.coverage_report import locator_advice
-    from framework.crawler.kit_readme import tests_per_target
+    # Coverage artifact — an honest map of what the crawl reached vs what the kit tests (screens
+    # reachable/gated/dead-end/unreachable, element + screen test coverage, gaps), as build_kit
+    # writes it: of the tests the kit holds (after any only-changed filter and the quota), read
+    # screen by screen in a Page-Object kit, with the tests and skipped tests each target holds.
     from framework.crawler.page_kit import target_skips
+    from framework.crawler.pipeline import measured_coverage
 
     skips = target_skips(fm, model.toolkit, framework_targets)  # what the Espresso kit alone skips
-    coverage.tests = tests_per_target(rendered, sorted(framework_targets), fm, len(model.cases), skips)
-    advice = locator_advice(model.toolkit, model.platform.value, result)
-    (out / "coverage.md").write_text(coverage.to_markdown(package, advice), encoding="utf-8", newline="\n")
-    (out / "coverage.json").write_text(coverage.to_json(), encoding="utf-8", newline="\n")
+    coverage = measured_coverage(result, graph, model, fm, rendered, framework_targets, skips)
+    coverage_lines, coverage = _write_coverage(out, package, result, graph, model, coverage)
+    report.info.extend(coverage_lines)
 
     # 4) Optional: a runnable project shell (deps + runner config + README) so the
     # output is `install && test` away from running — a new framework in place.
@@ -602,7 +609,7 @@ def write_kit(
                 # A framework kit is already a runnable project (its own build file).
                 wrote = True
                 continue
-            if target in errors:
+            if target in errors or target in refused:
                 continue  # no tests to run: a shell would point at files that were never written
             files = scaffold_files(model, target, server=server)
             if not files:
@@ -613,9 +620,10 @@ def write_kit(
             report.info.append(f"Scaffolded a runnable {target} project in {out} (see README.md)")
             wrote = True
             break  # one project shell per output dir
-        if not wrote:
+        pending = [t for t in requested if t not in refused]  # a target refused by design has no tests to wrap
+        if not wrote and pending:
             report.warnings.append(
-                f"No project scaffold for {', '.join(requested)} yet (specs written; add to your framework)."
+                f"No project scaffold for {', '.join(pending)} yet (specs written; add to your framework)."
             )
 
     # The sign-in the crawl passed, for the tests that reproduce it: the kit's .env (as build_kit).
@@ -661,6 +669,7 @@ def write_kit(
         rendered=rendered,
         framework_targets=sorted(framework_targets),
         errors=errors,
+        refused=refused,
         scaffold_readme=scaffold_readme,
         udid=udid,
         launch_args=model.launch_args,
