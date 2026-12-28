@@ -1076,16 +1076,19 @@ def test_chaosbank_android_crawl_is_one_screen_per_fingerprint():
 def test_chaosbank_ios_markets_segments_are_one_screen():
     # Markets 2-5 (watchlist, stocks twice, crypto) share markets.root. The crawl picked Stocks and
     # then Watchlist again (2 <-> 3), and Crypto and then Watchlist (2 <-> 5): segment taps that
-    # left the segments where they were, both ways, with the same controls bar the asset rows. So
-    # 2, 3 and 5 are one Markets screen. 3 <-> 4 is a tap on the tab bar strip, which is chrome:
-    # it proves nothing, and 4 stays apart. The AAPL, NVDA and BTC details stay apart as before.
+    # left the segments where they were, both ways, with the same controls bar the asset rows. 3 and
+    # 4 are Stocks before and after a tap on the tab bar strip, both ways: the strip is chrome, so
+    # the tap proves nothing by itself, but everything Stocks shows of its own is the same on both
+    # bar the prices. So 2-5 are one Markets screen, and Markets4 (no identity, its tests skipped)
+    # is gone. The AAPL, NVDA and BTC details stay apart as before.
     result, package = _load("ios")
     analysis = analyze(result, package)
-    assert _numbered(result, analysis) == [[1], [2, 3, 5], [4], [6], [7], [8], [9], [10]]
-    assert [g.anchor for g in analysis.groups][1:3] == ["markets.root"] * 2
-    assert sorted(_kept_apart(result, analysis)) == [[3, 4]]
+    assert _numbered(result, analysis) == [[1], [2, 3, 4, 5], [6], [7], [8], [9], [10]]
+    assert analysis.groups[1].anchor == "markets.root"
+    assert not _kept_apart(result, analysis)
     joined = [line for line in analysis.report if line.startswith("joined")]
-    assert len(joined) == 2 and all("flipped in place both ways" in line for line in joined)
+    assert sum("flipped in place both ways" in line for line in joined) == 2
+    assert sum("tapped back and forth" in line for line in joined) == 1
 
 
 def _shuffled(result, rng):

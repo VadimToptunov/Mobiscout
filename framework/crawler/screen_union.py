@@ -17,9 +17,14 @@ What the crawl records as the same screen:
   is still there, at the same place, on the state it led to, and both states offer the same
   controls bar their list rows. A tab bar item is chrome, not the screen's own; a wizard's Next
   leads to a step with other fields;
+* two fingerprints the crawl tapped from one to the other and back (on anything, the tab bar
+  included) whose own content is the same, text and place alike, bar its values — Stocks read
+  before and after a tap on its own tab, its prices moved;
 * two fingerprints opened by a tap on the same control whose own content, text and place alike,
   is one within the other — the search screen opened from three tabs, each highlighting its own
   tab, one with a filter chip for the tab it came from.
+
+Places are compared give or take a layout's jitter (``_JITTER``): a relayout moves a toggle a point.
 
 Every other edge between two fingerprints can change the screen: a ``tap`` may navigate, a
 ``gate`` does, and a ``probe`` is a submit that either shows the error or wrongly advances (that is
@@ -41,6 +46,7 @@ from framework.crawler.to_codegen import (
     Chrome,
     _assertable,
     _chrome,
+    _looks_like_data,
     _owned,
     _root_title,
     _screen_root,
@@ -51,6 +57,7 @@ from framework.crawler.to_codegen import (
 # One recorded state of a screen: (fingerprint, snapshot index). Index 0 is
 # ``CrawlScreen.elements``; 1.. are its ``extra_states`` in capture order.
 StateRef = Tuple[str, int]
+Bounds = Tuple[int, int, int, int]
 
 
 @dataclass
@@ -102,21 +109,55 @@ def _is_row(e: CrawlElement, controls: List[CrawlElement]) -> bool:
     )
 
 
-def _controls(own: List[CrawlElement]) -> frozenset:
-    """The screen's own controls, bar its list rows: by id, or by class and place for a control
-    with no id of its own (XCUITest's name is then its label, which a toggle changes)."""
+def _controls(own: List[CrawlElement]) -> Tuple[frozenset, List[Tuple[str, Bounds]]]:
+    """The screen's own controls, bar its list rows: the ids of those with one, and the class and
+    place of each with no id of its own (XCUITest's name is then its label, which a toggle changes),
+    sorted. Compare two with :func:`_same_controls`."""
     controls = [e for e in own if e.clickable]
     ids = _shape(controls)
-    return frozenset(
-        e.resource_id if e.resource_id in ids else (e.class_name, e.bounds)
-        for e in controls
-        if not _is_row(e, controls)
+    kept = [e for e in controls if not _is_row(e, controls)]
+    return (
+        frozenset(e.resource_id for e in kept if e.resource_id in ids),
+        sorted((e.class_name, e.bounds) for e in kept if e.resource_id not in ids),
     )
+
+
+def _same_controls(
+    a: Tuple[frozenset, List[Tuple[str, Bounds]]], b: Tuple[frozenset, List[Tuple[str, Bounds]]]
+) -> bool:
+    """Whether two :func:`_controls` are the same controls: the same ids, and the unnamed ones of
+    the same classes at the same places, give or take a layout's jitter (:func:`_near`)."""
+    (ids_a, placed_a), (ids_b, placed_b) = a, b
+    return (
+        ids_a == ids_b
+        and len(placed_a) == len(placed_b)
+        and all(ca == cb and _near(ba, bb) for (ca, ba), (cb, bb) in zip(placed_a, placed_b))
+    )
+
+
+# How far two bounds may differ and still be one place: a relayout moves a toolbar button by a
+# point (NetNewsWire's Today filter toggle sat at y=65 and, flipped, at y=66).
+_JITTER = 4
+
+
+def _near(a: Bounds, b: Bounds) -> bool:
+    """Whether two bounds are one place, give or take :data:`_JITTER` on every edge."""
+    return all(abs(x - y) <= _JITTER for x, y in zip(a, b))
 
 
 def _content(own: List[CrawlElement]) -> tuple:
     """Everything the screen shows of its own, text and place: what a user tells it apart by."""
     return tuple(sorted((e.class_name, e.resource_id, e.text, e.content_desc, e.bounds) for e in own))
+
+
+def _named_content(own: List[CrawlElement]) -> tuple:
+    """:func:`_content` with every value blanked (a price, a change, a count, a time:
+    ``to_codegen._looks_like_data``): what the screen names, and where, whatever its data reads."""
+
+    def named(text: str) -> str:
+        return "<value>" if text.strip() and _looks_like_data(text) else text
+
+    return tuple(sorted((e.class_name, e.resource_id, named(e.text), named(e.content_desc), e.bounds) for e in own))
 
 
 def _within(small: tuple, large: tuple) -> bool:
@@ -126,11 +167,11 @@ def _within(small: tuple, large: tuple) -> bool:
 
 def _in_place(element: CrawlElement, src: List[CrawlElement], dst: CrawlScreen) -> bool:
     """Whether a tap on ``element`` changed the screen in place: it is a control of the screen's
-    own (``src``), and the state it led to has a control of its class at its very place."""
-    tapped = (element.class_name, element.resource_id, element.content_desc, element.bounds)
-    return any((e.class_name, e.resource_id, e.content_desc, e.bounds) == tapped for e in src) and any(
-        e.class_name == element.class_name and e.bounds == element.bounds for e in dst.elements
-    )
+    own (``src``), and the state it led to has a control of its class at its place (:func:`_near`)."""
+    tapped = (element.class_name, element.resource_id, element.content_desc)
+    return any(
+        (e.class_name, e.resource_id, e.content_desc) == tapped and _near(e.bounds, element.bounds) for e in src
+    ) and any(e.class_name == element.class_name and _near(e.bounds, element.bounds) for e in dst.elements)
 
 
 def _joins(result: CrawlResult, app_package: str, chrome: Chrome) -> List[Tuple[str, str, str]]:
@@ -151,11 +192,13 @@ def _joins(result: CrawlResult, app_package: str, chrome: Chrome) -> List[Tuple[
             return anchors[a] == anchors[b]
         return bool(titles[a]) and titles[a] == titles[b]
 
+    taps: Set[Tuple[str, str]] = set()  # any tap that led from one state to the other
     flips: Set[Tuple[str, str]] = set()
     opened_by: Dict[str, Set[tuple]] = {}  # the controls whose tap opened each state, from elsewhere
     for t in result.transitions:
         src, element, dst = t
         if getattr(t, "kind", "tap") == "tap" and src != dst and src in screens and dst in screens:
+            taps.add((src, dst))
             if _in_place(element, own[src], screens[dst]):
                 flips.add((src, dst))
             opened_by.setdefault(dst, set()).add(
@@ -164,14 +207,17 @@ def _joins(result: CrawlResult, app_package: str, chrome: Chrome) -> List[Tuple[
 
     controls = {fp: _controls(elements) for fp, elements in own.items()}
     content = {fp: _content(elements) for fp, elements in own.items()}
+    named = {fp: _named_content(elements) for fp, elements in own.items()}
     pairs: List[Tuple[str, str, str]] = []
     order = sorted(screens)
     for i, a in enumerate(order):
         for b in order[i + 1 :]:
             if not one_screen(a, b):
                 continue
-            if (a, b) in flips and (b, a) in flips and controls[a] == controls[b]:
+            if (a, b) in flips and (b, a) in flips and _same_controls(controls[a], controls[b]):
                 pairs.append((a, b, "flipped in place both ways, with the same controls"))
+            elif (a, b) in taps and (b, a) in taps and named[a] and named[a] == named[b]:
+                pairs.append((a, b, "tapped back and forth, its own content the same bar its values"))
             elif content[a] and content[b] and opened_by.get(a, set()) & opened_by.get(b, set()):
                 small, large = sorted((content[a], content[b]), key=len)
                 if _within(small, large):

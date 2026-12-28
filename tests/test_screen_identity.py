@@ -19,12 +19,12 @@ import pytest
 
 from framework.codegen.framework_model import build_framework_model, screen_names
 from framework.crawler.app_crawler import AppCrawler
-from framework.crawler.models import CrawlElement, CrawlResult, CrawlScreen, Transition
+from framework.crawler.models import CrawlElement, CrawlResult, CrawlScreen, Transition, is_relative_time
 from framework.crawler.parse import parse_screen
 from framework.crawler.screen_union import analyze
 from framework.crawler.to_codegen import build_test_model
 from tests.test_crawler_keyboard_and_settle import RestartingPadDriver, _gaps
-from tests.test_crawler_tabs import _BUNDLE, _TABS
+from tests.test_crawler_tabs import _BUNDLE, _TABS, _tabbar
 
 PKG = "com.example.bank"
 FULL = (0, 0, 1080, 2220)
@@ -75,8 +75,15 @@ def _home(tab_names, balance="€4,820.55", payees=("Salary — Acme Corp", "Gro
         _xcui("StaticText", "home.totalBalance", balance, 20, 120, value=balance),
         _xcui("Button", "home.quickAction.transfer", "Transfer", 20, 200),
         *activity,
-        _xcui("TabBar", "Tab Bar", "Tab Bar", 0, 791, w=402, h=83),
-        *tabs,
+        _in_tab_bar("".join(tabs)),
+    )
+
+
+def _in_tab_bar(buttons):
+    """``buttons`` inside an XCUIElementTypeTabBar, as XCUITest reports a SwiftUI TabView's."""
+    return (
+        '<XCUIElementTypeTabBar type="XCUIElementTypeTabBar" name="Tab Bar" label="Tab Bar" enabled="true" '
+        f'visible="true" x="0" y="791" width="402" height="83">{buttons}</XCUIElementTypeTabBar>'
     )
 
 
@@ -111,6 +118,27 @@ def test_values_and_rows_keep_their_identifiers():
     assert parse_screen(_home(_LABELS, payees=("Coffee Roasters", "Transfer to Alex"))).fingerprint == base.fingerprint
 
 
+@pytest.mark.parametrize(
+    "ident, before, after",
+    [
+        ("card.pinButton", "Show PIN", "Hide PIN"),
+        ("card.kycStatus", "Identity verified", "Verification pending"),
+        ("home.greeting", "Good morning, Alex", "Good evening, Alex"),
+        ("player.playPause", "Play", "Pause"),
+    ],
+)
+def test_an_identified_element_whose_label_follows_state_keeps_the_screen(ident, before, after):
+    # Outside the tab bar an element is keyed by its identifier: a label that follows state, data
+    # or the time of day forks no screen. Keyed by the label, a greeting that changed between the
+    # first pass and a restart drifted the root's fingerprint, the very drift _reanchor rejects.
+    def card(label):
+        return parse_screen(
+            _ios_source(_xcui("StaticText", "Card", "Card", 20, 60), _xcui("Button", ident, label, 20, 300))
+        )
+
+    assert card(before).fingerprint == card(after).fingerprint
+
+
 class IdentifiersAfterRestartDriver(RestartingPadDriver):
     """The live ChaosBank iOS shape: a number pad stuck over the tab bar on Card makes the crawl
     restart the app, and from then on each tab button's name is its identifier ("tabBar.home"),
@@ -125,7 +153,7 @@ class IdentifiersAfterRestartDriver(RestartingPadDriver):
         return super().restart_app()
 
     def page_source(self):
-        source = super().page_source()
+        source = super().page_source().replace(_tabbar(), _in_tab_bar(_tabbar()))
         if self.restarted:
             for _type, name, _x in _TABS:
                 source = source.replace(f'name="{name}" label="{name}"', f'name="tabBar.{name.lower()}" label="{name}"')
@@ -138,6 +166,10 @@ def test_a_restart_that_renames_the_tabs_loses_no_section():
     assert driver.restarts >= 1
     assert not _gaps(result, "lost_navigation")
     assert {"home", "markets", "portfolio", "card", "eur_detail"} <= driver.visited
+    # A tab recorded before the restart is still found on the bar after it, by its label: the tab
+    # taps that re-anchored the crawl after the restart are recorded as edges (they were not when
+    # the crawler looked the tab up by its name, which the restart changed).
+    assert {t.element.resource_id for t in result.transitions} & {f"tabBar.{name.lower()}" for _t, name, _x in _TABS}
 
 
 # --- NNW-2 ---------------------------------------------------------------------------------------
@@ -159,6 +191,26 @@ def _feeds(updated, filter_label="Filter Read Feeds"):
 def test_a_relative_time_does_not_fork_the_screen():
     fps = {parse_screen(_feeds(updated)).fingerprint for updated in ("Updated Just Now", "Updated 11 minutes ago")}
     assert len(fps) == 1
+
+
+@pytest.mark.parametrize(
+    "first, later",
+    [
+        ("Updated 1h ago", "Updated 5m ago"),
+        ("Updated Yesterday", "Updated Just Now"),
+        ("Next sync in 5 minutes", "Next sync in an hour"),
+        ("Updated a few minutes ago", "Updated 2 days ago"),
+    ],
+)
+def test_short_and_future_relative_times_do_not_fork_the_screen(first, later):
+    assert parse_screen(_feeds(first)).fingerprint == parse_screen(_feeds(later)).fingerprint
+    assert is_relative_time(first) and is_relative_time(later)
+
+
+@pytest.mark.parametrize("name", ["Today", "Sign in", "Step 1 of 3", "3 ways to pay", "Join in a moment"])
+def test_a_name_is_no_relative_time(name):
+    # NetNewsWire's "Today" feed is a screen's name, not the clock.
+    assert not is_relative_time(name)
 
 
 def _result(*screens, edges=()):
@@ -207,7 +259,23 @@ def test_a_toggle_flipped_both_ways_is_one_feeds_page():
     result = _result(
         ("shown", shown), ("filtered", filtered), edges=[("shown", on, "filtered"), ("filtered", off, "shown")]
     )
-    assert screen_names(result, "") == {"shown": "Feeds", "filtered": "Feeds"}
+    assert screen_names(result, "") == {"shown": "Feeds", "filtered": "Feeds (state 2)"}
+    assert [p.name for p in _framework(result, "").pages] == ["Feeds"]
+
+
+def test_a_toggle_that_moves_a_point_when_flipped_is_still_one_page():
+    # NNW rerun, Today: the filter toggle sat at y=65 and, flipped, at y=66. Exact places kept
+    # Today / "Today 4" / "Today 7" apart although the toggle was flipped both ways.
+    shown = parse_screen(_feeds("Updated Just Now"))
+    filtered = parse_screen(
+        _feeds("Updated Just Now", "Selected - Filter Read Feeds").replace('x="340" y="60"', 'x="340" y="61"')
+    )
+    on = next(e for e in shown.elements if e.content_desc == "Filter Read Feeds")
+    off = next(e for e in filtered.elements if e.content_desc.startswith("Selected"))
+    assert on.bounds != off.bounds
+    result = _result(
+        ("shown", shown), ("filtered", filtered), edges=[("shown", on, "filtered"), ("filtered", off, "shown")]
+    )
     assert [p.name for p in _framework(result, "").pages] == ["Feeds"]
 
 
@@ -322,12 +390,14 @@ def _chaosbank_android():
 
 def test_a_segment_and_a_toggle_are_states_of_their_screen_not_numbered_pages():
     result = _chaosbank_android()
+    # The reports list every recorded state (the graph, the coverage table): the second state of
+    # a page is named as one, so two rows never read the same, nor as a page of their own.
     assert screen_names(result, PKG) == {
         "home": "Home",
         "markets": "Markets",
         "card": "Card",
-        "markets_stocks": "Markets",
-        "card_frozen": "Card",
+        "markets_stocks": "Markets (state 2)",
+        "card_frozen": "Card (state 2)",
     }
     fm = _framework(result)
     assert [p.name for p in fm.pages] == ["Home", "Markets", "Card"]
@@ -352,6 +422,109 @@ def test_a_page_in_several_states_is_proved_by_what_every_state_shows():
     assert card is not None and "frozen" not in card
     assert markets is not None and "asset" not in markets
     assert not [sc for sc in fm.skipped if "Card" in sc.skip or "Markets" in sc.skip]
+
+
+def test_the_reports_never_list_two_screens_under_one_name():
+    # The graph and the coverage table are per recorded state. Named "Markets" twice and "Card"
+    # twice, they read as duplicates; named "Markets 5" they read as pages the kit does not have.
+    from framework.crawler.graph import build_graph
+
+    names = [node.name for node in build_graph(_chaosbank_android(), PKG).nodes]
+    assert len(names) == len(set(names))
+    assert {"Markets (state 2)", "Card (state 2)"} <= set(names)
+
+
+def _stocks(prices, tab_bar=True):
+    """Markets on Stocks (ChaosBank iOS fixture screens 3 and 4): its root, the segment strip, one
+    row per asset with a price that moves between two reads, and the tab bar unless it was not
+    reported yet."""
+    rows = []
+    for i, (asset, price) in enumerate(prices):
+        top = 500 + i * 190
+        rows += [
+            _android(f"markets.asset.{asset}", clk=True, bounds=(72, top, 1008, top + 188)),
+            _android(text=asset, cls="android.widget.TextView", bounds=(94, top + 28, 220, top + 94)),
+            _android(
+                f"markets.asset.{asset}.price",
+                text=price,
+                cls="android.widget.TextView",
+                bounds=(800, top + 28, 986, top + 94),
+            ),
+        ]
+    segments = [
+        _android(f"markets.segment.{name}", clk=True, bounds=(40 + i * 340, 300, 360 + i * 340, 420))
+        for i, name in enumerate(("watchlist", "stocks", "crypto"))
+    ]
+    return CrawlScreen(
+        "",
+        [
+            _android("markets.root", bounds=FULL),
+            _android(text="Markets", cls="android.widget.TextView", bounds=(40, 150, 600, 250)),
+            *segments,
+            *rows,
+            *(_tab_bar() if tab_bar else []),
+        ],
+        platform="android",
+        toolkit="compose",
+    )
+
+
+def test_states_tapped_back_and_forth_that_differ_only_in_values_are_one_page():
+    # ChaosBank iOS, Markets 3 <-> 4: a tap on the tab bar strip went there and back, and all
+    # Stocks shows of its own is the same bar the prices. Kept apart, "Markets 4" and Markets
+    # proved each other's root and neither had an identity.
+    home, card = _home_android(), _card(False)
+    before = _stocks([("AAPL", "$190.88"), ("MSFT", "$414.67")])
+    after = _stocks([("AAPL", "$192.04"), ("MSFT", "$415.22")], tab_bar=False)
+    strip = next(e for e in before.elements if e.resource_id == "tabBar.markets")
+    result = _result(
+        ("home", home),
+        ("stocks", before),
+        ("stocks_again", after),
+        ("card", card),
+        edges=[
+            ("home", home.elements[-3], "stocks"),
+            ("stocks", strip, "stocks_again"),
+            ("stocks_again", after.elements[2], "stocks"),
+            ("stocks", before.elements[-1], "card"),
+        ],
+    )
+    assert "tapped back and forth" in " ".join(analyze(result, PKG).report)
+    fm = _framework(result)
+    assert [p.name for p in fm.pages] == ["Home", "Markets", "Card"]
+    assert fm.page("Markets").identity is not None
+
+
+def test_states_tapped_back_and_forth_that_name_other_things_stay_apart():
+    # A tap there and back between two accounts, by a control that moves (so no in-place flip):
+    # their names differ, not just their values, so nothing shows one screen.
+    def account(name, balance, switch_top):
+        return CrawlScreen(
+            "",
+            [
+                _android("account.root", bounds=FULL),
+                _android("account.name", text=name, cls="android.widget.TextView", bounds=(40, 150, 600, 250)),
+                _android("account.balance", text=balance, cls="android.widget.TextView", bounds=(40, 300, 600, 400)),
+                _android("account.switch", clk=True, bounds=(900, switch_top, 1040, switch_top + 100)),
+            ],
+            platform="android",
+        )
+
+    eur, usd = account("EUR Main", "€4,820.55", 150), account("USD Savings", "$12,750.00", 1500)
+    result = _result(
+        ("eur", eur), ("usd", usd), edges=[("eur", eur.elements[-1], "usd"), ("usd", usd.elements[-1], "eur")]
+    )
+    assert len(analyze(result, PKG).groups) == 2
+
+
+def test_chaosbank_ios_markets_is_one_page_with_an_identity():
+    # The repo's real ChaosBank iOS crawl, through the page model the kit is built from.
+    from tests.test_screen_union import _load
+
+    result, package = _load("ios")
+    fm = _framework(result, package)
+    markets = [p for p in fm.pages if p.title == "Markets"]
+    assert [(p.name, p.identity) for p in markets] == [("Markets", "markets_root")]
 
 
 def test_a_segment_tap_does_not_navigate():
@@ -499,9 +672,9 @@ def _ap_search(selected, chip=None):
     )
 
 
-def _antennapod():
-    """Home, Queue, Inbox and Subscriptions, and Search opened from the last three (from Queue
-    with a filter chip for the queue)."""
+def _antennapod(search_from=("Queue", "Inbox", "Subscriptions")):
+    """Home, Queue, Inbox and Subscriptions, and Search opened from each tab of ``search_from``
+    (from Queue with a filter chip for the queue)."""
     tabs = {
         "Home": _ap_tab(
             "Home", [_ap("welcomeContainer", text="Welcome to AntennaPod!", cls="android.widget.TextView")]
@@ -511,9 +684,7 @@ def _antennapod():
         "Subscriptions": _ap_tab("Subscriptions", [_ap("subscriptions_grid", cls="android.widget.GridView")]),
     }
     searches = {
-        "search_queue": _ap_search("Queue", chip="Queue"),
-        "search_inbox": _ap_search("Inbox"),
-        "search_subscriptions": _ap_search("Subscriptions"),
+        f"search_{name.lower()}": _ap_search(name, chip="Queue" if name == "Queue" else None) for name in search_from
     }
 
     def control(screen, rid):
@@ -523,7 +694,7 @@ def _antennapod():
         ("Home", control(tabs["Home"], f"bottom_navigation_{n.lower()}"), n)
         for n in ("Queue", "Inbox", "Subscriptions")
     ]
-    for tab_name in ("Queue", "Inbox", "Subscriptions"):
+    for tab_name in search_from:
         search = f"search_{tab_name.lower()}"
         edges.append((tab_name, control(tabs[tab_name], "action_search"), search))
         edges.append((search, searches[search].elements[1], tab_name))
@@ -533,12 +704,58 @@ def _antennapod():
 def test_one_search_screen_opened_from_three_tabs_is_one_search_page():
     result = _antennapod()
     names = screen_names(result, _AP)
-    assert {names[fp] for fp in ("search_queue", "search_inbox", "search_subscriptions")} == {"Search"}
+    # One page; the reports, per recorded state, name the others as its states.
+    assert [names[fp] for fp in ("search_queue", "search_inbox", "search_subscriptions")] == [
+        "Search",
+        "Search (state 2)",
+        "Search (state 3)",
+    ]
     fm = _framework(result, _AP)
     assert [p.name for p in fm.pages] == ["Home", "Queue", "Inbox", "Subscriptions", "Search"]
     search = fm.page("Search")
     assert any(e.selector.value.endswith("/tag_chip") for e in search.elements)  # the chip shown from Queue
     assert search.identity is not None
+
+
+def test_the_search_opened_from_home_is_the_search_page_too():
+    # AP-8 on the AntennaPod rerun: Search opened from Home, where Home's own tab is the selected
+    # one, stayed a page of its own named after that tab ("Home 6"), and neither it nor Search had an
+    # identity. Home's tab is a control on fewer screens than it is selected on, so whether its label
+    # counts as a chrome control depends on how the crawl's screens are counted: the selected tab's
+    # label is a bar label because it repeats the label of the tab around it.
+    result = _antennapod(search_from=("Home", "Queue", "Inbox", "Subscriptions"))
+    names = screen_names(result, _AP)
+    assert not any(name.startswith("Home") for fp, name in names.items() if fp.startswith("search_"))
+    fm = _framework(result, _AP)
+    assert [p.name for p in fm.pages] == ["Home", "Queue", "Inbox", "Subscriptions", "Search"]
+    assert fm.page("Search").identity is not None
+
+
+def test_a_list_data_item_is_never_a_page_identity():
+    # The brief: an identity is never a data value. On the ChaosBank Android crawl master and the
+    # first cut of this fix proved Transactions by transaction t01 (and its search result by t09),
+    # which is gone once the account has newer ones.
+    from tests.test_screen_union import _load
+
+    result, package = _load("android")
+    identities = [p.identity for p in _framework(result, package).pages if p.identity]
+    assert identities and not [i for i in identities if "row" in i]
+
+
+def test_a_menu_row_still_proves_its_page():
+    # Rows that show names, not values (AntennaPod's "More" list): the next run lists the same.
+    def menu_row(i, name):
+        return _ap(
+            "titleLabel", text=name, cls="android.widget.TextView", bounds=(591, 938 + i * 132, 1000, 997 + i * 132)
+        )
+
+    more = CrawlScreen(
+        "", [menu_row(i, name) for i, name in enumerate(("Episodes", "Downloads", "Settings"))], platform="android"
+    )
+    home = _ap_tab("Home", [_ap("welcomeContainer", text="Welcome to AntennaPod!", cls="android.widget.TextView")])
+    tap = next(e for e in home.elements if e.resource_id.endswith("/bottom_navigation_queue"))
+    fm = _framework(_result(("home", home), ("more", more), edges=[("home", tap, "more")]), _AP)
+    assert next(p for p in fm.pages if p.fingerprint == "more").identity is not None
 
 
 def test_an_empty_state_hint_never_names_a_screen():

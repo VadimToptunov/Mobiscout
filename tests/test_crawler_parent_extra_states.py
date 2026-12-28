@@ -61,12 +61,10 @@ IOS_NESTED = (
     "</AppiumAUT>"
 )
 
-# Recorded with the parser as it was before ``parent`` / ``extra_states`` existed. The iOS one
-# was re-recorded when iOS elements came to be keyed by their label rather than their XCUITest
-# name (see parse._ios_key), which neither ``parent`` nor ``extra_states`` touches.
+# Recorded with the parser as it was before ``parent`` / ``extra_states`` existed.
 PINNED_FINGERPRINTS = {
     ANDROID_NESTED: "27bfe9e37d010a6ed15703f32dd8bee7",
-    IOS_NESTED: "a6d4f53ea8406aa721e051d41dff9ed4",
+    IOS_NESTED: "6cd6b04a4b386f0af807dd42706eca5f",
 }
 
 

@@ -769,14 +769,28 @@ class AppCrawler:
 
         On iOS the element text is the XCUI ``value``, and a tab Button's value is its selection
         ("1" while selected, "" otherwise): the start tab, read while selected, would never be
-        found on another section. So there identity leaves the value out."""
+        found on another section. So there identity leaves the value out.
+
+        Nor is a tab button's name stable on iOS: SwiftUI reports it as the label ("Home") until
+        the app is relaunched and as the identifier ("tabBar.home") after. A tab recorded before
+        a restart is the one button of the tab bar with its class and label."""
 
         def identity(element: CrawlElement) -> Tuple[str, ...]:
             key = self._element_key(element)
             return key[:2] + key[3:] if screen.platform == "ios" else key
 
         key = identity(control)
-        return next((e for e in screen.interactive() if self._own(e) and identity(e) == key), None)
+        own = [e for e in screen.interactive() if self._own(e)]
+        found = next((e for e in own if identity(e) == key), None)
+        if found is None and screen.platform == "ios" and control.content_desc:
+            tabs = [
+                e
+                for e in own
+                if self._in_tab_bar(e, screen)
+                and (e.class_name, e.content_desc) == (control.class_name, control.content_desc)
+            ]
+            found = tabs[0] if len(tabs) == 1 else None
+        return found
 
     def _own_interactive(self, screen: CrawlScreen, exclude_nav: bool = False) -> Deque[CrawlElement]:
         """App-owned tappable elements, ordered by how much they're worth tapping.

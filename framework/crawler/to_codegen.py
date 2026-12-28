@@ -884,12 +884,22 @@ _EMPTY_STATE_ID = re.compile(r"empty", re.IGNORECASE)
 
 def _bar_label(e: CrawlElement, owned: List[CrawlElement], chrome: Chrome) -> bool:
     """Whether a text is a label of an app-wide bar (a bottom navigation's tab labels): its id is
-    chrome, and it is one of several on the screen carrying that id, or the caption of a control
-    that is chrome — the selected tab's label, the one tab that is no control on its own screen. A
-    heading named like a tab ("Markets") has no chrome id, and still names its screen."""
+    chrome, and it is one of several on the screen carrying that id, or the caption of a chrome
+    element — inside one whose id is chrome too and whose label it repeats (the selected tab's
+    ``bottom_navigation_home`` "Home" around its "Home" text, the one tab that is no control on
+    its own screen) — or of a control that is chrome. The first two read ids alone, which are on
+    every screen; whether the tab's label counts as a chrome control depends on how many screens
+    showed it selected. A heading named like a tab ("Markets") has no chrome id, and still names
+    its screen; an activity toolbar's title repeats no label of the toolbar around it."""
     if ("id", e.resource_id) not in chrome:
         return False
-    return _shares_resource_id(e, owned) or ("control", (e.text or e.content_desc or "").strip()) in chrome
+    text = (e.text or e.content_desc or "").strip()
+    captions = (
+        c
+        for c in owned
+        if ("id", c.resource_id) in chrome and _contains(c, e) and text in (c.content_desc.strip(), c.text.strip())
+    )
+    return _shares_resource_id(e, owned) or ("control", text) in chrome or (bool(text) and any(captions))
 
 
 def _title_element(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> Optional[CrawlElement]:

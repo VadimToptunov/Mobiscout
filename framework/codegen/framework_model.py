@@ -31,6 +31,7 @@ from framework.crawler.to_codegen import (
     Chrome,
     _assertable,
     _chrome,
+    _contains,
     _is_build_badge,
     _is_universal_chrome,
     _looks_like_data,
@@ -294,8 +295,9 @@ def _page_names(
     Step, Step4); the name is the title numbered the same way ("Account 5"), which the
     reports use, so a screen reads the same in them as in its page class. States of one logical
     screen (:func:`screen_union.analyze`: a segment picked, a toggle flipped) are one page, named
-    after the first of them the crawl recorded."""
-    analysis = analysis or analyze(result, app_package, chrome)
+    after the first of them the crawl recorded. The reports list each state apart (their graph and
+    coverage are per state), so the others are named as states of that page: "Markets (state 2)"."""
+    analysis = analysis or analyze(result, app_package)
     order = list(result.screens)
     names: Dict[str, Tuple[str, str, str]] = {}
     stems: List[str] = []
@@ -309,8 +311,9 @@ def _page_names(
         while candidate in stems:
             candidate, n = f"{stem}{n}", n + 1
         stems.append(candidate)
-        name = (candidate, title, title if candidate == stem else f"{title} {candidate[len(stem):]}")
-        names.update({fp: name for fp in group.members})
+        name = title if candidate == stem else f"{title} {candidate[len(stem):]}"
+        names.update({fp: (candidate, title, name) for fp in group.members[:1]})
+        names.update({fp: (candidate, title, f"{name} (state {k})") for k, fp in enumerate(group.members[1:], 2)})
     return {fp: names[fp] for fp in order}
 
 
@@ -330,6 +333,36 @@ def _located_by_value(el: ElementDef) -> bool:
     return is_relative_time(el.label) or (el.selector.value == el.label and _looks_like_data(el.label))
 
 
+def _data_items(owned: List[CrawlElement]) -> Set[int]:
+    """The ``id()`` of every element that is a list's data item or inside one: a row (another
+    element of its class spans the same columns at the same height, above or below it) that shows
+    a value — an amount, a date, a count, a time (a text with a digit that :func:`_looks_like_data`,
+    or a relative time). A transaction, a holding, a feed item: the next run lists others, so none
+    proves its page. A menu's rows show names ("Downloads", "Settings"), and still can."""
+
+    def value(e: CrawlElement) -> bool:
+        return any(
+            (text := t.strip())
+            and (is_relative_time(text) or (_looks_like_data(text) and any(c.isdigit() for c in text)))
+            for t in (e.text, e.content_desc)
+        )
+
+    rows = [
+        e
+        for e in owned
+        if any(
+            o is not e
+            and o.class_name == e.class_name
+            and (o.bounds[0], o.bounds[2]) == (e.bounds[0], e.bounds[2])
+            and o.bounds[3] - o.bounds[1] == e.bounds[3] - e.bounds[1]
+            and o.bounds[1] != e.bounds[1]
+            for o in owned
+        )
+    ]
+    data = [r for r in rows if value(r) or any(_contains(r, e) and value(e) for e in owned)]
+    return {id(e) for e in owned if any(e is r or _contains(r, e) for r in data)}
+
+
 def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], Dict[str, PageDef]]:
     """One PageDef per logical screen with locatable elements, plus a fingerprint -> page map. The
     states of one screen (:func:`screen_union.analyze`) make one page holding the locators of all
@@ -337,12 +370,15 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
     pages: List[PageDef] = []
     by_fp: Dict[str, PageDef] = {}
     chrome = _chrome(result, app_package)  # what most screens share names none of them
-    analysis = analyze(result, app_package, chrome)
+    # Grouped with analyze's own chrome (read in a fixed order), so the pages do not depend on
+    # the order the crawl met its screens in, and are the groups its tests pin.
+    analysis = analyze(result, app_package)
     names = _page_names(result, app_package, chrome, analysis)
     persistent = persistent_chrome(result, app_package, chrome)
     # Per page: the states each of its elements was found on, so its identity is one every state shows.
     found_on: Dict[int, Set[str]] = {}
     members: Dict[str, List[str]] = {}
+    data: Set[int] = set()  # the crawled elements that are a list's data items (:func:`_data_items`)
     for group in analysis.groups:
         elements: List[ElementDef] = []
         by_locator: Dict[Tuple[str, str], ElementDef] = {}
@@ -351,6 +387,7 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
             screen = result.screens[fp]
             owned = _owned(screen, app_package)
             assertable = _assertable(owned, chrome)
+            data |= _data_items(owned)
             for e in owned:
                 sel = selector_for(e, owned, screen.platform)
                 if sel is None:
@@ -416,8 +453,10 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
         elsewhere: Set[str] = set().union(*(values[p.name] for p in pages if p is not page))
         # Never an error message: it is the bug, and the page must still be recognised once
         # the bug is fixed and the message is gone.
-        # Nor one found by a value it shows (:func:`_located_by_value`). And it is on every state
-        # of the page: the "Frozen" badge proves the Card page only while the card is frozen.
+        # Nor one found by a value it shows (:func:`_located_by_value`), nor a list's data item
+        # (:func:`_data_items`: transaction t01 is gone once the account has newer ones). And it is
+        # on every state of the page: the "Frozen" badge proves the Card page only while the card
+        # is frozen.
         distinctive = [
             e
             for e in page.elements
@@ -427,6 +466,7 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
             and e.selector.score >= _ASSERTABLE_SCORE
             and not is_generic_error(e.label)
             and not _located_by_value(e)
+            and not any(id(source) in data for source in e.sources)
             and found_on[id(e)] == set(members[page.name])
         ]
         titled = [e for e in distinctive if e.label == page.title]
