@@ -108,6 +108,10 @@ class CrawlScreen:
         return [e for e in self.elements if e.clickable]
 
 
+# The Transition kinds that are a gesture the crawl made, not a tap (see Transition).
+GESTURE_KINDS = ("swipe", "scroll")
+
+
 @dataclass
 class Transition:
     """One recorded navigation edge.
@@ -115,16 +119,16 @@ class Transition:
     ``kind`` distinguishes a real tap from synthetic edges so codegen can treat them
     differently: a ``probe`` edge (a form submitted with invalid data to reach its error
     state) must never become a positive journey, and a ``gate`` edge is the synthetic
-    auth crossing. A ``swipe`` edge is a gesture, not a tap: a horizontal swipe through a pager, or
-    a scroll that opened another screen; ``element`` is the pager or scrolled container, and codegen
-    never replays it as a tap. Iterable and indexable as the legacy ``(src, element, dst)`` triple, so
+    auth crossing. A ``swipe`` and a ``scroll`` edge are gestures, not taps (``GESTURE_KINDS``): a
+    sideways swipe that turned a pager's page, and a scroll that opened another screen; ``element``
+    is the pager or the scrolled container, and codegen never replays either as a tap. Iterable and indexable as the legacy ``(src, element, dst)`` triple, so
     existing ``for a, b, c in transitions`` / ``t[0]`` consumers keep working unchanged.
     """
 
     src: str
     element: "CrawlElement"
     dst: str
-    kind: str = "tap"  # "tap" | "gate" | "probe" | "swipe"
+    kind: str = "tap"  # "tap" | "gate" | "probe" | "swipe" | "scroll"
 
     def __iter__(self) -> Iterator[Any]:
         return iter((self.src, self.element, self.dst))

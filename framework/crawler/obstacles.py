@@ -22,6 +22,7 @@ touches the driver.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Iterable, Optional
 
 from framework.crawler.form_values import _label_has_token
@@ -152,16 +153,21 @@ _UPDATE_WORDS = (
     "unsupported version",
     "outdated version",
 )
-_PAYWALL_WORDS = (
+# A paywall leads with its offer: a line that starts with one of these, or with a price per period.
+_PAYWALL_OFFERS = (
     "start free trial",
+    "start your free trial",
     "free trial",
     "subscribe",
     "unlock premium",
     "go premium",
     "upgrade to premium",
     "restore purchase",
-    "per month",
-    "per year",
+    "restore purchases",
+)
+_PAYWALL_OFFER_LINE = re.compile(r"^(?:" + "|".join(re.escape(o) for o in _PAYWALL_OFFERS) + r")\b")
+_PRICE_PER_PERIOD = re.compile(
+    r"^(?:[$€£¥₽]\s?\d[\d.,]*|\d[\d.,]*\s?(?:[$€£¥₽]|usd|eur|gbp))\s*(?:per|/|a)\s*(?:week|month|year|mo|yr)\b"
 )
 # Root / jailbreak / emulator / integrity blocks — a hard dead-end the crawl can't
 # (and shouldn't) get past; record it and move on rather than loop.
@@ -272,20 +278,26 @@ def terminal_obstacle(screen: CrawlScreen) -> Optional[str]:
     return None
 
 
-# A paywall states its offer in short lines — its buttons ("Start free trial", "Subscribe"), its
-# price ("$4.99 per month"), its title. A paywall word inside a longer text is content: an article
-# row of a feed reader that mentions "kWh per month" or a subscription list.
+# A paywall states its offer in short lines that lead with it — its buttons ("Start free trial",
+# "Subscribe"), its price ("$4.99 per month"), its title ("Go Premium"). The same words inside a
+# line are content: a feed reader's article "Why I no longer subscribe to newsletters", "Cloud
+# costs: $20 per month is the new normal", or a row that mentions "kWh per month".
 _PAYWALL_LINE_MAX = 60
 
 
 def _paywall_signal(screen: CrawlScreen) -> bool:
-    """Whether a short line of ``screen`` names a paywall word as a whole word ("subscribed" and
-    "subscription" are not "subscribe")."""
+    """Whether a short line of ``screen`` leads with a paywall offer or a price per period, word
+    for word ("subscribed" and "subscription" are not "subscribe")."""
     for e in screen.elements:
-        for line in (e.text, e.content_desc):
-            line = (line or "").strip().lower()
-            if line and len(line) <= _PAYWALL_LINE_MAX and any(_label_has_token(w, line) for w in _PAYWALL_WORDS):
-                return True
+        for text in (e.text, e.content_desc):
+            for line in (text or "").lower().splitlines():
+                line = line.strip(" \t-—–•·:")
+                if (
+                    line
+                    and len(line) <= _PAYWALL_LINE_MAX
+                    and (_PAYWALL_OFFER_LINE.match(line) or _PRICE_PER_PERIOD.match(line))
+                ):
+                    return True
     return False
 
 

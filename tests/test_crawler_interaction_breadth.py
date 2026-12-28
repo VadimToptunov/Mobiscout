@@ -297,8 +297,10 @@ def test_wnd4_a_scroll_that_opens_another_screen_is_not_more_of_this_one():
     # No phantom self-loop: the detail's controls are never recorded as tapped on home.
     assert not [e for e in _edges(result) if e[0] == home and e[1] in ("back", "back to wonder selection")]
     assert not [s for s in result.screens[home].extra_states if any(e.content_desc == "back" for e in s.elements)]
-    # The scroll is recorded as the gesture that opens the detail, whose controls are its own.
-    assert (home, "the Great Wall", detail) in _edges(result, "swipe")
+    # The scroll is recorded as the gesture that opens the detail (a scroll, not a page turn),
+    # whose controls are its own.
+    assert (home, "the Great Wall", detail) in _edges(result, "scroll")
+    assert not _edges(result, "swipe")
     assert (detail, "back", home) in _edges(result, "tap")
 
 
@@ -636,3 +638,316 @@ def test_wnd1_a_page_a_swipe_opened_is_replayed_by_swiping_again():
     ]
     assert crawler._replay_to(CrawlResult(screens={p1.fingerprint: p1, p2.fingerprint: p2}), stack, None)
     assert app.cur == "p2"
+
+
+# ---- Review of #697 ------------------------------------------------------------------------------
+# A swipe is made across the middle of the screen, not on the pager: it must never fire a list row's
+# own swipe (F1). A pager counts as paged through only when it turned (F2). The pages of one pager are
+# one page object (F4). A scroll that navigates is told by what the screen shows, not only by its
+# container's name (F5). The report says how swipe-reached screens were reached (F7).
+
+
+class _SwipeToDeletePayees(_App):
+    """A ViewPager2 page holding a list whose rows a right-to-left swipe deletes (ItemTouchHelper):
+    the swipe across the middle of the screen (y=1110) lands on a row, which takes it first."""
+
+    START = "list"
+
+    def __init__(self):
+        super().__init__()
+        self.rows = ["Alice", "Bob", "Carol", "Dan", "Eve", "Frank", "Grace"]
+
+    def page_source(self):
+        rows = "".join(
+            _node("android.widget.TextView", (0, 400 + 150 * i, 1080, 540 + 150 * i), text=n, rid=f"{APP}:id/payee")
+            for i, n in enumerate(self.rows)
+        )
+        payees = _node(
+            "androidx.recyclerview.widget.RecyclerView", (0, 300, 1080, 2000), rid=f"{APP}:id/payees", scrollable=True
+        )
+        return _android(
+            _node(
+                "androidx.viewpager2.widget.ViewPager2",
+                (0, 300, 1080, 2000),
+                rid=f"{APP}:id/pager",
+                scrollable=True,
+                children=payees.replace("></node>", f">{rows}</node>"),
+            )
+        )
+
+    def scroll(self, direction="down"):
+        self.log.append(("scroll", self.cur, direction))
+        if direction in ("right", "left") and self.rows:
+            self.rows.pop(min(range(len(self.rows)), key=lambda i: abs(470 + 150 * i - 1110)))
+
+
+def test_f1_a_pager_whose_swipe_would_cross_list_rows_is_not_swiped():
+    app = _SwipeToDeletePayees()
+    result = AppCrawler(app, APP, max_steps=60).crawl()
+    assert len(app.rows) == 7, "a sideways swipe across the list deleted a row"
+    assert not [entry for entry in app.log if entry[0] == "scroll" and entry[2] in ("right", "left")]
+    # ...and the report says the pager was not paged through, rather than "explored".
+    ledger = with_untried_interactions(result, APP)
+    assert [g.reason for g in ledger.not_explored] == ["swipe_only"]
+    assert ledger.stop_reason == "explored_with_gaps"
+
+
+def test_f1_an_ios_pager_over_table_cells_is_not_swiped():
+    screen = parse_screen(
+        _ios(
+            _x(
+                "Window",
+                0,
+                0,
+                402,
+                874,
+                children=_x("Cell", 0, 400, 402, 80, name="payee.row", label="Alice")
+                + _x("PageIndicator", 150, 780, 100, 30, value="page 1 of 2"),
+            )
+        )
+    )
+    assert AppCrawler(_App(), APP)._swipeable_pager(screen) is None
+    # The same indicator with no cell on the swipe line is swiped.
+    assert AppCrawler(_App(), APP)._swipeable_pager(parse_screen(_IosPager.SCREENS["p1"])) is not None
+
+
+class _DismissOnSwipe(_App):
+    """A ViewPager whose swipe removes one of its cards and shows nothing new: no page turned."""
+
+    START = "tips"
+
+    def __init__(self):
+        super().__init__()
+        self.cards = ["Tip one", "Tip two", "Tip three"]
+
+    def page_source(self):
+        cards = "".join(
+            _node("android.widget.TextView", (40, 300 + 100 * i, 1040, 380 + 100 * i), text=c, rid=f"{APP}:id/tip")
+            for i, c in enumerate(self.cards)
+        )
+        pager = _node(
+            "androidx.viewpager.widget.ViewPager", (0, 200, 1080, 1800), rid=f"{APP}:id/pager", scrollable=True
+        )
+        return _android(pager.replace("></node>", f">{cards}</node>"))
+
+    def scroll(self, direction="down"):
+        self.log.append(("scroll", self.cur, direction))
+        if direction == "right" and self.cards:
+            self.cards.pop()
+
+
+def test_f1_a_swipe_that_only_took_something_away_turned_no_page():
+    app = _DismissOnSwipe()
+    AppCrawler(app, APP, max_steps=40).crawl()
+    assert [entry for entry in app.log if entry[0] == "scroll" and entry[2] == "right"] == [("scroll", "tips", "right")]
+    assert len(app.cards) == 2
+
+
+def _banner_app(top, bottom):
+    """A home with a banner ViewPager2 (y from ``top`` to ``bottom``) whose swipe changes nothing,
+    and a Settings button."""
+
+    class _Banner(_App):
+        START = "home"
+        SCREENS = {
+            "home": _android(
+                _node(
+                    "androidx.viewpager2.widget.ViewPager2",
+                    (0, top, 1080, bottom),
+                    rid=f"{APP}:id/banner",
+                    scrollable=True,
+                    children=_node("android.widget.TextView", (40, top + 20, 1040, top + 80), text="Offer 1"),
+                ),
+                _node(
+                    "android.widget.Button",
+                    (40, 1900, 1040, 2000),
+                    text="Settings",
+                    rid=f"{APP}:id/settings",
+                    clickable=True,
+                ),
+            ),
+            "settings": _android(_node("android.widget.TextView", (40, 250, 1040, 300), text="Settings")),
+        }
+        TAPS = {"home": [((40, 1900, 1040, 2000), "settings")]}
+        BACK = {"settings": "home"}
+
+    return _Banner()
+
+
+@pytest.mark.parametrize("top, bottom", [(200, 500), (900, 1300)], ids=["off the swipe line", "a no-op swipe"])
+def test_f2_a_pager_the_crawl_never_saw_turn_stays_a_gap(top, bottom):
+    app = _banner_app(top, bottom)
+    result = AppCrawler(app, APP, max_steps=40).crawl()
+    swiped = [entry for entry in app.log if entry[0] == "scroll" and entry[2] == "right"]
+    assert bool(swiped) == (top == 900)  # off the line: never swiped; on it: swiped, and nothing turned
+    ledger = with_untried_interactions(result, APP)
+    assert [g.reason for g in ledger.not_explored] == ["swipe_only"]
+    assert ledger.stop_reason == "explored_with_gaps"
+
+
+class _WonderCarousel(_VerticalPager):
+    """Wonderous' home as its dump has it: the carousel reads "wonder 1 of 8." (a pager), a scroll
+    down opens the wonder's detail, and a sideways swipe here turns nothing."""
+
+    SCREENS = dict(_VerticalPager.SCREENS)
+    SCREENS["home"] = _VerticalPager.SCREENS["home"].replace(
+        "</node></hierarchy>",
+        _node("android.view.View", (0, 1802, 1080, 1885), desc="wonder 1 of 8.", scrollable=True)
+        + "</node></hierarchy>",
+    )
+
+
+def test_f2_a_scroll_that_opened_another_screen_turned_no_page():
+    result = AppCrawler(_WonderCarousel(), APP, max_steps=60).crawl()
+    home, detail = _fp(_WonderCarousel.SCREENS["home"]), _fp(_WonderCarousel.SCREENS["detail"])
+    assert (home, "the Great Wall", detail) in _edges(result, "scroll")
+    ledger = with_untried_interactions(result, APP)
+    assert ("swipe_only", "wonder 1 of 8.") in [(g.reason, g.what) for g in ledger.not_explored]
+
+
+def test_f3_going_back_never_taps_a_disabled_dismiss_control():
+    """The live repro: Back left the onboarding, the relaunch opened it again, and the way-back
+    fallback tapped its disabled "Done" (a dismiss label) — not the depth-first walk."""
+    app = _ComposeOnboarding()
+    assert not AppCrawler(app, APP)._go_back("another screen")
+    assert _done_taps(app) == []
+
+
+def test_f4_the_pages_of_one_pager_are_one_logical_screen():
+    from framework.crawler.screen_union import analyze
+
+    result = AppCrawler(_FlutterOnboarding(), APP, max_steps=80, max_depth=10).crawl()
+    group_of = analyze(result, APP).group_of
+    pages = {group_of[_fp(_FlutterOnboarding.SCREENS[p])] for p in ("p1", "p2", "p3")}
+    assert len(pages) == 1
+    assert group_of[_fp(_FlutterOnboarding.SCREENS["home"])] not in pages
+    # A scroll that opened another screen joins nothing: the detail is not a page of home.
+    scrolled = AppCrawler(_VerticalPager(), APP, max_steps=60).crawl()
+    groups = analyze(scrolled, APP).group_of
+    assert groups[_fp(_VerticalPager.SCREENS["home"])] != groups[_fp(_VerticalPager.SCREENS["detail"])]
+
+
+def test_f4_f7_a_swipe_through_onboarding_kit(tmp_path):
+    """One page object for the onboarding's pages, no test taps what only its last page shows, and
+    the reports say the rest was reached by a swipe (not "no recorded path", not "explored")."""
+    import json
+
+    from framework.crawler.pipeline import build_kit
+
+    result = AppCrawler(_FlutterOnboarding(), APP, max_steps=80, max_depth=10).crawl()
+    build_kit(result, {"package": APP, "output": str(tmp_path), "targets": ["python_pytest"]})
+    pages = sorted(p.name for p in (tmp_path / "python_pytest" / "pages").glob("*_page.py") if p.name != "base_page.py")
+    assert len([p for p in pages if p.startswith("swipe_left_to_continue")]) == 1, pages
+    tests = "".join(p.read_text(encoding="utf-8") for p in (tmp_path / "python_pytest" / "tests").glob("test_*.py"))
+    assert "tap_enter_the_app" not in tests  # on page 3 only: not on screen when a test starts
+    md = (tmp_path / "coverage.md").read_text(encoding="utf-8")
+    assert "## Reached only by a swipe" in md and "## No recorded path" not in md
+    assert "does not swipe" not in md
+    inventory = json.loads((tmp_path / "inventory.json").read_text(encoding="utf-8"))
+    assert {"from": 1, "swipe": "page 1 of 3.", "to": 2} in inventory["flows"]
+    assert not [f for f in inventory["flows"] if "swipe" in f.get("tap", "")]
+
+
+class _AnonymousContainers(_VerticalPager):
+    """WND-4 with Compose's anonymous scroll containers: home's is an id-less View like the detail's."""
+
+    SCREENS = dict(_VerticalPager.SCREENS)
+    SCREENS["home"] = _android(
+        _node("android.widget.Button", (44, 88, 176, 220), desc="Open main menu", clickable=True),
+        _node(
+            "android.view.View",
+            (0, 300, 1080, 1800),
+            scrollable=True,
+            children=_node("android.view.View", (73, 1533, 1007, 1736), desc="the Great Wall"),
+        ),
+        _node("android.widget.Button", (471, 1868, 609, 2088), desc="Explore details", clickable=True),
+    )
+
+
+def test_f5_a_scroll_that_navigates_is_told_by_what_the_screen_shows():
+    result = AppCrawler(_AnonymousContainers(), APP, max_steps=60).crawl()
+    home, detail = _fp(_AnonymousContainers.SCREENS["home"]), _fp(_AnonymousContainers.SCREENS["detail"])
+    assert not [e for e in _edges(result) if e[0] == home and e[1] in ("back", "back to wonder selection")]
+    assert not result.screens[home].extra_states
+    assert [(e[0], e[2]) for e in _edges(result, "scroll")] == [(home, detail)]
+
+
+def _feed(first, more=False):
+    rows = "".join(
+        _node("android.view.View", (0, 300 + 200 * i, 1080, 480 + 200 * i), text=f"Story {n}")
+        for i, n in enumerate(range(first, first + 6))
+    )
+    load = _node("android.widget.Button", (40, 1700, 1040, 1800), text="Load more", clickable=True) if more else ""
+    return _android(
+        _node("android.widget.TextView", (0, 66, 1080, 200), text="Feed"),
+        _node("android.view.View", (0, 200, 1080, 2000), scrollable=True, children=rows + load),
+    )
+
+
+def test_f5_a_scroll_in_place_in_an_anonymous_container_stays_more_of_the_screen():
+    class _ComposeFeed(_App):
+        START = "top"
+        SCREENS = {"top": _feed(1), "below": _feed(4, more=True)}
+        SWIPES = {("top", "down"): "below", ("below", "up"): "top"}
+
+    assert _fp(_ComposeFeed.SCREENS["top"]) != _fp(_ComposeFeed.SCREENS["below"])
+    result = AppCrawler(_ComposeFeed(), APP, max_steps=40).crawl()
+    top = result.screens[_fp(_ComposeFeed.SCREENS["top"])]
+    assert [s.kind for s in top.extra_states] == ["scroll"]
+    assert not _edges(result, "scroll")
+
+
+class _TransferForm(_App):
+    """A transfer form whose Send is enabled once an amount is typed; the blocklist then stops it."""
+
+    START = "home"
+    SCREENS = {"home": _android(_node("android.widget.Button", (40, 300, 1040, 400), text="Open form", clickable=True))}
+    TAPS = {"home": [((40, 300, 1040, 400), "transfer")]}
+    BACK = {"transfer": "home"}
+
+    def __init__(self):
+        super().__init__()
+        self.typed = False
+
+    def page_source(self):
+        if self.cur != "transfer":
+            return super().page_source()
+        return _android(
+            _node("android.widget.TextView", (40, 100, 1040, 180), text="Amount to move"),
+            _node(
+                "android.widget.EditText",
+                (40, 300, 1040, 400),
+                text="10.00" if self.typed else "0.00",
+                rid=f"{APP}:id/amount",
+                clickable=True,
+                focusable=True,
+            ),
+            _node("android.widget.Button", (40, 1600, 1040, 1700), text="Send", clickable=True, enabled=self.typed),
+        )
+
+    def type_text(self, text):
+        self.typed = self.typed or self.cur == "transfer"
+
+
+def test_f6_a_control_the_crawl_enabled_is_not_said_to_have_stayed_disabled():
+    result = AppCrawler(_TransferForm(), APP, max_steps=60).crawl()
+    assert [(g.reason, g.what) for g in result.not_explored] == [("moves_money", "Send")]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Why I no longer subscribe to newsletters",
+        "Cloud costs: $20 per month is the new normal",
+        "Readers who subscribed this week",
+    ],
+)
+def test_f8_a_short_content_line_mentioning_a_paywall_word_is_no_paywall(line):
+    assert terminal_obstacle(parse_screen(_feed_screen(line))) is None
+
+
+@pytest.mark.parametrize(
+    "line", ["Subscribe", "Go Premium", "Start your free trial", "$4.99 per month", "Restore purchases", "€59.99/year"]
+)
+def test_f8_a_line_leading_with_an_offer_or_a_price_is_a_paywall(line):
+    assert terminal_obstacle(parse_screen(_feed_screen(line))) == "paywall"

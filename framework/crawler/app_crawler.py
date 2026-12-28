@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Callable, Deque, Dict, Iterable, List, Optional, Tuple
 
@@ -156,21 +156,25 @@ def note_empty_screens(result: CrawlResult, app_package: str) -> None:
             result.note_gap("empty_screen", where=fingerprint)
 
 
-def note_disabled_controls(result: CrawlResult, app_package: str) -> None:
+def note_disabled_controls(result: CrawlResult, app_package: str, seen_enabled: Iterable[tuple] = ()) -> None:
     """Put every control of the app the crawl saw only disabled in the "not reached" ledger: a
     disabled control is never tapped (it does nothing), so unless filling or toggling its screen
-    enabled it — and the crawl then tapped it — what it leads to stays unexplored. iOS reports a
-    disabled control as not clickable, so there its type says it is one."""
+    enabled it, what it leads to stays unexplored. iOS reports a disabled control as not
+    clickable, so there its type says it is one.
+
+    ``seen_enabled``: the (fingerprint, element key) of each control the crawl found enabled
+    later on its screen — after typing an amount, say. Whatever then kept it from being tapped (a
+    "Send" the blocklist stops) has its own line; "it stayed disabled" would be false."""
     from framework.crawler.parse import _IOS_INTERACTIVE  # the iOS types a user can tap
 
-    tapped = {(t[0], AppCrawler._element_key(t[1])) for t in result.transitions}
+    enabled = {(t[0], AppCrawler._element_key(t[1])) for t in result.transitions} | set(seen_enabled)
     for fingerprint, screen in result.screens.items():
         for e in screen.elements:
             if e.enabled or e.package not in ("", app_package):
                 continue
             if not (e.clickable or (screen.platform == "ios" and e.class_name in _IOS_INTERACTIVE)):
                 continue
-            if (fingerprint, AppCrawler._element_key(e)) not in tapped:
+            if (fingerprint, AppCrawler._element_key(e)) not in enabled:
                 result.note_gap("disabled", _control_name(e), fingerprint)
 
 
@@ -205,6 +209,12 @@ class _Gesture(CrawlElement):
     which the transition the gesture makes is recorded on (see :func:`_anchor`)."""
 
     direction: str = "right"
+
+    @property
+    def kind(self) -> str:
+        """The transition kind it records (models.Transition): ``swipe`` for a pager's page turn
+        (sideways), ``scroll`` for a scroll that opened another screen (up / down)."""
+        return "swipe" if self.direction in ("right", "left") else "scroll"
 
 
 def _gesture(anchor: CrawlElement, direction: str) -> _Gesture:
@@ -353,6 +363,9 @@ class AppCrawler:
         # (screen, control) taps already made again because a system alert answered on the read
         # after them may have swallowed them (see _swallowed_by_alert): each gets one retry.
         self._alert_retried: set = set()
+        # (screen, control) of each control the crawl queued to tap, so found enabled there (see
+        # note_disabled_controls).
+        self._seen_enabled: set = set()
 
     def _note_screen(self, result: CrawlResult, fingerprint: str) -> None:
         """Tag a just-recorded screen as behind-auth if a gate has been passed."""
@@ -469,6 +482,14 @@ class AppCrawler:
             reason = "blocklisted"
         result.note_gap(reason, _control_name(element), where)
         return True
+
+    def _may_act(self, result: CrawlResult, element: CrawlElement, where: str, money_context: bool) -> bool:
+        """Whether the crawl may tap ``element``, taken from the queue of screen ``where``: it is the
+        app's and not blocked (a blocked one goes in the ledger, see :meth:`_note_blocked`). A
+        control queued enabled is noted as found enabled there (see note_disabled_controls)."""
+        if element.enabled and not isinstance(element, _Gesture):
+            self._seen_enabled.add((where, self._element_key(element)))
+        return self._own(element) and not self._note_blocked(result, element, where, money_context)
 
     def _money_screen(self, screen: CrawlScreen) -> bool:
         """Does this screen involve money (a currency symbol / amount field)? Gates the
@@ -666,13 +687,15 @@ class AppCrawler:
             return False
         # Still off the parent — likely a modal. Try an explicit dismissal control: an exact
         # "Close"/"Cancel"/"Done" first, a label merely containing close/cancel only after,
-        # and never a blocked one — "Close account and delete all data" contains "close".
+        # and never a blocked one — "Close account and delete all data" contains "close" — nor
+        # a disabled one: an onboarding's "Done" before a topic is picked does nothing.
         screen = parse_screen(self.driver.page_source())
         money = self._money_screen(screen)
         candidates = [
             e
             for e in screen.interactive()
             if self._own(e)
+            and e.enabled
             and not self._blocked(e, money_context=money)
             and (
                 (label := e.label.strip().lower()) in self._DISMISS_LABELS
@@ -963,7 +986,7 @@ class AppCrawler:
         if result.stop_reason == "device_error":
             result.note_gap("device_error")  # the rest of the app, past the screens mapped so far
         note_empty_screens(result, self.app_package)
-        note_disabled_controls(result, self.app_package)
+        note_disabled_controls(result, self.app_package, self._seen_enabled)
         result.forget_reached()
         # No budget, cancel or device error ended it first: it ran out of things to try. That
         # reads "explored" only when it left nothing behind.
@@ -1477,6 +1500,47 @@ class AppCrawler:
             return False
         return True
 
+    @staticmethod
+    def _snapshots(screen: CrawlScreen) -> List[List[CrawlElement]]:
+        """Every recorded snapshot of ``screen``: its first, then its extra states."""
+        return [screen.elements, *(state.elements for state in screen.extra_states)]
+
+    def _swipeable_pager(self, screen: CrawlScreen) -> Optional[CrawlElement]:
+        """The app's pager on ``screen`` (classify.pager) when the crawl may swipe it, else None.
+
+        The drivers swipe across the middle of the screen, not on the pager itself, so the crawl
+        swipes only where that turns the pager and nothing else: a pager widget (a ViewPager,
+        whose bounds are its pages) must lie across that line, and no list row may. A row's own
+        sideways swipe is often swipe-to-delete or archive, which a page turn must never fire
+        (a full swipe on an iOS table cell runs its first trailing action). The pager is then
+        left unswiped, and the report names it as a pager the crawl did not page through."""
+        from framework.crawler.classify import PAGER_WIDGETS, pager  # lazy: classify imports this module
+
+        found = pager(screen, self.app_package)
+        if found is None:
+            return None
+        line = self._screen_bottom(screen) // 2
+        top, bottom = found.bounds[1], found.bounds[3]
+        if found.class_name.rsplit(".", 1)[-1] in PAGER_WIDGETS and not top <= line < bottom:
+            return None
+        return None if self._list_row_across(screen, line, found) else found
+
+    def _list_row_across(self, screen: CrawlScreen, line: int, pager: CrawlElement) -> bool:
+        """Whether a row of a list of the app's crosses the horizontal ``line``: an iOS cell, or
+        a child of a scrollable container holding several (a RecyclerView's, a ListView's, a
+        LazyColumn's rows). The pager's own children are its pages, not rows."""
+        children = Counter(e.parent for e in screen.elements)
+        for e in screen.elements:
+            if not self._own(e) or not e.bounds[1] <= line < e.bounds[3]:
+                continue
+            if e.class_name == "Cell":
+                return True
+            if 0 <= e.parent < len(screen.elements):
+                container = screen.elements[e.parent]
+                if container is not pager and container.scrollable and children[e.parent] >= 2:
+                    return True
+        return False
+
     def _reveal_more(self, frame: "_Frame", exclude_nav: bool, result: CrawlResult) -> Deque[CrawlElement]:
         """Scroll down and return app elements newly brought on screen (not already
         seen on this frame). Off-screen content — long lists, below-the-fold links —
@@ -1515,21 +1579,34 @@ class AppCrawler:
 
     def _scrolled_away(self, result: CrawlResult, fingerprint: str, screen: CrawlScreen) -> Optional[CrawlElement]:
         """The scroll container of the recorded screen ``fingerprint`` when a scroll on it brought up
-        ``screen``, another screen; else None. A scroll in place keeps the container it moved (its
-        class, id and description) while rows come and go; one that navigated took every container
-        with it. A screen with no container to judge by keeps the old reading: more of itself."""
+        ``screen``, another screen; else None. A screen with no container to judge by keeps the old
+        reading: more of itself.
+
+        A scroll in place keeps the container it moved (its class, id and description) and some of
+        what the screen showed — the rows that moved up, its title bar, its tab bar. One that
+        navigated took every container with it, or left nothing the screen showed: an anonymous
+        Compose / SwiftUI container reads the same on both screens, but what is in it does not."""
         recorded = result.screens.get(fingerprint)
         if recorded is None or screen.fingerprint in ("", fingerprint) or not self._read_the_app(screen):
             return None
         containers = [e for e in recorded.elements if self._own(e) and e.scrollable]
+        if not containers:
+            return None
 
         def identity(e: CrawlElement) -> Tuple[str, str, str]:
             return (e.class_name, e.resource_id, e.content_desc)
 
+        def shown(elements: List[CrawlElement]) -> set:
+            """What a user reads on the screen: its own elements with a text or a description."""
+            return {
+                self._element_key(e) for e in elements if self._own(e) and (e.text.strip() or e.content_desc.strip())
+            }
+
         still = {identity(e) for e in screen.elements if e.scrollable}
-        if not containers or any(identity(c) in still for c in containers):
-            return None
-        return containers[0]
+        kept_container = any(identity(c) in still for c in containers)
+        before = set().union(*(shown(state) for state in self._snapshots(recorded)))
+        kept_content = not before or bool(before & shown(screen.elements))
+        return None if kept_container and kept_content else containers[0]
 
     # Below this many content (non-nav) controls a freshly-entered screen looks
     # empty — likely still loading — so we give async content a second look.
@@ -1776,10 +1853,8 @@ class AppCrawler:
             # A pager's next page holds what no tap reaches (an onboarding passed only by swiping):
             # swipe it once its controls are tried, before scrolling for more of the page.
             frame.paged = True
-            from framework.crawler.classify import pager  # lazy: classify imports this module
-
             recorded = result.screens.get(frame.fingerprint)
-            found = pager(recorded, self.app_package) if recorded is not None else None
+            found = self._swipeable_pager(recorded) if recorded is not None else None
             if found is not None:
                 frame.todo.append(_gesture(found, "right"))
                 return True
@@ -1847,7 +1922,7 @@ class AppCrawler:
                 self._relock_retried.add(retry)
                 self._reanchor(anchor, current_fp, result)
                 return None
-        kind = "swipe" if isinstance(element, _Gesture) else "tap"
+        kind = element.kind if isinstance(element, _Gesture) else "tap"
         result.transitions.append(Transition(current_fp, _anchor(element), new_screen.fingerprint, kind=kind))
 
         if new_screen.fingerprint == current_fp:
@@ -1895,11 +1970,15 @@ class AppCrawler:
         layout (an Android ViewPager whose pages differ only in text). When the page did turn, it is
         kept as another state of the screen (its controls belong to the screen's page object), its
         new controls are queued, and the pager is swiped again — up to ``_MAX_PAGES``. A swipe that
-        changed nothing is the pager's last page."""
+        changed nothing is the pager's last page, and so is one that only took something away (a
+        row the swipe removed from a list is no page): a turned page shows something new. The next
+        swipe is made only while the page still holds a pager the crawl may swipe
+        (:meth:`_swipeable_pager`)."""
         recorded = result.screens.get(frame.fingerprint)
         if gesture.direction != "right" or recorded is None or frame.pages >= self._MAX_PAGES:
             return
-        if screen.elements == recorded.elements or any(screen.elements == s.elements for s in recorded.extra_states):
+        shown = {self._element_key(e) for state in self._snapshots(recorded) for e in state}
+        if all(self._element_key(e) in shown for e in screen.elements) or self._swipeable_pager(screen) is None:
             return
         frame.pages += 1
         self._note_extra_state(result, frame.fingerprint, "swipe", screen)
@@ -2001,7 +2080,7 @@ class AppCrawler:
                 continue
 
             element = todo.popleft()
-            if not self._own(element) or self._note_blocked(result, element, current_fp, frame.money):
+            if not self._may_act(result, element, current_fp, frame.money):
                 continue
 
             alerts = self._alerts_answered()

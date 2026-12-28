@@ -367,6 +367,8 @@ def reset_cache() -> Optional[object]:
 # swipe on, or a scrollable element labelled as one item of several ("wonder 1 of 8"; not a tab's
 # "Tab 2 of 4", which a tap selects).
 _PAGER_CLASSES = ("ViewPager", "ViewPager2", "PageIndicator", "XCUIElementTypePageIndicator")
+# The pager classes whose bounds are the pages themselves (an indicator or a label is only beside them).
+PAGER_WIDGETS = ("ViewPager", "ViewPager2")
 _PAGER_LABEL = re.compile(r"\bpage \d+ of \d+\b|\bswipe (?:left|right)\b", re.I)
 _ITEM_OF = re.compile(r"\b(?!tab\b)\w+ \d+ of \d+\b", re.I)
 

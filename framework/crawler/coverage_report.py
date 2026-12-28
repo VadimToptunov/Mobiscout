@@ -41,7 +41,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from framework.codegen.ir import ActionType, TestModel
 from framework.crawler.graph import GraphNode, InteractionGraph
-from framework.crawler.models import CrawlElement, CrawlResult, CrawlScreen, NotExplored
+from framework.crawler.models import GESTURE_KINDS, CrawlElement, CrawlResult, CrawlScreen, NotExplored
 
 # The steps that act on an element (tap it, type into it) rather than only check it is there.
 _ACTING = (ActionType.TAP, ActionType.TYPE, ActionType.LONG_PRESS)
@@ -139,6 +139,9 @@ class ScreenCoverage:
     # Whether a runnable test of the kit calls anything on this screen (a Page-Object kit);
     # None when only the flat cases are known, and covered elements decide.
     has_test: Optional[bool] = None
+    # With no tap path from the entry, the crawl's record still reaches it through a swipe (a
+    # pager's page, a scroll that opened a screen), which no generated test makes yet.
+    by_swipe: bool = False
 
     @property
     def label(self) -> str:
@@ -171,6 +174,7 @@ class ScreenCoverage:
             "tapped_elements": self.tapped_elements,
             "targetable": self.targetable,
             "has_path": self.has_path,
+            "reached_by_swipe": not self.has_path and self.by_swipe,
             "tested": self.tested,
             "is_entry": self.is_entry,
             "dead_end": self.dead_end,
@@ -331,7 +335,13 @@ class CoverageReport:
     @property
     def no_path(self) -> List[ScreenCoverage]:
         """Screens the crawl mapped with no recorded path from the entry: no test reaches them."""
-        return [s for s in self.screens if not s.has_path]
+        return [s for s in self.screens if not s.has_path and not s.by_swipe]
+
+    @property
+    def swipe_only_path(self) -> List[ScreenCoverage]:
+        """Screens the crawl's record reaches from the entry only through a swipe: no generated
+        test makes one yet, so none reaches them either."""
+        return [s for s in self.screens if not s.has_path and s.by_swipe]
 
     @property
     def dead_ends(self) -> List[ScreenCoverage]:
@@ -411,6 +421,7 @@ class CoverageReport:
             "elements_targetable": self.elements_targetable,
             "targetability_pct": self.targetability_pct(),
             "screens_without_path": len(self.no_path),
+            "screens_reached_by_swipe": len(self.swipe_only_path),
             "dead_ends": len(self.dead_ends),
             "gated": len(self.gated),
             "not_explored": self.not_explored,
@@ -430,7 +441,7 @@ class CoverageReport:
         # nothing to measure, and the line says so instead of printing 0/0 = 0%.
         screens = (
             f"**{self.screens_tested}/{self.screens_total}** screens tested "
-            f"(**{self.screen_coverage_pct()}%**){_no_path_clause(len(self.no_path))}"
+            f"(**{self.screen_coverage_pct()}%**){_no_path_clause(len(self.no_path), len(self.swipe_only_path))}"
             if self.screens_total
             else "nothing to measure: the crawl reached no screen"
         )
@@ -487,6 +498,16 @@ class CoverageReport:
                 "there yet — point the crawl at them or add a waypoint:\n\n"
                 + "".join(f"- {s.label} `{s.fingerprint[:16]}` ({s.interactive} interactive)\n" for s in self.no_path)
             )
+        if self.swipe_only_path:
+            out += (
+                f"\n## {BY_SWIPE_HEADING} ({len(self.swipe_only_path)})\n\n"
+                "The crawl reached them by swiping (a pager's next page, or a scroll that opened another "
+                "screen), and its map records that way. The generated tests only tap, so none goes there yet: "
+                "cover them by hand, or by adding the swipe to a test:\n\n"
+                + "".join(
+                    f"- {s.label} `{s.fingerprint[:16]}` ({s.interactive} interactive)\n" for s in self.swipe_only_path
+                )
+            )
         if self.gated:
             out += (
                 f"\n## Behind auth ({len(self.gated)})\n\n"
@@ -519,7 +540,7 @@ class CoverageReport:
                     "entry" if s.is_entry else "",
                     "gated" if s.gated else "",
                     "dead-end" if s.dead_end else "",
-                    "no recorded path" if not s.has_path else "",
+                    ("reached by a swipe" if s.by_swipe else "no recorded path") if not s.has_path else "",
                     s.edge_case or "",
                 )
                 if n
@@ -569,6 +590,9 @@ NOT_REACHED_HEADING = "Not reached, and why"
 # The heading for screens the crawl mapped without recording a way there from the entry. Every
 # screen in a crawl was reached — the crawl stood on it — so they are never called unreachable.
 NO_PATH_HEADING = "No recorded path from the entry"
+
+# The heading for screens the crawl's record reaches only through a swipe, which no test makes.
+BY_SWIPE_HEADING = "Reached only by a swipe"
 
 # Each ledger reason as a sentence and its fix. ``{what}``: the control; ``{on}``: " on
 # <screens>" for a control, ``{screens}`` the screens a line is about; ``{count}``: the controls
@@ -680,8 +704,9 @@ _LEDGER_TEXT = {
         "Answer the alert on the device (or set the permission in Settings), then crawl again.",
     ),
     "swipe_only": (
-        "{screens} has a pager the crawl does not swipe (**{what}**), so what its other pages hold or lead "
-        "to was not explored.",
+        "{screens} has a pager the crawl did not page through (**{what}**): a swipe there would cross a list "
+        "row, whose own swipe may delete or archive it, or the crawl never saw the pager turn. What its other "
+        "pages hold or lead to was not explored.",
         "Swipe through it by hand to cover it, or crawl the app from a state past it.",
     ),
     "no_way_on": (
@@ -761,9 +786,15 @@ def _tests_text(cases: int, tests: Dict[str, int], skipped: int = 0, skipped_in:
     return counts + f", from **{cases}** generated case(s)"
 
 
-def _no_path_clause(no_path: int) -> str:
-    """A trailing clause on the screens mapped with no recorded path from the entry, or '' when none."""
-    return f"; {no_path} of them with no recorded path from the entry, which no test reaches yet" if no_path else ""
+def _no_path_clause(no_path: int, by_swipe: int = 0) -> str:
+    """A trailing clause on the screens mapped with no recorded path from the entry, and on those
+    reached only by a swipe, or '' when there are none."""
+    clauses = [
+        f"{no_path} of them with no recorded path from the entry" if no_path else "",
+        f"{by_swipe} of them reached only by a swipe" if by_swipe else "",
+    ]
+    said = " and ".join(c for c in clauses if c)
+    return f"; {said}, which no test reaches yet" if said else ""
 
 
 def _screen_names(by_fp: Dict[str, GraphNode]) -> Dict[str, str]:
@@ -772,8 +803,8 @@ def _screen_names(by_fp: Dict[str, GraphNode]) -> Dict[str, str]:
     return {fp: f"**{node.name or f'Screen {node.id}'}**" for fp, node in by_fp.items()}
 
 
-# The ledger lines that already say why the crawl got no further from a screen: a pager it does
-# not swipe, a control that stayed disabled, a screen it could not read, a wall it never goes past. On the entry, any of them is
+# The ledger lines that already say why the crawl got no further from a screen: a pager it did
+# not page through, a control that stayed disabled, a screen it could not read, a wall it never goes past. On the entry, any of them is
 # the diagnosis, and a generic "no way on" line beside it would contradict it.
 _HOLDS_THE_CRAWL = (
     "swipe_only",
@@ -802,9 +833,27 @@ def _pager(screen: CrawlScreen, app_package: str) -> str:
     return (found.content_desc or found.text or "").strip() or found.class_name.rsplit(".", 1)[-1]
 
 
+def _paged(result: CrawlResult, app_package: str) -> Set[str]:
+    """The screens whose pager the crawl paged through: it swiped the pager there (a sideways
+    ``swipe``; a ``scroll`` that opened another screen turns no page), and that pager turned — a
+    swipe from or to the screen led to another page of a pager, or a swipe turned it in place (a
+    ``swipe`` state of the screen). A swipe that changed nothing on a pager the crawl never saw
+    turn (one the swipe across the middle of the screen missed) is no page turn; on a page the
+    crawl turned to, it is that pager's last page."""
+    from framework.crawler.classify import pager  # lazy: classify loads the crawler
+
+    swipes = [t for t in result.transitions if getattr(t, "kind", "tap") == "swipe"]
+    turned = {fp for fp, screen in result.screens.items() if any(s.kind == "swipe" for s in screen.extra_states)}
+    for src, _, dst in swipes:
+        if src != dst and dst in result.screens and pager(result.screens[dst], app_package) is not None:
+            turned |= {src, dst}
+    return {t[0] for t in swipes} & turned
+
+
 def with_untried_interactions(result: CrawlResult, app_package: str) -> CrawlResult:
     """``result`` with the gaps its own record shows, which the walk does not note, added to its
-    "not reached" ledger: each screen with a pager no swipe of the crawl started on (``swipe_only``), and
+    "not reached" ledger: each screen with a pager the crawl did not page through (``swipe_only``,
+    see :func:`_paged`), and
     a first screen no tap of the crawl got off (``no_way_on`` — an alert, an onboarding or a
     sign-in holding it), unless a line on it already says why (``_HOLDS_THE_CRAWL``). A crawl that
     stopped "explored" then says "explored_with_gaps": the kit must not claim it explored
@@ -813,10 +862,10 @@ def with_untried_interactions(result: CrawlResult, app_package: str) -> CrawlRes
     if result.stop_reason is None or not result.screens:
         return result
     result = replace(result, not_explored=[replace(g, where=dict(g.where)) for g in result.not_explored])
-    swiped = {t[0] for t in result.transitions if getattr(t, "kind", "tap") == "swipe"}
+    paged = _paged(result, app_package)
     for fp, screen in result.screens.items():
         label = _pager(screen, app_package)
-        if label and fp not in swiped:  # a pager the crawl swiped is no gap
+        if label and fp not in paged:
             result.note_gap("swipe_only", label, fp)
     entry = next(iter(result.screens))
     moved = any(t[0] == entry and t[2] != entry and getattr(t, "kind", "tap") != "probe" for t in result.transitions)
@@ -826,6 +875,31 @@ def with_untried_interactions(result: CrawlResult, app_package: str) -> CrawlRes
     if result.stop_reason == "explored" and result.not_explored:
         result.stop_reason = "explored_with_gaps"
     return result
+
+
+def _by_swipe(result: CrawlResult) -> Set[str]:
+    """The screens the crawl's record leads to from the entry only through a swipe."""
+    return _reached(result, swipes=True) - _reached(result, swipes=False)
+
+
+def _reached(result: CrawlResult, swipes: bool) -> Set[str]:
+    """The screens the crawl's record leads to from the entry, through its swipes too when
+    ``swipes`` (never a negative-data probe: a submit with invalid data is no way a user goes)."""
+    if not result.screens:
+        return set()
+    skip = ("probe",) if swipes else ("probe", *GESTURE_KINDS)
+    out: Dict[str, Set[str]] = {}
+    for t in result.transitions:
+        if getattr(t, "kind", "tap") not in skip:
+            out.setdefault(t[0], set()).add(t[2])
+    entry = next(iter(result.screens))
+    seen, todo = {entry}, [entry]
+    while todo:
+        for nxt in out.get(todo.pop(), ()):
+            if nxt not in seen:
+                seen.add(nxt)
+                todo.append(nxt)
+    return seen
 
 
 def _has_test(pom_tested: bool, covered: int, pom: bool, flat: bool) -> Optional[bool]:
@@ -879,6 +953,7 @@ def build_coverage(
     owned_packages = ("", model.app_package)
 
     name_of = _screen_names(by_fp)
+    by_swipe = _by_swipe(result)
     screens: List[ScreenCoverage] = []
     for fp, screen in result.screens.items():
         node = by_fp.get(fp)
@@ -904,6 +979,7 @@ def build_coverage(
                 edge_case=node.edge_case if node else None,
                 name=node.name if node else "",
                 has_test=_has_test(fp in tested, covered, fm is not None, flat),
+                by_swipe=fp in by_swipe,
             )
         )
     return CoverageReport(

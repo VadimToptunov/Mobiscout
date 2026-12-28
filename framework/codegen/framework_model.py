@@ -540,17 +540,22 @@ def _defect_taps(result: CrawlResult, app_package: str, by_fp: Dict[str, PageDef
     return out
 
 
-def _navigation_scenarios(pages: List[PageDef], skipped: List[Scenario]) -> List[Scenario]:
+def _navigation_scenarios(pages: List[PageDef], skipped: List[Scenario], launch: List[CrawlElement]) -> List[Scenario]:
     """From the entry page: tap each control that opens another page and prove arrival
     by that page's identity — a test with teeth (a tap that goes nowhere fails it). One
-    that cannot be proven goes to ``skipped`` with the reason."""
+    that cannot be proven goes to ``skipped`` with the reason.
+
+    Only a control the app shows on launch (``launch``: the entry's first recorded state): one
+    found only on another state of the entry page — "Enter the app" on an onboarding's third
+    page — is not on screen when a test starts, and tapping it there would fail."""
     if not pages:
         return []
     entry = pages[0]
+    shown = {id(e) for e in launch}
     out: List[Scenario] = []
     seen: Set[str] = set()
     for el in entry.elements:
-        if el.navigates_to is None or el.key in seen:
+        if el.navigates_to is None or el.key in seen or not any(id(s) in shown for s in el.sources):
             continue
         dst = next(p for p in pages if p.name == el.navigates_to)
         seen.add(el.key)
@@ -802,7 +807,8 @@ def build_framework_model(result: CrawlResult, model: TestModel, app_package: st
         for sc in _flow_scenarios([case], pages, skipped, defect_taps):
             sc.defect = evidence
             defects.append(sc)
-    navigation = _navigation_scenarios(pages, skipped)
+    launch = result.screens[pages[0].fingerprint].elements if pages else []
+    navigation = _navigation_scenarios(pages, skipped, launch)
     # Only a defect test may visit a defect's error screen: any other test there asserts the bug.
     defect_pages = {by_fp[fp].name for fp in _defect_screens(result) if fp in by_fp}
     for sc in navigation + _flow_scenarios(model.cases, pages, skipped, defect_taps) + robustness + defects:

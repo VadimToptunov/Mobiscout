@@ -22,12 +22,15 @@ What the crawl records as the same screen:
   before and after a tap on its own tab, its prices moved;
 * two fingerprints opened by a tap on the same control whose own content, text and place alike,
   is one within the other — the search screen opened from three tabs, each highlighting its own
-  tab, one with a filter chip for the tab it came from.
+  tab, one with a filter chip for the tab it came from;
+* two fingerprints a sideways ``swipe`` led from one to the other, both showing the same pager
+  (``classify.pager``) at the same place — the pages of one onboarding ("page 1 of 3." and "page 2
+  of 3."), the wonders of one carousel: one pager, another page.
 
 Places are compared give or take a layout's jitter (``_JITTER``): a relayout moves a toggle a point.
 
 Every other edge between two fingerprints can change the screen: a ``tap`` may navigate, a
-``gate`` does, and a ``probe`` is a submit that either shows the error or wrongly advances (that is
+``gate`` does, a ``scroll`` that opened another screen did, and a ``probe`` is a submit that either shows the error or wrongly advances (that is
 the validation bug it exists to find). Two fingerprints under one root tag joined by such an edge
 are reported as kept apart; two joined are reported as joined, with the evidence.
 
@@ -174,6 +177,23 @@ def _in_place(element: CrawlElement, src: List[CrawlElement], dst: CrawlScreen) 
     ) and any(e.class_name == element.class_name and _near(e.bounds, element.bounds) for e in dst.elements)
 
 
+def _page_turns(result: CrawlResult, app_package: str) -> Set[Tuple[str, str]]:
+    """The pairs of fingerprints (sorted) a sideways ``swipe`` led from one to the other, both
+    showing the same pager: of one class, at one place (:func:`_near`)."""
+    from framework.crawler.classify import pager  # lazy: classify loads the crawler
+
+    def same_pager(a: CrawlScreen, b: CrawlScreen) -> bool:
+        pa, pb = pager(a, app_package), pager(b, app_package)
+        return pa is not None and pb is not None and pa.class_name == pb.class_name and _near(pa.bounds, pb.bounds)
+
+    screens = result.screens
+    return {
+        (min(src, dst), max(src, dst))
+        for src, _, dst in (t for t in result.transitions if getattr(t, "kind", "tap") == "swipe")
+        if src != dst and src in screens and dst in screens and same_pager(screens[src], screens[dst])
+    }
+
+
 def _joins(result: CrawlResult, app_package: str, chrome: Chrome) -> List[Tuple[str, str, str]]:
     """The pairs of fingerprints the crawl shows to be one screen, each with its evidence in plain
     words (see the module docstring)."""
@@ -183,15 +203,20 @@ def _joins(result: CrawlResult, app_package: str, chrome: Chrome) -> List[Tuple[
     titles = {fp: _screen_title(_owned(screen, app_package), chrome) for fp, screen in screens.items()}
     defects = {f.dst for f in result.findings if f.kind == "error_screen"}
 
-    def one_screen(a: str, b: str) -> bool:
+    def comparable(a: str, b: str) -> bool:
+        """Neither is the screen a defect shows, and both are of one platform and toolkit."""
         if a in defects or b in defects:
             return False
-        if (screens[a].platform, screens[a].toolkit) != (screens[b].platform, screens[b].toolkit):
+        return (screens[a].platform, screens[a].toolkit) == (screens[b].platform, screens[b].toolkit)
+
+    def one_screen(a: str, b: str) -> bool:
+        if not comparable(a, b):
             return False
         if anchors[a] or anchors[b]:
             return anchors[a] == anchors[b]
         return bool(titles[a]) and titles[a] == titles[b]
 
+    pairs: List[Tuple[str, str, str]] = []
     taps: Set[Tuple[str, str]] = set()  # any tap that led from one state to the other
     flips: Set[Tuple[str, str]] = set()
     opened_by: Dict[str, Set[tuple]] = {}  # the controls whose tap opened each state, from elsewhere
@@ -205,14 +230,15 @@ def _joins(result: CrawlResult, app_package: str, chrome: Chrome) -> List[Tuple[
                 (element.class_name, element.resource_id, element.content_desc, element.text)
             )
 
+    turned = {(a, b) for a, b in _page_turns(result, app_package) if comparable(a, b)}
+    pairs += [(a, b, "turned by a swipe from one to the other, the same pager on both") for a, b in sorted(turned)]
     controls = {fp: _controls(elements) for fp, elements in own.items()}
     content = {fp: _content(elements) for fp, elements in own.items()}
     named = {fp: _named_content(elements) for fp, elements in own.items()}
-    pairs: List[Tuple[str, str, str]] = []
     order = sorted(screens)
     for i, a in enumerate(order):
         for b in order[i + 1 :]:
-            if not one_screen(a, b):
+            if (a, b) in turned or not one_screen(a, b):
                 continue
             if (a, b) in flips and (b, a) in flips and _same_controls(controls[a], controls[b]):
                 pairs.append((a, b, "flipped in place both ways, with the same controls"))

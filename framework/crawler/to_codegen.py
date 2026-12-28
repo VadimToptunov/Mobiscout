@@ -28,7 +28,7 @@ from framework.codegen.ir import (
 )
 from framework.crawler.app_crawler import CrawlElement, CrawlResult, CrawlScreen
 from framework.crawler.locator_check import resolve, resolves_to
-from framework.crawler.models import is_relative_time
+from framework.crawler.models import GESTURE_KINDS, is_relative_time
 
 
 def _auth_field_selector(hints: List[str], platform: str) -> Selector:
@@ -1174,7 +1174,7 @@ def _navigation_cases(result: CrawlResult, app_package: str) -> List[TestCase]:
     from_platform = from_screen.platform if from_screen else "android"
     locator_values = _locator_values(result, app_package)
     for t in result.transitions:
-        if getattr(t, "kind", "tap") in ("probe", "gate", "swipe"):
+        if getattr(t, "kind", "tap") in ("probe", "gate", *GESTURE_KINDS):
             # a negative-data probe isn't a navigation; a synthetic gate edge (e.g.
             # tap-email -> home) isn't a real tap — reaching a gated screen needs the
             # auth prefix, handled by the per-screen cases; a swipe is no tap either.

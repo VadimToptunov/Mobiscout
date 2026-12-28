@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from framework.crawler.app_crawler import CrawlElement, CrawlResult
 from framework.crawler.classify import classify, classify_many
 from framework.crawler.graph import build_graph, mermaid_block
+from framework.crawler.models import GESTURE_KINDS
 from framework.crawler.to_codegen import Owned, audit_accessibility, selector_for
 
 if TYPE_CHECKING:
@@ -104,10 +105,10 @@ def inventory_json(result: CrawlResult, app_package: str = "") -> Dict[str, Any]
         f, el, t = transition
         if f not in fps or t not in fps:
             continue
-        action = el.label or el.class_name
-        if getattr(transition, "kind", "tap") == "swipe":
-            action = f"swipe on {action}"  # a gesture, not a tap on it
-        flow = {"from": fps.index(f) + 1, "tap": action, "to": fps.index(t) + 1}
+        # A gesture (a pager's page turn, a scroll that opened a screen) is no tap on the control it
+        # was made on: its flow names it under "swipe".
+        how = "swipe" if getattr(transition, "kind", "tap") in GESTURE_KINDS else "tap"
+        flow = {"from": fps.index(f) + 1, how: el.label or el.class_name, "to": fps.index(t) + 1}
         if flow not in flows:  # a tap the crawl recorded twice is one flow
             flows.append(flow)
     return {"app_package": app_package, "screen_count": len(screens), "screens": screens, "flows": flows}
@@ -139,10 +140,11 @@ def inventory_markdown(result: CrawlResult, app_package: str = "", graph: Option
 
     if data["flows"]:
         out.append("## Discovered flows")
-        out.append("| From | Tap | To |")
+        out.append("| From | Tap / swipe | To |")
         out.append("|---|---|---|")
         for f in data["flows"]:
-            out.append(f"| {name.get(f['from'], f['from'])} | {f['tap'][:30]} | {name.get(f['to'], f['to'])} |")
+            action = f["tap"][:30] if "tap" in f else f"swipe on {f['swipe'][:30]}"
+            out.append(f"| {name.get(f['from'], f['from'])} | {action} | {name.get(f['to'], f['to'])} |")
         out.append("")
 
     if graph.nodes:
