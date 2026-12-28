@@ -17,10 +17,10 @@ Locators are View matchers (:func:`~framework.codegen.emitters._espresso_common.
 first of an element's ranked locators Espresso can express, and it finds the first view that
 matches, as the Appium kits' locators do (Espresso alone fails on two). A toolbar-scoped XPath is
 expressed as the same matchers inside its container (``isDescendantOfA``). An element located only
-by an XPath no View matcher expresses has none, nor one whose only expressible locator is a
-fallback another control on the page shares; a scenario that needs it is skipped, saying so, and
-:func:`espresso_skips` tells the kit's reports. A Compose testTag refuses the kit only when a test
-uses it. Test names are the scenarios' snake_case names: an instrumented test runs on devices whose
+by an XPath no View matcher expresses, or a framework id ``android.R`` keeps private, has none, nor
+one whose only expressible locator is a fallback another control on the page shares; a scenario
+that needs it is skipped, saying so, and :func:`espresso_skips` tells the kit's reports. A Compose
+testTag refuses the kit only when a test uses it. Test names are the scenarios' snake_case names: an instrumented test runs on devices whose
 runtime rejects a method name with spaces.
 """
 
@@ -40,6 +40,7 @@ from framework.codegen.emitters._espresso_common import (
     activity_class,
     activity_fqn,
     matcher_expr,
+    private_framework_id,
     r_import,
     refuse_flutter,
     uses_app_r,
@@ -48,7 +49,7 @@ from framework.codegen.emitters._kotlin_common import kotlin_str
 from framework.codegen.emitters._naming import camel, pascal, screen_name
 from framework.codegen.framework_java import _methods, _var
 from framework.codegen.framework_kotlin import _kdoc, _kotlin_opt_str, kotlin_value
-from framework.codegen.framework_model import Call, FrameworkModel, PageDef, Scenario
+from framework.codegen.framework_model import Call, ElementDef, FrameworkModel, PageDef, Scenario
 from framework.codegen.ir import TestModel
 
 _TEMPLATES = os.path.join(os.path.dirname(__file__), "templates", "framework", "espresso")
@@ -122,11 +123,21 @@ def _page_locators(page: PageDef, toolkit: str) -> _Locators:
                 f"{matcher}, matches another control there as well, so the test could act on the wrong one."
             )
         elif el.key not in loc.refused:
-            loc.missing[el.key] = (
-                f"Espresso cannot locate {label} on the {screen_name(page.title)}: the crawl located it by XPath only "
-                f"({el.selector.value}), in a form no View matcher expresses."
-            )
+            loc.missing[el.key] = f"Espresso cannot locate {label} on the {screen_name(page.title)}: {_no_matcher(el)}."
     return loc
+
+
+def _no_matcher(el: ElementDef) -> str:
+    """Why none of ``el``'s locators is a View matcher: a framework id ``android.R`` does not make
+    public, or an XPath in a form no View matcher expresses."""
+    ranked = [el.selector, *el.selector.fallbacks]
+    hidden = next((fid for fid in map(private_framework_id, ranked) if fid), None)
+    if hidden:
+        return (
+            f"the crawl located it by the framework id {hidden}, which android.R does not make public, "
+            "so a withId naming it would not compile"
+        )
+    return f"the crawl located it by XPath only ({el.selector.value}), in a form no View matcher expresses"
 
 
 def _unlocatable(fm: FrameworkModel, sc: Scenario, locators: Dict[str, _Locators]) -> Optional[str]:

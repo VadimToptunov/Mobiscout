@@ -6,7 +6,9 @@ dumps:
 
 - AP-14: the dialog's buttons are framework ids (``android:id/button1..3``), and the Espresso kit
   rendered them ``withId(R.id.button1)`` against the app's R, which has no such id: the only
-  runnable Espresso test did not compile. They are ``android.R.id.button1``.
+  runnable Espresso test did not compile. They are ``android.R.id.button1``. Only the ids android.R
+  makes public, though: a private one (the framework AlertDialog's ``android:id/alertTitle``) is
+  no reference at all, since one unresolved reference fails the whole androidTest compile.
 - AP-15: a screen identified by its toolbar title is located by
   ``//*[@resource-id="..:id/toolbar"]//*[@text="Queue"]`` (the title, not the tab), and the Espresso
   kit @Ignore'd every test that used one as "XPath only" — 16 of 17. Espresso says the same with
@@ -84,8 +86,9 @@ def _tab(title):
     )
 
 
-def _dialog():
-    """An AlertDialog: its title in the app's appcompat id, its buttons the framework's."""
+def _dialog(ids=_PKG):
+    """An AlertDialog: its title in the app's appcompat id (``ids="android"``: the framework's own
+    AlertDialog, whose title is ``android:id/alertTitle``), its buttons the framework's."""
     buttons = "".join(
         _node("android.widget.Button", f"android:id/button{n}", label, clickable=True, bounds=(x, 1300, x + 200, 1400))
         for n, label, x in ((3, "Reset", 60), (2, "Cancel", 560), (1, "OK", 800))
@@ -94,21 +97,23 @@ def _dialog():
         "<hierarchy>"
         + _node(
             "android.widget.FrameLayout",
-            "parentPanel",
+            f"{ids}:id/parentPanel",
             bounds=(40, 700, 1040, 1420),
-            children=_node("android.widget.TextView", "alertTitle", "Configure home screen", bounds=(80, 740, 900, 820))
+            children=_node(
+                "android.widget.TextView", f"{ids}:id/alertTitle", "Configure home screen", bounds=(80, 740, 900, 820)
+            )
             + buttons,
         )
         + "</hierarchy>"
     )
 
 
-def _antennapod() -> CrawlResult:
+def _antennapod(dialog_ids=_PKG) -> CrawlResult:
     sources = {
         "home": _tab("Home"),
         "queue": _tab("Queue"),
         "inbox": _tab("Inbox"),
-        "dialog": _dialog(),
+        "dialog": _dialog(dialog_ids),
     }
     result, fps = CrawlResult(stop_reason="explored"), {}
     for name, xml in sources.items():
@@ -126,9 +131,9 @@ def _antennapod() -> CrawlResult:
     return result
 
 
-def _kits(pom=True):
+def _kits(pom=True, dialog_ids=_PKG):
     """The Espresso and Kotlin Appium kits of the crawl (Page-Object or flat), and its test model."""
-    result = _antennapod()
+    result = _antennapod(dialog_ids)
     model = build_test_model(result, app_package=_PKG, app_activity=_ACTIVITY)
     model.namespace = _NAMESPACE
     espresso, _ = target_files("kotlin_espresso", result, model, _PKG, pom)
@@ -161,6 +166,83 @@ def test_a_page_with_framework_ids_only_imports_no_r():
 
     assert not uses_app_r("withId(android.R.id.button1)")
     assert uses_app_r("withId(R.id.toolbar)") and uses_app_r("allOf(withText(x), isDescendantOfA(withId(R.id.a)))")
+
+
+# Public in android.R (``javap -cp <android-29..37 android.jar> 'android.R$id'``): button1..3, message,
+# custom, content, title, summary, icon, text1. Not public there, so a reference fails the compile
+# (``Unresolved reference 'alertTitle'``): the framework AlertDialog's alertTitle, parentPanel,
+# topPanel, customPanel and title_template, a SearchView's search_src_text, a DatePicker's
+# date_picker_header_year and prev/next, the splash screen's splashscreen_icon_view.
+_PUBLIC = ("button1", "button2", "button3", "message", "custom", "content", "title", "summary", "icon", "text1")
+_PRIVATE = (
+    "alertTitle",
+    "parentPanel",
+    "topPanel",
+    "customPanel",
+    "title_template",
+    "search_src_text",
+    "date_picker_header_year",
+    "prev",
+    "next",
+    "splashscreen_icon_view",
+)
+
+
+@pytest.mark.parametrize("name", _PUBLIC)
+def test_a_public_framework_id_is_named_from_android_r(name):
+    assert matcher_expr(Selector(SelectorStrategy.ID, f"android:id/{name}")) == f"withId(android.R.id.{name})"
+
+
+@pytest.mark.parametrize("name", _PRIVATE)
+def test_a_framework_id_android_r_keeps_private_has_no_matcher(name):
+    # Neither android.R.id.<name>, which does not compile, nor the app's R.id.<name>, which names
+    # another view (AppCompat declares some of these names) or none.
+    assert matcher_expr(Selector(SelectorStrategy.ID, f"android:id/{name}")) is None
+    assert matcher_expr(Selector(SelectorStrategy.XPATH, f'//*[@resource-id="android:id/{name}"]')) is None
+    scoped = f'//*[@resource-id="android:id/{name}"]//*[@text="OK"]'
+    assert matcher_expr(Selector(SelectorStrategy.XPATH, scoped)) is None
+
+
+def test_an_element_with_a_private_framework_id_falls_back_to_its_words():
+    from framework.codegen.framework_espresso import _page_locators
+    from framework.codegen.framework_model import ElementDef, PageDef
+
+    title = Selector(SelectorStrategy.ID, "android:id/alertTitle", fallbacks=[Selector(SelectorStrategy.TEXT, "Hi")])
+    page = PageDef("Dialog", "Dialog", [ElementDef("title", title, "assert")])
+    assert _page_locators(page, "native").matchers["title"] == 'withText("Hi")'
+
+
+def test_an_element_only_a_private_framework_id_locates_is_skipped_saying_which():
+    from framework.codegen.framework_espresso import _page_locators
+    from framework.codegen.framework_model import ElementDef, PageDef
+
+    page = PageDef(
+        "Dialog", "Dialog", [ElementDef("title", Selector(SelectorStrategy.ID, "android:id/alertTitle"), "assert")]
+    )
+    loc = _page_locators(page, "native")
+    assert "title" not in loc.matchers
+    why = loc.missing["title"]
+    assert "android:id/alertTitle" in why and "android.R does not make public" in why, why
+
+
+def test_a_dialog_titled_by_the_frameworks_private_id_compiles_without_it():
+    """A framework AlertDialog (not AppCompat's): its title is android:id/alertTitle. The page keeps
+    its public buttons; nothing names the private title, from either R."""
+    result = _antennapod(dialog_ids="android")
+    model = build_test_model(result, app_package=_PKG, app_activity=_ACTIVITY)
+    model.namespace = _NAMESPACE
+    for pom in (True, False):
+        espresso, _ = target_files("kotlin_espresso", result, model, _PKG, pom)
+        code = "\n".join(espresso.values())
+        assert "withId(android.R.id.button1)" in code, code
+        assert not re.search(r"\bR\.id\.(alertTitle|parentPanel)\b", code), code
+
+
+def test_a_flat_step_on_a_private_framework_id_is_skipped_saying_which():
+    code = next(iter(_flat(Selector(SelectorStrategy.ID, "android:id/alertTitle")).values()))
+    assert "alertTitle)" not in code, code
+    assert "// SKIPPED — android:id/alertTitle is not public in android.R" in code, code
+    assert code.count("SKIPPED") == 2  # the tap and the assertion
 
 
 # --- AP-15: container-scoped XPath -----------------------------------------------------------------
@@ -283,16 +365,18 @@ def test_the_espresso_kit_runs_the_appium_kits_cases_with_the_same_steps_and_ass
     not (os.environ.get("MOBISCOUT_REAL_COMPILE") and shutil.which("gradle")),
     reason="real compile needs Gradle, an Android SDK and the AGP/Espresso artifacts (set MOBISCOUT_REAL_COMPILE=1)",
 )
-@pytest.mark.parametrize("style", ["pom", "flat"])
+@pytest.mark.parametrize("style", ["pom", "flat", "pom-framework-dialog"])
 def test_the_kit_compiles_against_real_espresso(tmp_path, style):
     from tests.codegen.test_espresso_compose import _android_project, _android_sdk
 
     sdk = _android_sdk()
     if sdk is None:
         pytest.skip("no Android SDK")
-    espresso, _, model = _kits(pom=style == "pom")
-    if style == "flat":  # and a recorded flow through a toolbar title and a dialog's framework button
-        espresso.update({p.replace("FlowTest", "RecordedFlowTest"): t for p, t in _flat(_OK, _TITLE).items()})
+    # pom-framework-dialog: the dialog is the framework's, its title android.R's private alertTitle.
+    espresso, _, model = _kits(pom=style != "flat", dialog_ids="android" if style == "pom-framework-dialog" else _PKG)
+    if style == "flat":  # and a recorded flow through a toolbar title, a dialog's framework button, a private id
+        flow = _flat(_OK, _TITLE, Selector(SelectorStrategy.ID, "android:id/alertTitle"))
+        espresso.update({p.replace("FlowTest", "RecordedFlowTest"): t for p, t in flow.items()})
     # Only the app's own ids are generated in its R: the framework's must not be declared there.
     _android_project(tmp_path, model, sdk, espresso)
     ids = (tmp_path / "src/main/res/values/ids.xml").read_text(encoding="utf-8")

@@ -13,7 +13,9 @@ surface here, and some IR concepts have no Espresso equivalent:
                   (``allOf(withText("Queue"), isDescendantOfA(withId(R.id.toolbar)))``);
                   any other form returns None so the emitter can skip/annotate it.
   * a framework id (``android:id/button1``, an AlertDialog's button) -> ``android.R.id``:
-                  it is not in the app's R class.
+                  it is not in the app's R class. Only the ids ``android.R`` makes public;
+                  a private one (``android:id/alertTitle``) has no matcher, since a reference
+                  to it does not compile.
   * fallbacks  -> Espresso resolves a single matcher; the primary is used and
                   fallbacks are not expressed at runtime.
   * a Jetpack Compose testTag (a bare id that is no R.id name, any bare id in
@@ -124,7 +126,8 @@ def refuse_flutter(model: TestModel) -> None:
 
 def matcher_expr(sel: Optional[Selector], toolkit: str = "native") -> Optional[str]:
     """Render a Hamcrest ViewMatcher for one selector, or None if the strategy
-    has no Espresso equivalent (XPath) or there is no selector. Raises for a
+    has no Espresso equivalent (XPath), it names a framework id ``android.R`` does not make public
+    (:func:`private_framework_id`), or there is no selector. Raises for a
     locator Espresso cannot express at all: a Flutter finder or a Compose testTag.
     ``toolkit`` is the model's (:attr:`TestModel.toolkit`): in a Compose app a bare id is a testTag."""
     if sel is None:
@@ -159,11 +162,39 @@ def matcher_expr(sel: Optional[Selector], toolkit: str = "native") -> Optional[s
     raise ValueError(f"Unsupported selector strategy for Espresso: {s}")
 
 
-def _with_id(resource_id: str) -> str:
+# The framework View ids ``android.R.id`` makes public on every compileSdk from 29 on
+# (``javap -cp <android-29 android.jar> 'android.R$id'``, less its accessibilityAction* ids, which name
+# no View). The framework's other ids (alertTitle, parentPanel, search_src_text, ...) are private: a
+# reference to one fails the whole androidTest compile.
+PUBLIC_FRAMEWORK_IDS = frozenset("""
+    addToDictionary autofill background button1 button2 button3 candidatesArea checkbox closeButton content
+    copy copyUrl custom cut edit empty extractArea hint home icon icon1 icon2 icon_frame input inputArea
+    inputExtractEditText keyboardView list list_container mask message navigationBarBackground paste
+    pasteAsPlainText primary progress redo replaceText secondaryProgress selectAll selectTextMode
+    selectedIcon shareText startSelectingText statusBarBackground stopSelectingText summary
+    switchInputMethod switch_widget tabcontent tabhost tabs text1 text2 textAssist title toggle undo
+    widget_frame
+    """.split())
+_FRAMEWORK_ID = re.compile(r"android:id/(\w+)")
+
+
+def private_framework_id(sel: Optional[Selector]) -> Optional[str]:
+    """The framework id an id or XPath locator names that ``android.R`` does not make public
+    (``android:id/alertTitle``), or None: Espresso's ``withId`` cannot name it."""
+    if sel is None or sel.strategy not in (SelectorStrategy.ID, SelectorStrategy.XPATH):
+        return None
+    hidden = [name for name in _FRAMEWORK_ID.findall(sel.value) if name not in PUBLIC_FRAMEWORK_IDS]
+    return f"android:id/{hidden[0]}" if hidden else None
+
+
+def _with_id(resource_id: str) -> Optional[str]:
     """``withId`` for a View id: a framework id (``android:id/button1``) from ``android.R``, which
-    the app's R class does not hold; any other from the app's R."""
-    r_class = "android.R" if resource_id.startswith("android:id/") else "R"
-    return f"withId({r_class}.id.{resource_id_segment(resource_id)})"
+    the app's R class does not hold; any other from the app's R. None for a framework id
+    ``android.R`` does not make public (:data:`PUBLIC_FRAMEWORK_IDS`)."""
+    name = resource_id_segment(resource_id)
+    if not resource_id.startswith("android:id/"):
+        return f"withId(R.id.{name})"
+    return f"withId(android.R.id.{name})" if name in PUBLIC_FRAMEWORK_IDS else None
 
 
 _XPATH_LITERAL = r"""(?:"[^"]*"|'[^']*')"""

@@ -31,6 +31,7 @@ from framework.codegen.emitters._espresso_common import (
     activity_class,
     activity_fqn,
     matcher_expr,
+    private_framework_id,
     r_import,
     refuse_flutter,
     uses_app_r,
@@ -64,6 +65,14 @@ def _typed_value(step: Step) -> str:
     return kotlin_str(step.text)
 
 
+def _skipped(step: Step, what: str) -> str:
+    """The comment standing in for a step on an element Espresso cannot locate, saying why."""
+    hidden = private_framework_id(step.selector)
+    if hidden:
+        return f"// SKIPPED — {hidden} is not public in android.R, so Espresso cannot name it for this {what}"
+    return f"// SKIPPED — Espresso has no XPath locator for this {what}"
+
+
 def _element_action(step: Step, toolkit: str) -> str:
     """One Espresso statement for a tap, type, long press or scroll-to on an element."""
     a = step.action
@@ -71,7 +80,7 @@ def _element_action(step: Step, toolkit: str) -> str:
     if matcher is None and step.hints:
         matcher = _hinted_field(step.hints)
     if matcher is None:
-        return f"// SKIPPED — Espresso has no XPath locator for this {a.value}"
+        return _skipped(step, a.value)
     if a is ActionType.TAP:
         return f"onView({matcher}).perform(click())"
     if a is ActionType.LONG_PRESS:
@@ -120,7 +129,7 @@ def _render_case(case: TestCase, toolkit: str) -> List[str]:
         elif a is ActionType.ASSERT:
             matcher = matcher_expr(step.selector, toolkit)
             if matcher is None:
-                lines.append("// SKIPPED — Espresso has no XPath locator for this assertion")
+                lines.append(_skipped(step, "assertion"))
             elif step.assertion is AssertionType.VISIBLE:
                 lines.append(f"onView({matcher}).check(matches(isDisplayed()))")
             elif step.assertion is AssertionType.ENABLED:
