@@ -92,6 +92,17 @@ def _gate_waypoints(
     return gates
 
 
+def _installed_namespace(platform: str, device: Optional[str], package: str, targets: str) -> Optional[str]:
+    """Where the Espresso kit imports R from, read off the installed app (its build may add an
+    applicationIdSuffix the R package lacks); None when no Espresso kit is wanted or no device is
+    named."""
+    if platform != "android" or not device or "kotlin_espresso" not in [t.strip() for t in targets.split(",")]:
+        return None
+    from framework.devices.app_metadata import r_package_on_device
+
+    return r_package_on_device(device, package)
+
+
 @click.command()
 @click.option("--package", required=True, help="App under test: Android package or iOS bundle id")
 @click.option(
@@ -401,6 +412,7 @@ def crawl(
 
     if platform == "android" and (serial or udid) and flutter_detect.flutter_on_device(serial or udid, package):
         result = flutter_detect.as_flutter(result)
+    namespace = _installed_namespace(platform, serial or udid, package, targets)
     # A crawl that died on a device failure kept its partial map — report it as partial,
     # not as a finished discovery whose counts describe the app.
     if getattr(result, "ended_early", None):
@@ -439,6 +451,7 @@ def crawl(
         baseline=baseline,
         only_changed=only_changed,
         udid=udid,
+        namespace=namespace,
     )
     for line in report.info:
         print_info(line)

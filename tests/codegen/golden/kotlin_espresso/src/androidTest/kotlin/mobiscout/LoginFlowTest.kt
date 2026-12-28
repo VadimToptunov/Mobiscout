@@ -44,8 +44,8 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import com.example.app.MainActivity
-// R is generated in the app module's Gradle `namespace`, which was not read (the crawl had no
-// source folder): this assumes the installed package. If the build adds an applicationIdSuffix
+// R is generated in the app module's Gradle `namespace`, which neither the source, the build nor
+// the installed app told: this assumes the installed package. If the build adds an applicationIdSuffix
 // (".debug"), import <namespace>.R instead.
 import com.example.app.R
 

@@ -356,7 +356,8 @@ def flutter_route_b_status(drivers: Optional[Dict[str, str]] = None) -> Prefligh
 
     Never a hard failure (``ok=True``): Flutter support is optional, like Appium
     itself — ``pass`` when the integration driver is present, else ``warn`` with the
-    install command as the fix.
+    install command as the fix (only the command: ``doctor --fix`` runs it) and what Route B
+    needs of the app in the detail.
     """
     if drivers is None:
         drivers = installed_appium_drivers()
@@ -374,15 +375,17 @@ def flutter_route_b_status(drivers: Optional[Dict[str, str]] = None) -> Prefligh
             True,
             "warn",
             "only the legacy appium-flutter-driver ('flutter') is installed — it is "
-            "deprecated and does not serve Route B (the real widget tree)",
-            fix=f"{FLUTTER_INTEGRATION_INSTALL}. {FLUTTER_ROUTE_B_APP_BUILD}",
+            f"deprecated and does not serve Route B (the real widget tree). {FLUTTER_ROUTE_B_APP_BUILD}",
+            fix=FLUTTER_INTEGRATION_INSTALL,
         )
     return PreflightResult(
         "Flutter driver",
         True,
         "warn",
-        "the Flutter integration driver is not installed (Route B needs it to read the widget tree)",
-        fix=f"{FLUTTER_INTEGRATION_INSTALL}. {FLUTTER_ROUTE_B_APP_BUILD}",
+        "the Flutter integration driver is not installed (Route B needs it to read the widget tree). "
+        + FLUTTER_ROUTE_B_APP_BUILD,
+        # A command alone: `doctor --fix` runs it, reading the driver name off its last word.
+        fix=FLUTTER_INTEGRATION_INSTALL,
     )
 
 

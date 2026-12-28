@@ -110,3 +110,24 @@ def test_crawl_without_uninstall_after_removes_nothing(monkeypatch, tmp_path):
     result = CliRunner().invoke(crawl, ["--package", _PKG, "--output", str(tmp_path)])
     assert result.exit_code == 0, result.output
     assert runs == []  # default off — no uninstall command invoked
+
+
+def test_crawl_reads_the_r_package_off_the_installed_app_for_the_espresso_kit(monkeypatch, tmp_path):
+    # The Espresso kit imports R from the app's Gradle namespace, which an applicationIdSuffix
+    # keeps out of the installed package: the CLI crawls an installed app, so it asks the device.
+    _stub_pipeline(monkeypatch, [])
+    written = {}
+    monkeypatch.setattr("framework.cli.crawl_service.write_kit", lambda **k: written.update(k) or KitReport())
+    asked = []
+    monkeypatch.setattr(
+        "framework.devices.app_metadata.r_package_on_device",
+        lambda serial, package: asked.append((serial, package)) or "com.example",
+    )
+    args = ["--package", _PKG, "--serial", "ABC123", "--output", str(tmp_path)]
+    result = CliRunner().invoke(crawl, [*args, "--targets", "python_pytest,kotlin_espresso"])
+    assert result.exit_code == 0, result.output
+    assert asked == [("ABC123", _PKG)] and written["namespace"] == "com.example"
+    # No Espresso kit wanted: no APK pulled.
+    result = CliRunner().invoke(crawl, args)
+    assert result.exit_code == 0, result.output
+    assert len(asked) == 1 and written["namespace"] is None

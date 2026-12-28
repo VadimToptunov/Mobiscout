@@ -16,17 +16,18 @@ distinctive identity, scenarios as page calls — and then rendered per language
 
 from __future__ import annotations
 
-from typing import Callable, Dict, Optional, Tuple
+from dataclasses import replace
+from typing import Callable, Collection, Dict, List, Optional, Tuple
 
 from framework.codegen.framework_bdd_js import render_js_cucumber
 from framework.codegen.framework_csharp import render_csharp, render_reqnroll
-from framework.codegen.framework_espresso import render_espresso
+from framework.codegen.framework_espresso import espresso_skips, render_espresso
 from framework.codegen.framework_bdd_jvm import render_java_cucumber, render_kotlin_cucumber
 from framework.codegen.framework_bdd_python import render_behave, render_pytest_bdd
 from framework.codegen.framework_java import render_java
 from framework.codegen.framework_js import render_js
 from framework.codegen.framework_kotlin import render_kotlin
-from framework.codegen.framework_model import FrameworkModel, build_framework_model
+from framework.codegen.framework_model import FrameworkModel, Scenario, build_framework_model
 from framework.codegen.framework_python import render_python
 from framework.codegen.ir import TestModel
 from framework.crawler.app_crawler import CrawlResult
@@ -101,21 +102,55 @@ def generation_error_note(target: str, error: str) -> str:
     )
 
 
-def generation_report(fm: Optional[FrameworkModel], errors: Dict[str, str]) -> str:
-    """``generation-report.md``: every scenario that could not be built (and why) and every
+# Scenarios a written Page-Object target skips beyond the model's own (FrameworkModel.skipped),
+# each with why: target -> [(scenario, reason)].
+TargetSkips = Dict[str, List[Tuple[Scenario, str]]]
+
+
+def target_skips(fm: Optional[FrameworkModel], toolkit: str, framework_targets: Collection[str]) -> TargetSkips:
+    """What a written Page-Object target skips that the Appium kits run: the Espresso kit, a
+    scenario using an element no View matcher locates (:func:`espresso_skips`). Its reports count
+    and list these, so the kit never claims tests it does not run."""
+    if fm is None or "kotlin_espresso" not in framework_targets:
+        return {}
+    skips = espresso_skips(fm, toolkit)
+    return {"kotlin_espresso": skips} if skips else {}
+
+
+def run_by_every_target(fm: Optional[FrameworkModel], skips: TargetSkips) -> Optional[FrameworkModel]:
+    """``fm`` with only the scenarios every written target runs (none of ``skips``): what the
+    coverage report may count as tested — a screen only the Espresso kit's skipped tests reach is
+    not tested by that kit."""
+    if fm is None or not skips:
+        return fm
+    dropped = {sc.name for target_skipped in skips.values() for sc, _ in target_skipped}
+    return replace(fm, scenarios=[sc for sc in fm.scenarios if sc.name not in dropped])
+
+
+def generation_report(fm: Optional[FrameworkModel], errors: Dict[str, str], skips: Optional[TargetSkips] = None) -> str:
+    """``generation-report.md``: every scenario that could not be built (and why), every scenario
+    one target skips although the others run it (``skips``, :func:`target_skips`), and every
     target whose generation failed — nothing the kit leaves out is left out silently."""
     out = ["# Generation report", ""]
     skipped = fm.skipped if fm is not None else []
-    if not skipped and not errors:
+    skips = skips or {}
+    if not skipped and not errors and not skips:
         out.append("Everything the crawl found was generated.")
         return "\n".join(out) + "\n"
+    titles = {p.name: p.title for p in fm.pages} if fm is not None else {}
     if skipped:
         out += ["## Not generated — needs attention", ""]
         out.append("Each is also in the kit as a skipped test that carries the reason.")
         out.append("")
-        titles = {p.name: p.title for p in fm.pages} if fm is not None else {}
         for sc in skipped:
             out.append(f"- **{titles.get(sc.group, sc.group)}** — {sc.title}: {sc.skip}")
+        out.append("")
+    for target, target_skipped in skips.items():
+        out += [f"## Skipped in `{target}` only", ""]
+        out.append("The other targets run these; this one holds each as a skipped test that carries the reason.")
+        out.append("")
+        for sc, why in target_skipped:
+            out.append(f"- **{titles.get(sc.group, sc.group)}** — {sc.title}: {why}")
         out.append("")
     if errors:
         out += ["## Targets that failed", ""]

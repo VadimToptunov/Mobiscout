@@ -29,7 +29,8 @@ OTP_SECRET = "SENTINELSECRETQQSENTINELSECRETQQ"  # base32, so the crawl computes
 _SECRETS = (USER, PASSWORD, OTP_SECRET)
 
 _FLAT = sorted(t.id for t in available_targets())
-_POM = sorted({t for t in _FLAT if cross_platform_renderer(t)} | set(FRAMEWORK_ONLY_TARGETS))
+# Every Page-Object target: the cross-platform ones, the framework-only ones and Espresso (Android only).
+_POM = sorted({t for t in _FLAT if cross_platform_renderer(t)} | set(FRAMEWORK_ONLY_TARGETS) | {"kotlin_espresso"})
 
 
 @pytest.fixture(autouse=True)
@@ -169,6 +170,12 @@ def test_no_kit_file_holds_the_sign_in_the_crawl_used(tmp_path, style):
     else:  # the Page-Object kits do not reproduce the sign-in yet (the scenario is skipped): no .env
         assert not (tmp_path / ".env").exists()
         assert "MOBISCOUT_LOGIN" not in readme
+        # Espresso included: what lies behind the sign-in is a skipped test there as in the Appium
+        # kits, never a test that fails on a signed-out app (connectedAndroidTest uninstalls it).
+        espresso = "\n".join(p.read_text(encoding="utf-8") for p in (tmp_path / "kotlin_espresso").rglob("*.kt"))
+        appium = "\n".join(p.read_text(encoding="utf-8") for p in (tmp_path / "kotlin_appium").rglob("*.kt"))
+        assert "credential(" not in espresso
+        assert espresso.count("@Ignore(") == appium.count("@Disabled(") > 0
     for target in summary["targets"]:
         assert (tmp_path / target).is_dir()
 

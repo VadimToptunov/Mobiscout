@@ -266,7 +266,7 @@ class TestModel:
     # into the driver setup so generated tests start in the same state the crawl did.
     launch_args: List[str] = field(default_factory=list)
     # Android: the package the app's R class is generated in — its module's Gradle namespace,
-    # read from the source (devices.app_metadata.android_namespace). It is not the installed
+    # read from the source, the build or the installed app (devices.app_metadata). It is not the installed
     # package when the build adds an applicationIdSuffix. None: not read.
     namespace: Optional[str] = None
 

@@ -19,7 +19,7 @@ import json
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 _ANDROID_NS = "http://schemas.android.com/apk/res/android"
 # Dirs that never hold source we care about — skip them so a huge build/ or node_modules
@@ -225,21 +225,47 @@ def _android_variants(module_dir: Path, manifest_package: Optional[str]) -> List
     return sorted(variants, key=lambda a: a["build_path"] is None)
 
 
-def module_namespaces(root: Path) -> List[Tuple[str, Optional[str]]]:
-    """``(namespace, applicationId)`` of every Android module at or under ``root`` that names its
-    namespace: the Gradle ``namespace``, else its ``src/main/AndroidManifest.xml`` ``package``.
-    ``applicationId`` is None for a library module."""
-    found: List[Tuple[str, Optional[str]]] = []
+# An Android application module's plugin, however it is applied: ``id 'com.android.application'``,
+# ``apply plugin:``, a version-catalog alias (``alias(libs.plugins.android.application)``) or a
+# convention plugin named for it (``alias(libs.plugins.nowinandroid.android.application)``).
+_APP_PLUGIN = re.compile(
+    r"com\.android\.application"
+    r"|\bplugins\.(?:\w+\.)*android\.application\b"
+    r"""|["'][\w.-]*android[.-]application["']"""
+)
+
+
+class AndroidModule(NamedTuple):
+    """An Android module of a Gradle project, as far as its build files say."""
+
+    directory: Path
+    namespace: str  # where its R class is generated: the Gradle ``namespace``, else the manifest ``package``
+    # The packages its builds install as (each applicationId with its debug suffixes); empty for a
+    # library module. An application module that sets no applicationId installs as its namespace.
+    packages: Tuple[str, ...]
+
+
+def android_modules(root: Path) -> List[AndroidModule]:
+    """Every Android module at or under ``root`` that names its namespace. A module is an
+    application when it applies the application plugin (or sets an ``applicationId``, which only
+    an application can); its packages are what :func:`_android_variants` reads, plus the
+    unsuffixed applicationId."""
+    found: List[AndroidModule] = []
     gradle_files = sorted({*root.rglob("build.gradle"), *root.rglob("build.gradle.kts")})
     for module_dir in dict.fromkeys(g.parent for g in gradle_files if not _under_skipped(g, root)):
         text = _gradle_text(module_dir)
+        manifest_package = _android_manifest_package(module_dir / "src" / "main" / "AndroidManifest.xml")
+        namespace = _prop(text, "namespace") or manifest_package
+        if not namespace:
+            continue
         default_config = _named_block(text, "defaultConfig")
         app_id = _prop(default_config if default_config is not None else text, "applicationId")
-        namespace = _prop(text, "namespace") or _android_manifest_package(
-            module_dir / "src" / "main" / "AndroidManifest.xml"
-        )
-        if namespace:
-            found.append((namespace, app_id))
+        packages: Tuple[str, ...] = ()
+        if app_id or _APP_PLUGIN.search(text):
+            base = app_id or manifest_package or namespace
+            variants = [v["package"] for v in _android_variants(module_dir, manifest_package or namespace)]
+            packages = tuple(dict.fromkeys(p for p in [base, *variants] if p))
+        found.append(AndroidModule(module_dir, namespace, packages))
     return found
 
 

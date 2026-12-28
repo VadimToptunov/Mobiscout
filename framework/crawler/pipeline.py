@@ -174,7 +174,8 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
         waypoints=config.get("waypoints"),
         fuzz=bool(config.get("fuzz")),  # opt-in: adversarial-input tests per form
     )
-    # Where R lives (the Espresso kit imports it): the module's Gradle namespace, from the source.
+    # Where R lives (the Espresso kit imports it): the app module's Gradle namespace, read from the
+    # source or the build, or off the installed app (run_kit).
     from framework.devices.app_metadata import android_namespace
 
     model.namespace = android_namespace(config)
@@ -236,7 +237,9 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
         FRAMEWORK_ONLY_TARGETS,
         generation_error_note,
         generation_report,
+        run_by_every_target,
         target_files,
+        target_skips,
     )
 
     target_ids = {t.id for t in available_targets()} | set(FRAMEWORK_ONLY_TARGETS)
@@ -270,9 +273,13 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
         rendered[target] = files
     # The kit's own model: its cases after the only-new / only-changed filters and the quota.
     fm = _framework_model(result, model, package, pom)
-    _write(out / "generation-report.md", generation_report(fm, errors))
-    coverage = _kit_coverage(result, graph, model, fm, written, framework_targets, config.get("tests") is False)
-    coverage.tests = tests_per_target(rendered, sorted(framework_targets), fm, len(model.cases))
+    skips = target_skips(fm, model.toolkit, framework_targets)  # what the Espresso kit alone skips
+    _write(out / "generation-report.md", generation_report(fm, errors, skips))
+    # Tested is what every target runs: a scenario the Espresso kit alone skips is not.
+    coverage = _kit_coverage(
+        result, graph, model, run_by_every_target(fm, skips), written, framework_targets, config.get("tests") is False
+    )
+    coverage.tests = tests_per_target(rendered, sorted(framework_targets), fm, len(model.cases), skips)
     coverage.skipped = len(fm.skipped) if fm is not None and framework_targets else 0
     coverage.skipped_in = sorted(framework_targets)
     _write(out / "coverage.md", coverage.to_markdown(package, advice))
@@ -347,6 +354,7 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
         udid=config.get("udid"),
         launch_args=model.launch_args,
         cases=len(model.cases),
+        skips=skips,
     )
 
     return {
@@ -843,6 +851,7 @@ def run_kit(config: Dict[str, Any], driver: Any = None, cancel: Optional[threadi
     android = config.get("platform", "android") == "android"
     if android and serial and flutter_detect.flutter_on_device(serial, config["package"]):
         result = flutter_detect.as_flutter(result)
+    config = _with_installed_namespace(config, android and bool(serial))
     captured = capture.captured if capture is not None else None
     if captured and not config.get("har"):
         config = {**config, "har": captured}
@@ -862,6 +871,22 @@ def run_kit(config: Dict[str, Any], driver: Any = None, cancel: Optional[threadi
         _attach_crash_file(summary, crashes, dest)
     summary["crashes"] = len(crashes)
     return summary
+
+
+def _with_installed_namespace(config: Dict[str, Any], on_device: bool) -> Dict[str, Any]:
+    """``config`` with the ``namespace`` the Espresso kit imports R from, read off the installed
+    app, when the kit is wanted and neither the source nor the build tells: the IDE and the CLI
+    crawl an installed app (R is not in the installed package when the build adds an
+    ``applicationIdSuffix``). Else ``config`` itself."""
+    from framework.devices import app_metadata
+
+    if not (on_device and "kotlin_espresso" in (config.get("targets") or [])):
+        return config
+    if app_metadata.android_namespace(config):
+        return config
+    serial = config.get("serial") or config.get("udid")
+    namespace = app_metadata.r_package_on_device(serial, config["package"])
+    return {**config, "namespace": namespace} if namespace else config
 
 
 def _attach_crash_file(summary: Dict[str, Any], crashes: "List[tuple[str, bytes]]", dest: Path) -> None:

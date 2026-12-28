@@ -14,15 +14,21 @@ app module's instrumented tests, so this is not a project of its own but sources
     espresso.gradle.kts                                      the dependencies to merge
 
 Locators are View matchers (:func:`~framework.codegen.emitters._espresso_common.matcher_expr`): the
-first of an element's ranked locators Espresso can express. An element located only by XPath has
-none, and a scenario that needs it is skipped, saying so. Test names are the scenarios' snake_case
-names: an instrumented test runs on devices whose runtime rejects a method name with spaces.
+first of an element's ranked locators Espresso can express, and it finds the first view that
+matches, as the Appium kits' locators do (Espresso alone fails on two). An element located only by
+XPath has none, nor one whose only expressible locator is a fallback another control on the page
+shares; a scenario that needs it is skipped, saying so, and :func:`espresso_skips` tells the kit's
+reports. A Compose testTag refuses the kit only when a test uses it. Test names are the scenarios'
+snake_case names: an instrumented test runs on devices whose runtime rejects a method name with
+spaces.
 """
 
 from __future__ import annotations
 
 import os
-from typing import Dict, List, Optional, Set
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Set, Tuple
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
@@ -40,7 +46,7 @@ from framework.codegen.emitters._kotlin_common import kotlin_str
 from framework.codegen.emitters._naming import camel, pascal
 from framework.codegen.framework_java import _methods, _var
 from framework.codegen.framework_kotlin import _kdoc, _kotlin_opt_str, kotlin_value
-from framework.codegen.framework_model import Call, ElementDef, FrameworkModel, PageDef, Scenario
+from framework.codegen.framework_model import Call, FrameworkModel, PageDef, Scenario
 from framework.codegen.ir import TestModel
 
 _TEMPLATES = os.path.join(os.path.dirname(__file__), "templates", "framework", "espresso")
@@ -69,27 +75,78 @@ def _env() -> Environment:
     return env
 
 
-def _matcher(el: ElementDef, toolkit: str) -> Optional[str]:
-    """The element's first ranked locator Espresso can express, or None (XPath only)."""
-    for sel in [el.selector, *el.selector.fallbacks]:
-        matcher = matcher_expr(sel, toolkit)
-        if matcher is not None:
-            return matcher
-    return None
+@dataclass
+class _Locators:
+    """How the Espresso kit locates one page's elements."""
+
+    matchers: Dict[str, str] = field(default_factory=dict)  # element key -> its View matcher
+    missing: Dict[str, str] = field(default_factory=dict)  # element key -> why it has none
+    # Element key -> why Espresso refuses the app if a test uses it (a Compose testTag). Unused,
+    # it costs nothing: the element just has no matcher.
+    refused: Dict[str, ValueError] = field(default_factory=dict)
 
 
-def _unlocatable(fm: FrameworkModel, sc: Scenario, matchers: Dict[str, Dict[str, str]]) -> Optional[str]:
-    """Why ``sc`` cannot run under Espresso — an element it uses has no View matcher — or None."""
-    for call in sc.calls:
-        page = fm.page(call.page)
-        key = page.identity if call.op == "is_displayed" else call.element
-        if key and key not in matchers[page.name]:
-            label = page.element(key).label or key.replace("_", " ")
-            return (
+def _page_locators(page: PageDef, toolkit: str) -> _Locators:
+    """Each element's View matcher: the first of its ranked locators Espresso can express. None
+    for one located by XPath only, or whose only expressible locator is a fallback that another
+    control on the page shares — the Appium kits' scoped primary finds this one; the fallback finds
+    whichever comes first."""
+    loc = _Locators()
+    chosen: Dict[str, Tuple[str, bool]] = {}  # key -> (matcher, taken from a fallback)
+    for el in page.elements:
+        for rank, sel in enumerate([el.selector, *el.selector.fallbacks]):
+            try:
+                matcher = matcher_expr(sel, toolkit)
+            except ValueError as exc:
+                loc.refused[el.key] = exc
+                break
+            if matcher is not None:
+                chosen[el.key] = (matcher, rank > 0)
+                break
+    shared = Counter(matcher for matcher, _ in chosen.values())
+    for el in page.elements:
+        label = el.label or el.key.replace("_", " ")
+        matcher, fallback = chosen.get(el.key, ("", False))
+        if matcher and not (fallback and shared[matcher] > 1):
+            loc.matchers[el.key] = matcher
+        elif matcher:
+            loc.missing[el.key] = (
+                f"Espresso cannot locate {label} on the {page.title} screen: the only locator it can express, "
+                f"{matcher}, matches another control there as well, so the test could act on the wrong one."
+            )
+        elif el.key not in loc.refused:
+            loc.missing[el.key] = (
                 f"Espresso cannot locate {label} on the {page.title} screen: the crawl located it by XPath only, "
                 f"which Espresso has no matcher for."
             )
+    return loc
+
+
+def _unlocatable(fm: FrameworkModel, sc: Scenario, locators: Dict[str, _Locators]) -> Optional[str]:
+    """Why ``sc`` cannot run under Espresso — an element it uses has no View matcher — or None.
+    Raises when it uses a locator Espresso refuses outright (a Compose testTag)."""
+    for call in sc.calls:
+        page = fm.page(call.page)
+        key = page.identity if call.op == "is_displayed" else call.element
+        loc = locators[page.name]
+        if not key or key in loc.matchers:
+            continue
+        if key in loc.refused:
+            raise loc.refused[key]
+        return loc.missing[key]
     return None
+
+
+def _skips(fm: FrameworkModel, locators: Dict[str, _Locators]) -> List[Tuple[Scenario, str]]:
+    """The model's scenarios Espresso cannot run, each with why."""
+    return [(sc, why) for sc in fm.scenarios if (why := _unlocatable(fm, sc, locators))]
+
+
+def espresso_skips(fm: FrameworkModel, toolkit: str) -> List[Tuple[Scenario, str]]:
+    """The scenarios of ``fm`` the Espresso kit skips although the Appium kits run them (an element
+    Espresso cannot locate), each with why — what the kit's reports must not count as tests.
+    ``toolkit``: the crawl's (:attr:`TestModel.toolkit`)."""
+    return _skips(fm, {page.name: _page_locators(page, toolkit) for page in fm.pages})
 
 
 def _render_call(fm: FrameworkModel, call: Call, declared: Set[str], later_pages: Set[str]) -> List[str]:
@@ -135,14 +192,13 @@ def _test_name(sc: Scenario) -> str:
     return sc.name if sc.name[:1].isalpha() or sc.name[:1] == "_" else f"test_{sc.name}"
 
 
-def _render_test_class(
-    fm: FrameworkModel, page: PageDef, scenarios: List[Scenario], matchers: Dict[str, Dict[str, str]]
-) -> str:
-    """One JUnit 4 test class holding the scenarios about ``page``."""
+def _render_test_class(fm: FrameworkModel, page: PageDef, scenarios: List[Scenario], skips: Dict[str, str]) -> str:
+    """One JUnit 4 test class holding the scenarios about ``page``; ``skips``: why Espresso cannot
+    run a scenario the Appium kits run, by scenario name."""
     bodies: List[str] = []
     for sc in scenarios:
         doc = f"    /** {_kdoc(sc.title)}. */\n"
-        skip = sc.skip or _unlocatable(fm, sc, matchers)
+        skip = sc.skip or skips.get(sc.name)
         if skip:  # could not be built: say so where the test would be, never drop it
             bodies.append(f"{doc}    @Test\n    @Ignore({kotlin_str(skip)})\n    fun {_test_name(sc)}() {{\n    }}\n")
             continue
@@ -199,10 +255,9 @@ def render_espresso(fm: FrameworkModel, model: TestModel) -> Dict[str, str]:
     if not fm.pages:
         return {}
     env = _env()
-    matchers = {
-        page.name: {e.key: m for e in page.elements if (m := _matcher(e, model.toolkit)) is not None}
-        for page in fm.pages
-    }
+    locators = {page.name: _page_locators(page, model.toolkit) for page in fm.pages}
+    skips = {sc.name: why for sc, why in _skips(fm, locators)}  # raises on a used Compose testTag
+    matchers = {name: loc.matchers for name, loc in locators.items()}
     scenarios = [*fm.scenarios, *fm.skipped]
     lists = any(e.collection and e.key in matchers[p.name] for p in fm.pages for e in p.elements)
     texts = any(c.op == "text_is" for sc in scenarios for c in sc.calls)
@@ -224,5 +279,5 @@ def render_espresso(fm: FrameworkModel, model: TestModel) -> Dict[str, str]:
         by_group.setdefault(sc.group, []).append(sc)
     for page in fm.pages:
         if page.name in by_group:
-            files[f"{_SRC}/tests/{page.name}Test.kt"] = _render_test_class(fm, page, by_group[page.name], matchers)
+            files[f"{_SRC}/tests/{page.name}Test.kt"] = _render_test_class(fm, page, by_group[page.name], skips)
     return files

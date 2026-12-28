@@ -52,14 +52,14 @@ GRADLE_SNIPPET = (
 
 
 def r_import(model: TestModel) -> List[str]:
-    """The lines importing the app's R class: from its module's Gradle namespace when the crawl
+    """The lines importing the app's R class: from its module's Gradle namespace when the kit
     read it (:attr:`TestModel.namespace`), else from the installed package, saying so — R is not
     there when the build adds an ``applicationIdSuffix``."""
     if model.namespace:
         return [f"import {model.namespace}.R"]
     return [
-        "// R is generated in the app module's Gradle `namespace`, which was not read (the crawl had no",
-        "// source folder): this assumes the installed package. If the build adds an applicationIdSuffix",
+        "// R is generated in the app module's Gradle `namespace`, which neither the source, the build nor",
+        "// the installed app told: this assumes the installed package. If the build adds an applicationIdSuffix",
         '// (".debug"), import <namespace>.R instead.',
         f"import {model.app_package}.R",
     ]
@@ -136,9 +136,10 @@ def matcher_expr(sel: Optional[Selector], toolkit: str = "native") -> Optional[s
     if s is SelectorStrategy.CLASS_NAME:
         return f"withClassName(equalTo({kotlin_str(sel.value)}))"
     if s is SelectorStrategy.XPATH:
-        # A bare resource-id is located by ``//*[@resource-id="<tag>"]``: still a testTag.
+        # A bare resource-id is located by ``//*[@resource-id="<tag>"]``. In a Compose app that is a
+        # testTag; elsewhere a WebView's HTML id or a React Native testID — XPath only, not refused.
         tag = bare_resource_id(sel)
-        if tag is not None:
+        if tag is not None and toolkit == "compose":
             raise unsupported_compose_tag(tag)
         return None
     raise ValueError(f"Unsupported selector strategy for Espresso: {s}")
