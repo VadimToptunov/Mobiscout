@@ -570,7 +570,7 @@ def _python_base_page(tmp_path, monkeypatch):
     pages = tmp_path / "pages"
     pages.mkdir()
     (pages / "__init__.py").write_text("")
-    (pages / "base_page.py").write_text(render_python(fm)["pages/base_page.py"])
+    (pages / "base_page.py").write_text(render_python(fm)["pages/base_page.py"], encoding="utf-8")
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.delitem(__import__("sys").modules, "pages", raising=False)
     monkeypatch.delitem(__import__("sys").modules, "pages.base_page", raising=False)
