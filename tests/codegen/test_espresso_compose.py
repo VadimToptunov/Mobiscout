@@ -291,12 +291,13 @@ def _write(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
 
 
-def _android_project(root: Path, model, sdk: str) -> None:
-    """An Android app module holding the generated test in src/androidTest, as the kit's README
-    tells QA to do: the scaffold's dependency block, the activity it launches, the ids it names."""
-    tests = get_emitter("kotlin_espresso").emit(model)
+def _android_project(root: Path, model, sdk: str, tests: dict) -> None:
+    """An Android app module with the kit's ``src/`` copied in, as the kit's README tells QA to do:
+    the scaffold's dependency block, the activity it launches, the ids it names. The build adds an
+    applicationIdSuffix, so the installed package is not where R is generated (AP-3)."""
     for rel, content in tests.items():
-        _write(root / "src" / "androidTest" / "java" / rel, content)
+        if rel.startswith("src/"):
+            _write(root / rel, content)
     ids = sorted(set(re.findall(r"R\.id\.(\w+)", "\n".join(tests.values()))))
     _write(
         root / "src" / "main" / "res" / "values" / "ids.xml",
@@ -327,6 +328,7 @@ def _android_project(root: Path, model, sdk: str) -> None:
         '    namespace = "com.x"\n'
         f"    compileSdk = {_COMPILE_SDK}\n"
         '    defaultConfig { applicationId = "com.x"; minSdk = 24 }\n'
+        '    buildTypes { getByName("debug") { applicationIdSuffix = ".debug" } }\n'
         "}\n\n" + scaffold_files(model, "kotlin_espresso")["espresso.gradle.kts"],
     )
 
@@ -335,7 +337,10 @@ def _android_project(root: Path, model, sdk: str) -> None:
     not (os.environ.get("MOBISCOUT_REAL_COMPILE") and shutil.which("gradle") and _android_sdk()),
     reason="real compile needs Gradle, an Android SDK and network (set MOBISCOUT_REAL_COMPILE=1)",
 )
-def test_a_view_app_espresso_kit_compiles_against_real_espresso(tmp_path):
+@pytest.mark.parametrize("style", ["flat", "pom"])
+def test_a_view_app_espresso_kit_compiles_against_real_espresso(tmp_path, style):
+    from framework.crawler.page_kit import target_files
+
     # Sign-in steps too, so the credential and one-time-code helpers compile as well.
     sign_in = [
         {"action": "fill", "data": {"fields": {"user": "u", "password": "p"}, "submit": "Sign in"}},
@@ -343,10 +348,19 @@ def test_a_view_app_espresso_kit_compiles_against_real_espresso(tmp_path):
     ]
     result = _view_result()
     result.gated = {"accounts"}
-    model = build_test_model(result, app_package="com.x", app_activity=".Main", waypoints=sign_in)
+    # The installed package carries the debug suffix, and the crawl reads it on every node and id;
+    # R is generated in the namespace, com.x.
+    for screen in result.screens.values():
+        for e in screen.elements:
+            e.package, e.resource_id = "com.x.debug", e.resource_id.replace("com.x:", "com.x.debug:")
+    model = build_test_model(result, app_package="com.x.debug", app_activity="com.x.Main", waypoints=sign_in)
+    model.namespace = "com.x"
+    tests, is_framework = target_files("kotlin_espresso", result, model, "com.x.debug", style == "pom")
+    assert is_framework == (style == "pom")
+    assert any(rel.startswith("src/androidTest/kotlin/mobiscout/") for rel in tests), sorted(tests)
     sdk = _android_sdk()
     assert sdk is not None
-    _android_project(tmp_path, model, sdk)
+    _android_project(tmp_path, model, sdk, tests)
     gradle = shutil.which("gradle")
     assert gradle is not None
     proc = subprocess.run(

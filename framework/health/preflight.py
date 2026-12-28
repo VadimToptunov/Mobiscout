@@ -332,6 +332,17 @@ def required_driver(platform: str) -> str:
 FLUTTER_INTEGRATION_DRIVER = "flutter-integration"
 _LEGACY_FLUTTER_DRIVER = "flutter"
 FLUTTER_INTEGRATION_INSTALL = "appium driver install --source npm appium-flutter-integration-driver"
+# The driver alone reads no app's widget tree: the app must run the integration server, which only
+# a build made for it does (appium-flutter-integration-driver README, "Install the Flutter
+# Integration Driver"). A stock APK/IPA cannot be driven over Route B; it gets Route A.
+FLUTTER_ROUTE_B_APP_BUILD = (
+    "Route B also needs the app built for it: add the appium_flutter_server dev dependency to its "
+    "pubspec.yaml and an integration_test/appium_test.dart entry point that calls initializeTest(app: ...), "
+    "then build that target (Android: ./gradlew app:assembleDebug "
+    "-Ptarget=`pwd`/../integration_test/appium_test.dart; iOS: flutter build ios "
+    "integration_test/appium_test.dart --simulator). A stock APK/IPA cannot be driven over Route B: "
+    "its crawl uses Route A (the semantics Flutter exposes to accessibility) with the regular driver."
+)
 
 
 def flutter_route_b_status(drivers: Optional[Dict[str, str]] = None) -> PreflightResult:
@@ -352,6 +363,10 @@ def flutter_route_b_status(drivers: Optional[Dict[str, str]] = None) -> Prefligh
     if FLUTTER_INTEGRATION_DRIVER in drivers:
         ver = drivers[FLUTTER_INTEGRATION_DRIVER]
         detail = f"{FLUTTER_INTEGRATION_DRIVER} installed" + (f" (v{ver})" if ver else "")
+        detail += (
+            "; Route B also needs the app built with the appium_flutter_server dev dependency and an "
+            "integration_test/appium_test.dart entry point (a stock APK/IPA gets Route A)"
+        )
         return PreflightResult("Flutter driver", True, "pass", detail)
     if _LEGACY_FLUTTER_DRIVER in drivers:
         return PreflightResult(
@@ -360,14 +375,14 @@ def flutter_route_b_status(drivers: Optional[Dict[str, str]] = None) -> Prefligh
             "warn",
             "only the legacy appium-flutter-driver ('flutter') is installed — it is "
             "deprecated and does not serve Route B (the real widget tree)",
-            fix=FLUTTER_INTEGRATION_INSTALL,
+            fix=f"{FLUTTER_INTEGRATION_INSTALL}. {FLUTTER_ROUTE_B_APP_BUILD}",
         )
     return PreflightResult(
         "Flutter driver",
         True,
         "warn",
         "the Flutter integration driver is not installed (Route B needs it to read the widget tree)",
-        fix=FLUTTER_INTEGRATION_INSTALL,
+        fix=f"{FLUTTER_INTEGRATION_INSTALL}. {FLUTTER_ROUTE_B_APP_BUILD}",
     )
 
 

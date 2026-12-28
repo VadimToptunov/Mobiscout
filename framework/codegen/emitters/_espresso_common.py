@@ -20,7 +20,7 @@ This is the honest "separate model" the Espresso flavour requires.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import List, Optional
 
 from framework.codegen.emitters._kotlin_common import kotlin_str
 from framework.codegen.ir import (
@@ -31,6 +31,38 @@ from framework.codegen.ir import (
     bare_resource_id,
     unsupported_flutter,
 )
+
+# Where the tests sit, in the kit as in the app module: a source root Gradle compiles for
+# androidTest (src/androidTest/kotlin), so copying the kit's src/ into the module puts them there.
+ANDROID_TEST_ROOT = "src/androidTest/kotlin"
+
+# The test dependencies Espresso needs in the app module's build.gradle(.kts).
+GRADLE_SNIPPET = (
+    "dependencies {\n"
+    '    androidTestImplementation("androidx.test.ext:junit:1.2.1")\n'
+    '    androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")\n'
+    '    androidTestImplementation("androidx.test:runner:1.6.2")\n'
+    "}\n\n"
+    "android {\n"
+    "    defaultConfig {\n"
+    '        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"\n'
+    "    }\n"
+    "}\n"
+)
+
+
+def r_import(model: TestModel) -> List[str]:
+    """The lines importing the app's R class: from its module's Gradle namespace when the crawl
+    read it (:attr:`TestModel.namespace`), else from the installed package, saying so — R is not
+    there when the build adds an ``applicationIdSuffix``."""
+    if model.namespace:
+        return [f"import {model.namespace}.R"]
+    return [
+        "// R is generated in the app module's Gradle `namespace`, which was not read (the crawl had no",
+        "// source folder): this assumes the installed package. If the build adds an applicationIdSuffix",
+        '// (".debug"), import <namespace>.R instead.',
+        f"import {model.app_package}.R",
+    ]
 
 
 def resource_id_segment(value: str) -> str:
@@ -54,6 +86,25 @@ def unsupported_compose_tag(tag: str) -> ValueError:
         f"java_testng, kotlin_appium, ...): it locates testTags exposed with testTagsAsResourceId by "
         f"XPath on @resource-id. "
         f"Mobiscout has no Compose test target (createComposeRule / onNodeWithTag) yet."
+    )
+
+
+def refuse_flutter(model: TestModel) -> None:
+    """Refuse a Flutter app outright, whatever its locators look like.
+
+    Flutter paints the whole UI into one ``FlutterView``; what a crawl locates there are semantics
+    nodes projected into the accessibility tree (Route A) or integration-driver finders (Route B),
+    never Android Views. A ``withContentDescription(...)`` on one compiles and finds nothing."""
+    if model.toolkit != "flutter":
+        return
+    raise ValueError(
+        "The Espresso kit refuses this app: it is a Flutter app. Flutter draws its UI into one "
+        "FlutterView, and the controls the crawl found are Flutter semantics nodes, not Android Views, "
+        "so Espresso's View matchers (withId, withContentDescription, withText) cannot find them. "
+        "Generate the Appium Python, Java, or Kotlin kit instead (python_pytest, java_testng, "
+        "kotlin_appium, ...): it reaches them through the accessibility tree, or through the Flutter "
+        "integration driver on a build made for it (Route B). Tests that run inside a Flutter app are "
+        "Flutter's own integration_test."
     )
 
 

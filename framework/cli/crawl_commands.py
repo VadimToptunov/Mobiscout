@@ -396,6 +396,11 @@ def crawl(
         if appium_session:
             appium_session.quit()
         _stop_managed_appium(crawl_driver)
+    # An installed Flutter app on Android 14 names no Flutter class in its dump: ask the device.
+    from framework.crawler import flutter_detect
+
+    if platform == "android" and (serial or udid) and flutter_detect.flutter_on_device(serial or udid, package):
+        result = flutter_detect.as_flutter(result)
     # A crawl that died on a device failure kept its partial map — report it as partial,
     # not as a finished discovery whose counts describe the app.
     if getattr(result, "ended_early", None):

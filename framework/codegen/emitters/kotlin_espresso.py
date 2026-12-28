@@ -24,7 +24,14 @@ from __future__ import annotations
 from typing import Dict, List
 
 from framework.codegen.emitters._escape import single_line
-from framework.codegen.emitters._espresso_common import activity_class, activity_fqn, matcher_expr
+from framework.codegen.emitters._espresso_common import (
+    ANDROID_TEST_ROOT,
+    activity_class,
+    activity_fqn,
+    matcher_expr,
+    r_import,
+    refuse_flutter,
+)
 from framework.codegen.emitters._kotlin_common import TOTP_CODE, kotlin_str
 from framework.codegen.emitters._naming import camel, pascal
 from framework.codegen.emitters.base import Emitter
@@ -127,17 +134,22 @@ class KotlinEspressoEmitter(Emitter):
         self.env.globals["totp_code"] = TOTP_CODE
 
     def emit(self, model: TestModel) -> Dict[str, str]:
+        refuse_flutter(model)
         class_name = f"{pascal(model.name)}Test"
         cases = [{"name": camel(c.name), "lines": _render_case(c, model.toolkit)} for c in model.cases]
+        uses_r = any("R.id." in line for case in cases for line in case["lines"])
         content = self.env.get_template("test_file.kt.j2").render(
             model=model,
             class_name=class_name,
             activity=activity_class(model),
             activity_fqn=activity_fqn(model),
             cases=cases,
+            # Only when a View id is used: an import of an R the package lacks fails even unused.
+            r_import=r_import(model) if uses_r else [],
         )
-        # Under mobiscout/ to match the file's `package mobiscout` (compile-ready in place).
-        return {f"mobiscout/{class_name}.kt": content}
+        # In an androidTest source root, under mobiscout/ to match the file's `package mobiscout`:
+        # copied into the app module as it is, Gradle compiles it.
+        return {f"{ANDROID_TEST_ROOT}/mobiscout/{class_name}.kt": content}
 
 
 register(

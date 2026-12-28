@@ -20,6 +20,7 @@ from typing import Callable, Dict, Optional, Tuple
 
 from framework.codegen.framework_bdd_js import render_js_cucumber
 from framework.codegen.framework_csharp import render_csharp, render_reqnroll
+from framework.codegen.framework_espresso import render_espresso
 from framework.codegen.framework_bdd_jvm import render_java_cucumber, render_kotlin_cucumber
 from framework.codegen.framework_bdd_python import render_behave, render_pytest_bdd
 from framework.codegen.framework_java import render_java
@@ -63,6 +64,8 @@ def build_target_framework(
 ) -> Optional[Dict[str, str]]:
     """The Page-Object framework for ``target`` (paths relative to ``<kit>/<target>/``), or
     ``None`` when the target has no framework renderer yet and should get the flat emitter."""
+    if target == "kotlin_espresso":  # Android-only; also needs the crawl's toolkit and R namespace
+        return render_espresso(build_framework_model(result, model, app_package), model)
     render = _TARGET_FRAMEWORKS.get(target) or FRAMEWORK_ONLY_TARGETS.get(target)
     if render is None:
         return None

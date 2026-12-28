@@ -136,6 +136,11 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
     from framework.crawler.coverage_report import locator_advice, with_untried_interactions
 
     result = with_untried_interactions(result, package)
+    # A Flutter app whose dump names no Flutter class (Android 14) is still one: its source or
+    # build says so, and every report and kit must treat it as one (Espresso refuses it).
+    from framework.crawler.flutter_detect import with_project_toolkit
+
+    result = with_project_toolkit(result, config)
 
     # Build the interaction graph once and thread it through every consumer
     # (inventory, graph writers, and the test model, which would otherwise rebuild
@@ -169,6 +174,10 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
         waypoints=config.get("waypoints"),
         fuzz=bool(config.get("fuzz")),  # opt-in: adversarial-input tests per form
     )
+    # Where R lives (the Espresso kit imports it): the module's Gradle namespace, from the source.
+    from framework.devices.app_metadata import android_namespace
+
+    model.namespace = android_namespace(config)
 
     # Page-object layout (``style: "pom"``, the default; the CLI's --style): each target is
     # its own framework project (page objects, base test/fixtures, tests, build file). A
@@ -825,6 +834,15 @@ def run_kit(config: Dict[str, Any], driver: Any = None, cancel: Optional[threadi
     # tests from it — no external proxy/HAR needed.
     with network_capture_for(config) as capture:
         result = _crawl(config, driver, cancel)
+    # Asked while the app is still up: an installed Flutter app given with no source or build
+    # shows its FlutterView only in its running view hierarchy. Only of a named device, as the
+    # crash collection below (no telling which device an unnamed one is).
+    from framework.crawler import flutter_detect
+
+    serial = config.get("serial") or config.get("udid")
+    android = config.get("platform", "android") == "android"
+    if android and serial and flutter_detect.flutter_on_device(serial, config["package"]):
+        result = flutter_detect.as_flutter(result)
     captured = capture.captured if capture is not None else None
     if captured and not config.get("har"):
         config = {**config, "har": captured}

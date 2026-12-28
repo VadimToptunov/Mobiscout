@@ -110,9 +110,12 @@ _FLAT_NOTE = (
     "scaffold option for a runnable project shell)."
 )
 _ESPRESSO_NOTE = (
-    "Instrumented tests: copy `{target}/` into your app module's `src/androidTest/` and run "
-    "`./gradlew connectedAndroidTest` there."
+    "Instrumented tests: copy `{target}/src/` into your app module, which puts them in its "
+    "`src/androidTest/kotlin/mobiscout/`, a source folder Gradle compiles for instrumented tests{deps}. "
+    "Then run `./gradlew connectedAndroidTest` there."
 )
+# The Page-Object kit carries the dependencies to merge (the flat one gets them from the scaffold).
+_ESPRESSO_DEPS = ", and merge `{target}/espresso.gradle.kts` into the module's `build.gradle(.kts)`"
 
 # The kit-root reports, in the order the README lists them (only those present are listed).
 _REPORTS = (
@@ -766,7 +769,7 @@ def _target_commands(target: str, framework: bool, defect_count: int, credential
     run = _FRAMEWORK_RUN.get(target) if framework else None
     if run is None:
         if target == "kotlin_espresso":
-            note = _ESPRESSO_NOTE.format(target=target)
+            note = _ESPRESSO_NOTE.format(target=target, deps=_ESPRESSO_DEPS.format(target=target) if framework else "")
             if credentials:
                 args = " ".join(f'-Pandroid.testInstrumentationRunnerArguments.{n}="${n}"' for n in credentials)
                 note += (

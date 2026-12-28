@@ -365,6 +365,8 @@ def test_run_kit_counts_only_app_crashes(tmp_path, monkeypatch):
     """The summary QA reads ("crashes: N") and the crashes/ folder agree with the app."""
     config = {"package": _GATE_APP, "platform": "android", "udid": "emulator-5554", "targets": ["python_pytest"]}
     monkeypatch.setattr(pipeline, "_crawl", lambda config, driver, cancel: CrawlResult())
+    # Not a Flutter app: the device probe after the crawl is not the logcat read pinned here.
+    monkeypatch.setattr("framework.crawler.flutter_detect.flutter_on_device", lambda serial, package: False)
 
     _fake_logcat(monkeypatch, _FOREIGN_FATALS)
     clean = run_kit({**config, "output": str(tmp_path / "clean")})

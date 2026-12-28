@@ -50,6 +50,8 @@ def _stub_pipeline(monkeypatch, uninstall_runs):
         return _P()
 
     monkeypatch.setattr("framework.cli.crawl_service.subprocess.run", _run)
+    # Not a Flutter app: the device probe after the crawl is not one of the adb calls pinned here.
+    monkeypatch.setattr("framework.crawler.flutter_detect.flutter_on_device", lambda serial, package: False)
 
 
 def test_crawl_uninstall_after_android_invokes_adb(monkeypatch, tmp_path):

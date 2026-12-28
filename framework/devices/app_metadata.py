@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
 
@@ -93,3 +93,25 @@ def android_manifests(config: Dict[str, Any]) -> List[str]:
         if explicit or "<manifest" in text:
             texts.append(text)
     return texts
+
+
+def android_namespace(config: Dict[str, Any]) -> Optional[str]:
+    """The package the app's ``R`` class is generated in: its app module's Gradle ``namespace``
+    (``build.gradle(.kts)``), else, for a project that predates it, the ``package`` of its
+    ``AndroidManifest.xml``. It differs from the installed package when the build adds an
+    ``applicationIdSuffix`` (``de.danoeh.antennapod.debug`` vs ``de.danoeh.antennapod``).
+
+    Read from the config's source folder (the project or the app module). The app module is the
+    one whose ``applicationId`` the installed package starts with; a library module's namespace
+    (no ``applicationId``) is never taken. None when there is no source or no telling."""
+    from framework.devices.project_scan import module_namespaces
+
+    source = config.get("source") or config.get("source_dir")
+    package = config.get("package") or ""
+    if not source:
+        return None
+    apps = [(ns, app_id) for ns, app_id in module_namespaces(Path(source)) if app_id]
+    match = [ns for ns, app_id in apps if package == app_id or package.startswith(app_id + ".")]
+    if match:
+        return match[0]
+    return apps[0][0] if len(apps) == 1 else None

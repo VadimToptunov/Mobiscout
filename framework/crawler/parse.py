@@ -104,6 +104,11 @@ def _android_element(node: ET.Element, bounds: Tuple[int, int, int, int], parent
 # Android list widgets whose item rows are tapped through the list (AdapterView.onItemClick).
 _ADAPTER_VIEWS = ("ListView", "GridView", "ExpandableListView")
 
+# A Flutter TabBar tab's semantics label: MaterialLocalizations.tabLabel (English: "Tab 1 of 4")
+# after the tab's own label. The node is reported clickable="false" (the tap is an accessibility action), so
+# without this the tabs read as decoration and are never tried.
+_FLUTTER_TAB = re.compile(r"\bTab \d+ of \d+$")
+
 
 def _parse_android(root: ET.Element) -> Tuple[List[CrawlElement], List[CrawlElement]]:
     """The on-screen elements, and the zero-size nodes the dump also carries (see
@@ -143,6 +148,9 @@ def _parse_android(root: ET.Element) -> Tuple[List[CrawlElement], List[CrawlElem
             row = by_node.get(id(child))
             if row is not None and row.enabled:
                 row.clickable = True
+    for element in elements:
+        if element.enabled and _FLUTTER_TAB.search(element.content_desc or element.text):
+            element.clickable = True
 
     # Compose: hand each anonymous clickable's role to the child that carries its caption,
     # so the control has a locator that actually resolves on the device. Copying the caption
@@ -380,7 +388,7 @@ def parse_screen(xml: str) -> CrawlScreen:
         toolkit = "flutter"  # widget tree served from the Flutter integration server (Route B)
     elif "WebView" in classes:
         toolkit = "hybrid"  # native shell hosting web content
-    elif "Flutter" in classes:
+    elif "Flutter" in classes or "io.flutter." in classes:
         toolkit = "flutter"  # canvas-rendered native tree; positional/semantics fallback (Route A)
     elif "ComposeView" in classes or "androidx.compose" in classes:
         toolkit = "compose"  # single AndroidComposeView; locate by text/desc, not id

@@ -184,7 +184,9 @@ def _assert_every_runner_signs_in(kit: Path, readme: str) -> None:
     assert 'id: ".*(user).*"\n- inputText: ${MOBISCOUT_LOGIN_USER}' in maestro, maestro
     assert 'id: ".*(password).*"\n- inputText: ${MOBISCOUT_LOGIN_PASSWORD}' in maestro, maestro
     assert "Maestro cannot compute it from MOBISCOUT_OTP_SECRET" in maestro, maestro  # said, not dropped
-    espresso = (kit / "kotlin_espresso" / "mobiscout" / "CrawlFlowTest.kt").read_text(encoding="utf-8")
+    espresso = (
+        kit / "kotlin_espresso" / "src" / "androidTest" / "kotlin" / "mobiscout" / "CrawlFlowTest.kt"
+    ).read_text(encoding="utf-8")
     assert "SKIPPED" not in espresso, espresso
     assert 'withResourceName(containsString("user"))' in espresso
     assert 'typeText(credential("MOBISCOUT_LOGIN_USER"))' in espresso

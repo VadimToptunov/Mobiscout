@@ -225,6 +225,24 @@ def _android_variants(module_dir: Path, manifest_package: Optional[str]) -> List
     return sorted(variants, key=lambda a: a["build_path"] is None)
 
 
+def module_namespaces(root: Path) -> List[Tuple[str, Optional[str]]]:
+    """``(namespace, applicationId)`` of every Android module at or under ``root`` that names its
+    namespace: the Gradle ``namespace``, else its ``src/main/AndroidManifest.xml`` ``package``.
+    ``applicationId`` is None for a library module."""
+    found: List[Tuple[str, Optional[str]]] = []
+    gradle_files = sorted({*root.rglob("build.gradle"), *root.rglob("build.gradle.kts")})
+    for module_dir in dict.fromkeys(g.parent for g in gradle_files if not _under_skipped(g, root)):
+        text = _gradle_text(module_dir)
+        default_config = _named_block(text, "defaultConfig")
+        app_id = _prop(default_config if default_config is not None else text, "applicationId")
+        namespace = _prop(text, "namespace") or _android_manifest_package(
+            module_dir / "src" / "main" / "AndroidManifest.xml"
+        )
+        if namespace:
+            found.append((namespace, app_id))
+    return found
+
+
 def _android_manifest_package(manifest: Path) -> Optional[str]:
     try:
         root = ET.parse(manifest).getroot()
