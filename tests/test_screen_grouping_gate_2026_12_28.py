@@ -173,6 +173,52 @@ def test_a_shell_root_holding_the_screen_still_tells_screens_apart():
     )
 
 
+def _home_with(*over):
+    """Home (``home.root``) and what is drawn over it, in the order drawn."""
+    home = _node(
+        "android.widget.ScrollView",
+        "home.root",
+        bounds=(0, 66, 1080, 1934),
+        children=_node("android.widget.TextView", text="Home", bounds=(55, 100, 500, 180))
+        + _node(rid="home.sendButton", clickable=True, bounds=(55, 500, 1025, 640)),
+    )
+    return _compose(home, *over)
+
+
+def _sheet(tag, *buttons):
+    rows = "".join(
+        _node(rid=f"{tag}.{b}", text=b, clickable=True, bounds=(55, 1450 + 150 * i, 1025, 1580 + 150 * i))
+        for i, b in enumerate(buttons)
+    )
+    return _node(rid=tag, bounds=(0, 1400, 1080, 2220), children=rows)
+
+
+def test_a_sheet_tagged_like_a_root_drawn_over_the_screen_is_not_the_screen_beneath():
+    # A sheet tagged send.root, drawn over Home (after it in the tree) and covering less than half
+    # of it, is what the tap opened: a fingerprint of its own, one per sheet.
+    home = parse_screen(_home_with()).fingerprint
+    send = parse_screen(_home_with(_sheet("send.root", "To contact", "To IBAN"))).fingerprint
+    sort = parse_screen(_home_with(_sheet("sort.root", "By date", "By amount"))).fingerprint
+    assert len({home, send, sort}) == 3
+
+
+def test_the_pane_beside_the_screen_is_not_the_screen_beneath():
+    # Two panes side by side, the list pane drawn first: it is beside the message pane, not under it.
+    def two_pane(folder, *rows):
+        items = "".join(
+            _node("android.widget.TextView", text=r, bounds=(10, 200 + 120 * i, 530, 300 + 120 * i))
+            for i, r in enumerate(rows)
+        )
+        message = _node("android.widget.TextView", text="Subject", bounds=(550, 200, 1070, 300))
+        return _compose(
+            _node(rid=f"{folder}.root", bounds=(0, 0, 540, 2220), children=items),
+            _node(rid="message.root", bounds=(540, 0, 1080, 2220), children=message),
+        )
+
+    inbox = parse_screen(two_pane("inbox", "Inbox", "Alice")).fingerprint
+    assert inbox != parse_screen(two_pane("archive", "Archive", "Bob", "Carol")).fingerprint
+
+
 def test_a_screen_still_loading_is_one_fingerprint_with_the_screen_loaded():
     # NIA-11: the launch dump of For you still showed its loading wheel; the For you tab read later
     # did not. Now in Android and Now in Android 6, one screen.
@@ -394,6 +440,40 @@ def test_what_a_gesture_left_behind_on_a_popup_is_no_state_of_it():
     result = _result(("home", home), ("menu", menu), edges=[("home", home[1], "menu")])
     result.screens["menu"].extra_states.append(ExtraState("scroll", list(home)))
     assert [g.members for g in analyze(result, PKG).groups] == [["home"], ["menu"]]
+
+
+def test_a_popup_whose_rows_share_ids_with_the_screen_beneath_keeps_apart_from_it():
+    # An AppCompat overflow menu's rows are com.x:id/title in com.x:id/content, and so are Home's
+    # list rows here. A scroll closed the menu and the crawl recorded Home as its state: its ids
+    # are all there, but not where the menu had them. Home stays Home and the menu its own.
+    def row(text, top, clk):
+        return [
+            _el(rid="com.x:id/content", bounds=(497, top, 1069, top + 132), cls="android.widget.LinearLayout"),
+            _el(text, rid="com.x:id/title", clk=clk, bounds=(541, top + 36, 1025, top + 95)),
+        ]
+
+    more = _el(desc="More options", clk=True, bounds=(969, 88, 1080, 220), cls="android.widget.ImageView")
+    home = [_el("Home", bounds=(44, 113, 209, 195)), more, *row("Queue", 400, False), *row("Inbox", 600, False)]
+    menu = [*row("Refresh", 111, True), *row("Settings", 243, True)]
+    result = _result(("home", home), ("menu", menu), edges=[("home", more, "menu")])
+    result.screens["menu"].extra_states.append(ExtraState("scroll", list(home)))
+    analysis = analyze(result, PKG)
+    assert [g.members for g in analysis.groups] == [["home"], ["menu"]]
+    assert screen_names(result, PKG) == {"home": "Home", "menu": "Refresh"}
+
+
+def test_a_spinner_dropdown_over_its_spinner_keeps_apart_from_the_form():
+    # A Spinner and its dropdown rows are all android:id/text1; the first row opens over the
+    # Spinner itself. The form recorded as the dropdown's state has one text1, not the rows'.
+    spinner = _el("EUR", rid="android:id/text1", clk=True, bounds=(55, 400, 1025, 500))
+    form = [_el("Currency", bounds=(55, 300, 500, 380)), spinner]
+    dropdown = [
+        _el("EUR", rid="android:id/text1", clk=True, bounds=(55, 400, 1025, 500)),
+        _el("USD", rid="android:id/text1", clk=True, bounds=(55, 500, 1025, 600)),
+    ]
+    result = _result(("form", form), ("dropdown", dropdown), edges=[("form", spinner, "dropdown")])
+    result.screens["dropdown"].extra_states.append(ExtraState("scroll", list(form)))
+    assert [g.members for g in analyze(result, PKG).groups] == [["form"], ["dropdown"]]
 
 
 def _ios(cls, name="", label="", value="", bounds=(0, 0, 402, 44), parent=-1):

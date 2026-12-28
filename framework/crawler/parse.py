@@ -372,14 +372,21 @@ def _momentary(e: CrawlElement, ios: bool) -> bool:
     return bool(_SCROLL_INDICATOR.match(label))
 
 
+# A screen beneath clipped to the strip the screen over it leaves uncovered (``markets.root`` at
+# 66-132 px under ``asset.root`` from 132 px down): at most this fraction of the top root's area.
+_CLIPPED_SHARE = 0.1
+
+
 def _beneath_top_root(elements: List[CrawlElement]) -> Set[int]:
     """The indices of the screen beneath, when the dump still holds it: a Compose or JS-stack
     navigator keeps the previous destination in the tree (``markets.root``, clipped, under
     ``asset.root``), so one screen pushed from two places read as two. Of the screen roots
-    (``to_codegen._screen_root``) the last in document order is on top; every other root-like
-    element that is not one of its ancestors (a shell holding every screen) nor shares its id (a
-    pager's pages), and everything inside it, is the screen beneath."""
-    from framework.crawler.to_codegen import _root_like, _screen_root  # lazy: to_codegen loads the crawler
+    (``to_codegen._screen_root``) the last in document order is on top. The screen beneath is a
+    root-like element drawn before it (earlier in document order) that it hides: one inside its
+    bounds, or one clipped to a strip of it (:data:`_CLIPPED_SHARE`) — with everything inside it.
+    Never one of its ancestors (a shell holding every screen), one sharing its id (a pager's
+    pages), what is drawn over it (a sheet, a drawer) or a pane beside it (a two-pane layout)."""
+    from framework.crawler.to_codegen import _area, _root_like, _screen_root  # lazy: to_codegen loads the crawler
 
     top = _screen_root(elements)
     if top is None:
@@ -390,27 +397,20 @@ def _beneath_top_root(elements: List[CrawlElement]) -> Set[int]:
     while parent >= 0:
         ancestors.add(parent)
         parent = elements[parent].parent
+
+    def hidden(e: CrawlElement) -> bool:
+        """Whether ``top`` hides ``e``: ``e`` lies inside it, or is clipped to a strip of it."""
+        (x1, y1, x2, y2), (tx1, ty1, tx2, ty2) = e.bounds, top.bounds
+        inside = tx1 <= x1 and ty1 <= y1 and x2 <= tx2 and y2 <= ty2
+        return inside or _area(e) <= _area(top) * _CLIPPED_SHARE
+
     beneath: Set[int] = set()
-    for i, e in enumerate(elements):  # parents precede their children
+    for i, e in enumerate(elements[:top_index]):  # parents precede their children
         if e.parent in beneath or (
-            i != top_index
-            and i not in ancestors
-            and _root_like(e)
-            and e.resource_id != top.resource_id
-            and not _inside(top_index, i, elements)
+            i not in ancestors and _root_like(e) and e.resource_id != top.resource_id and hidden(e)
         ):
             beneath.add(i)
     return beneath
-
-
-def _inside(ancestor: int, i: int, elements: List[CrawlElement]) -> bool:
-    """Whether element ``i`` sits inside element ``ancestor`` (by ``parent`` links)."""
-    parent = elements[i].parent
-    while parent >= 0:
-        if parent == ancestor:
-            return True
-        parent = elements[parent].parent
-    return False
 
 
 def _fp_token(e: CrawlElement, ios: bool = False, in_tab_bar: bool = False) -> str:

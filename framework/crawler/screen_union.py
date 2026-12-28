@@ -234,16 +234,43 @@ def _page_turns(result: CrawlResult, app_package: str) -> Set[Tuple[str, str]]:
     }
 
 
+def _keeps_in_place(base: List[CrawlElement], state: List[CrawlElement]) -> bool:
+    """Whether ``state`` keeps every element of ``base`` that has an id, each one of its own, of the
+    same class and id at the same height (:data:`_JITTER`): a field narrowed by the clear button
+    it shows, a message centred to another width, stay. Ids alone do not tell a screen from the
+    one beneath it: a popup menu's rows are ``title`` and ``content``, as a list's rows can be."""
+    ided = [e for e in base if _shape([e])]
+    if not ided:
+        return False
+    unmatched = list(state)
+    for e in ided:
+        match = next(
+            (
+                o
+                for o in unmatched
+                if (o.class_name, o.resource_id) == (e.class_name, e.resource_id)
+                and abs(o.bounds[1] - e.bounds[1]) <= _JITTER
+                and abs(o.bounds[3] - e.bounds[3]) <= _JITTER
+            ),
+            None,
+        )
+        if match is None:
+            return False
+        unmatched.remove(match)
+    return True
+
+
 def _recorded_states(screen: CrawlScreen, app_package: str, chrome: Chrome) -> List[tuple]:
     """The :func:`_named_content` of each extra state the crawl recorded on ``screen`` that keeps
-    every id of the screen's own: a state of it (a search showing its results), not what a gesture
-    left behind after it closed (a popup menu scrolled away, the screen beneath recorded)."""
-    ids = _shape(_own_elements(screen, app_package, chrome))
+    the screen's own elements with an id where they were (:func:`_keeps_in_place`): a state of it
+    (a search showing its results), not what a gesture left behind after it closed (a popup menu
+    scrolled away, the screen beneath recorded, even one whose rows share the menu's ids)."""
+    base = _own_elements(screen, app_package, chrome)
     states = []
     for state in screen.extra_states:
         snapshot = CrawlScreen(screen.fingerprint, state.elements, screen.platform, screen.toolkit)
         own = _own_elements(snapshot, app_package, chrome)
-        if ids and ids <= _shape(own):
+        if _keeps_in_place(base, own):
             states.append(_named_content(own))
     return states
 
