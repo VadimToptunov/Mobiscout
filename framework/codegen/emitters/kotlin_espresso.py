@@ -7,8 +7,10 @@ the real view hierarchy. The IR is reused unchanged, but this emitter maps it
 onto a different surface and honestly handles the concepts Espresso lacks:
 
   * LAUNCH    -> an ActivityScenarioRule (not a runtime call)
-  * XPATH     -> no equivalent; the step is annotated as skipped (a sign-in field
-    is located by the words that name it instead, see _hinted_field)
+  * XPATH     -> no equivalent; a form that names a view by its id, text and content
+    description (also inside a container) is rendered as the View matchers that say the
+    same, any other is annotated as skipped (a sign-in field is located by the words that
+    name it instead, see _hinted_field)
   * fallbacks -> not expressed at runtime; the primary matcher is used
   * WAIT      -> Espresso auto-synchronizes; omitted
   * BACK      -> Espresso.pressBack()
@@ -29,8 +31,10 @@ from framework.codegen.emitters._espresso_common import (
     activity_class,
     activity_fqn,
     matcher_expr,
+    private_framework_id,
     r_import,
     refuse_flutter,
+    uses_app_r,
 )
 from framework.codegen.emitters._kotlin_common import TOTP_CODE, kotlin_str
 from framework.codegen.emitters._naming import camel, pascal
@@ -61,6 +65,14 @@ def _typed_value(step: Step) -> str:
     return kotlin_str(step.text)
 
 
+def _skipped(step: Step, what: str) -> str:
+    """The comment standing in for a step on an element Espresso cannot locate, saying why."""
+    hidden = private_framework_id(step.selector)
+    if hidden:
+        return f"// SKIPPED — {hidden} is not public in android.R, so Espresso cannot name it for this {what}"
+    return f"// SKIPPED — Espresso has no XPath locator for this {what}"
+
+
 def _element_action(step: Step, toolkit: str) -> str:
     """One Espresso statement for a tap, type, long press or scroll-to on an element."""
     a = step.action
@@ -68,7 +80,7 @@ def _element_action(step: Step, toolkit: str) -> str:
     if matcher is None and step.hints:
         matcher = _hinted_field(step.hints)
     if matcher is None:
-        return f"// SKIPPED — Espresso has no XPath locator for this {a.value}"
+        return _skipped(step, a.value)
     if a is ActionType.TAP:
         return f"onView({matcher}).perform(click())"
     if a is ActionType.LONG_PRESS:
@@ -117,7 +129,7 @@ def _render_case(case: TestCase, toolkit: str) -> List[str]:
         elif a is ActionType.ASSERT:
             matcher = matcher_expr(step.selector, toolkit)
             if matcher is None:
-                lines.append("// SKIPPED — Espresso has no XPath locator for this assertion")
+                lines.append(_skipped(step, "assertion"))
             elif step.assertion is AssertionType.VISIBLE:
                 lines.append(f"onView({matcher}).check(matches(isDisplayed()))")
             elif step.assertion is AssertionType.ENABLED:
@@ -137,7 +149,7 @@ class KotlinEspressoEmitter(Emitter):
         refuse_flutter(model)
         class_name = f"{pascal(model.name)}Test"
         cases = [{"name": camel(c.name), "lines": _render_case(c, model.toolkit)} for c in model.cases]
-        uses_r = any("R.id." in line for case in cases for line in case["lines"])
+        code = "\n".join(line for case in cases for line in case["lines"])
         content = self.env.get_template("test_file.kt.j2").render(
             model=model,
             class_name=class_name,
@@ -145,7 +157,9 @@ class KotlinEspressoEmitter(Emitter):
             activity_fqn=activity_fqn(model),
             cases=cases,
             # Only when a View id is used: an import of an R the package lacks fails even unused.
-            r_import=r_import(model) if uses_r else [],
+            r_import=r_import(model) if uses_app_r(code) else [],
+            # The matchers a translated XPath composes (allOf(withText(..), isDescendantOfA(..))).
+            composes={name: f"{name}(" in code for name in ("allOf", "anyOf", "isDescendantOfA")},
         )
         # In an androidTest source root, under mobiscout/ to match the file's `package mobiscout`:
         # copied into the app module as it is, Gradle compiles it.

@@ -4,8 +4,8 @@
  * Android instrumented (Espresso) test for com.example.app.
  * Lives in the app module's src/androidTest/kotlin/mobiscout/ (copy the kit's src/
  * into the module). Espresso runs on-device against the real view
- * hierarchy — no Appium driver. XPath locators and runtime fallback chains have
- * no Espresso equivalent and are annotated inline where they occur.
+ * hierarchy — no Appium driver. An XPath no View matcher expresses, and runtime
+ * fallback chains, have no Espresso equivalent and are annotated inline where they occur.
  * DO NOT EDIT BY HAND — regenerate from the recorded flow instead.
  */
 package mobiscout

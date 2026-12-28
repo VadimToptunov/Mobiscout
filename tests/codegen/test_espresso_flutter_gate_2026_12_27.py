@@ -519,10 +519,9 @@ def test_a_fallback_another_control_shares_is_no_espresso_locator():
     from framework.codegen.framework_model import ElementDef, PageDef
     from framework.codegen.ir import Selector, SelectorStrategy
 
+    # A positional XPath, which no View matcher expresses (a container-scoped one is: AP-15).
     scoped = Selector(
-        SelectorStrategy.XPATH,
-        '//*[@resource-id="de.example.pod.debug:id/player"]//*[@text="Play"]',
-        fallbacks=[Selector(SelectorStrategy.TEXT, "Play")],
+        SelectorStrategy.XPATH, '(//*[@text="Play"])[2]', fallbacks=[Selector(SelectorStrategy.TEXT, "Play")]
     )
     page = PageDef(
         "Home",

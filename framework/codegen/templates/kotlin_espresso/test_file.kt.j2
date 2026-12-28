@@ -6,8 +6,8 @@
  * Android instrumented (Espresso) test for {{ model.app_package }}.
  * Lives in the app module's src/androidTest/kotlin/mobiscout/ (copy the kit's src/
  * into the module). Espresso runs on-device against the real view
- * hierarchy — no Appium driver. XPath locators and runtime fallback chains have
- * no Espresso equivalent and are annotated inline where they occur.
+ * hierarchy — no Appium driver. An XPath no View matcher expresses, and runtime
+ * fallback chains, have no Espresso equivalent and are annotated inline where they occur.
  * DO NOT EDIT BY HAND — regenerate from the recorded flow instead.
  */
 package mobiscout
@@ -27,6 +27,9 @@ import androidx.test.espresso.action.ViewActions.swipeRight
 import androidx.test.espresso.action.ViewActions.swipeUp
 import androidx.test.espresso.action.ViewActions.typeText
 import androidx.test.espresso.assertion.ViewAssertions.matches
+{% if composes.isDescendantOfA %}
+import androidx.test.espresso.matcher.ViewMatchers.isDescendantOfA
+{% endif %}
 import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
 import androidx.test.espresso.matcher.ViewMatchers.isEnabled
 import androidx.test.espresso.matcher.ViewMatchers.isRoot
@@ -41,8 +44,14 @@ import androidx.test.espresso.matcher.ViewMatchers.isAssignableFrom
 import androidx.test.espresso.matcher.ViewMatchers.withHint
 import androidx.test.espresso.matcher.ViewMatchers.withResourceName
 import androidx.test.platform.app.InstrumentationRegistry
+{% endif %}
+{% if credentials(model) or composes.allOf %}
 import org.hamcrest.Matchers.allOf
+{% endif %}
+{% if credentials(model) or composes.anyOf %}
 import org.hamcrest.Matchers.anyOf
+{% endif %}
+{% if credentials(model) %}
 import org.hamcrest.Matchers.containsString
 {% endif %}
 import org.hamcrest.Matchers.equalTo
