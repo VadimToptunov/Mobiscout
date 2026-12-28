@@ -976,16 +976,17 @@ def _title_element(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> O
 def _screen_title(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> str:
     """A readable name for the screen, so a test reads like
     ``total_balance_screen_shows_expected_controls`` rather than ``screen_1``.
-    Prefer a title-like static text (a header, not a blurb), then the screen's root
-    container id; failing both — a login or other control-only screen has no static
-    text — name it after its most salient control (a button/input label), which still
-    describes the screen — but never a way off it ("Open main menu", "back to wonder selection"),
-    nor one labelled by the value a carousel shows (:func:`shows_adjusted_value`: "Explore details
-    about The Great Wall." reads otherwise once the carousel moves). ``chrome`` most screens share
-    (:func:`_chrome`) only names a screen with no heading of its own — a shared heading (a wizard's
-    steps) still beats a control."""
-    from framework.crawler.classify import classify
+    Prefer its heading (:func:`heading_title`); failing that — a login or other control-only
+    screen has no static text — name it after its most salient control (:func:`_control_title`),
+    which still describes the screen."""
+    return heading_title(owned, chrome) or _control_title(owned, chrome)
 
+
+def heading_title(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> str:
+    """The screen's own heading: a title-like static text (a header, not a blurb), then the
+    screen's root container id, then a heading most screens share (:func:`_chrome` only names a
+    screen with no heading of its own — a shared heading, a wizard's steps, still beats a
+    control); '' when it has none."""
     title = _title_element(owned, chrome)
     if title is not None:
         return title.text.strip()
@@ -996,18 +997,39 @@ def _screen_title(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> st
     shared = _title_element(
         owned, frozenset(key for key in chrome if key[0] in ("root", _SCREEN_ROOT, "id", "control"))
     )
-    if shared is not None:
-        return shared.text.strip()
+    return shared.text.strip() if shared is not None else ""
+
+
+# A control's label that tells the user how to move on ("Swipe left to continue", "Tap to
+# start"): it names a gesture, not the screen it is on.
+_GESTURE_HINT = re.compile(r"^(swipe|scroll|tap|drag|pull)\b", re.IGNORECASE)
+
+
+def _control_title(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> str:
+    """The label of the screen's most salient control — but never a way off it ("Open main menu",
+    "back to wonder selection"), a gesture hint ("Swipe left to continue"), an identifier the
+    control shows no one (an unlabelled segmented control's ``scopeBar``), a value (a selected
+    segment's "1"), a segment of a segmented control (a search's "All Articles" scope: a choice the
+    screen offers, not its name), nor one labelled by the value a carousel shows
+    (:func:`shows_adjusted_value`: "Explore details about The Great Wall." reads otherwise once the
+    carousel moves); '' when it has none."""
+    from framework.crawler.classify import classify
+
     own = _own(owned, chrome)
+    segments = [o for o in owned if o.class_name == "SegmentedControl"]
     for e in owned:
         label = (e.label or "").strip()
         if (
             classify(e)[0] in _MEANINGFUL_TYPES
             and label
+            and (e.text or e.content_desc).strip()
+            and not _looks_like_data(label)
             and not _looks_verbose(label)
             and own(e)
             and not _is_universal_chrome(e)
             and not _LEAVES_SCREEN.match(label)
+            and not _GESTURE_HINT.match(label)
+            and not any(_contains(o, e) for o in segments)
             and not shows_adjusted_value(e, owned)
         ):
             return label

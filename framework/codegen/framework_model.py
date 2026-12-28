@@ -39,6 +39,7 @@ from framework.codegen.ir import (
 )
 from framework.crawler.locator_check import resolve, resolves_to
 from framework.crawler.models import CrawlElement, CrawlResult, CrawlScreen, is_generic_error, is_relative_time
+from framework.crawler.parse import _fingerprint, is_busy
 from framework.crawler.screen_union import ScreenAnalysis, analyze
 from framework.crawler.to_codegen import (
     _ASSERTABLE_SCORE,
@@ -57,6 +58,7 @@ from framework.crawler.to_codegen import (
     _root_title,
     _screen_root,
     _screen_title,
+    heading_title,
     _shares_resource_id,
     _slug,
     _xpath_literal,
@@ -120,6 +122,10 @@ class ElementDef:
     # or another state of its own page (a segment picked): which states a test that taps it reaches,
     # for the coverage report. Never rendered.
     enters: Set[str] = field(default_factory=set, repr=False, compare=False)
+    # The states (fingerprints) of its page the crawl found it on: one some states lack (the
+    # "Recent searches" heading, there only once something was searched) is checked only by a
+    # test that put the page in such a state itself (see :func:`_assert_call`). Never rendered.
+    states: Set[str] = field(default_factory=set, repr=False, compare=False)
 
 
 @dataclass
@@ -414,17 +420,161 @@ def _item_root(result: CrawlResult, app_package: str, fp: str, chrome: Chrome) -
 
 
 def _page_title(result: CrawlResult, app_package: str, fp: str, chrome: Chrome) -> str:
-    """The title a screen's page is named after (:func:`_screen_title`), never read from its own
-    lists' data (the first result's author is no name for a search screen). A screen headed by the
-    data of the list item that opened it ("AAPL", tapped on the AAPL row) is named by its root id
-    when it has one ("Asset"); a heading that only repeats a row's name (a settings row's
-    "Privacy", a feed's "Today") still names its screen."""
+    """The title a screen's page is named after: its own (:func:`_own_title`), else, for one with
+    none, what it is over the page that opened it — "Queue menu", "Queue sheet"
+    (:func:`_overlay_kind`); "More menu" when a tab bar's item opened it — or what the control that
+    opened it names ("Open main menu" -> "Main menu"), and only failing those its most salient
+    control."""
+    own = _own_title(result, app_package, fp, chrome)
+    if own:
+        return own
+    screen = result.screens[fp]
+    owned = _owned(screen, app_package)
+    opener = _opener(result, fp)
+    kind = _overlay_kind(owned)
+    if kind and opener is not None:
+        src, control = opener
+        bar = _owned(result.screens[src], app_package)
+        if _in_tab_bar(control, bar) or _in_bottom_bar(control, bar):
+            # A tab bar's item opens it over whichever page shows the bar: it is that item's ("More menu").
+            return f"{_label(control, screen.platform)} {kind}"
+        base = _overlay_base(result, app_package, fp, chrome)
+        if base is not None:
+            return f"{_page_title(result, app_package, base, chrome)} {kind}"
+    opened = _OPENS.fullmatch(_label(opener[1], screen.platform)) if opener is not None else None
+    if opened is not None and not _data_text(opened.group(1)):
+        return opened.group(1)[0].upper() + opened.group(1)[1:]
+    _lists, listed = _collections(screen, owned, screen.platform)
+    return _screen_title([e for e in owned if id(e) not in listed], chrome)
+
+
+def _own_title(result: CrawlResult, app_package: str, fp: str, chrome: Chrome) -> str:
+    """The title a screen gives itself, never read from its own lists' data (the first result's
+    author is no name for a search screen, the Feeds list's first row "Today" none for the Feeds
+    list): its navigation bar's title (:func:`_bar_title`), else its heading (:func:`heading_title`;
+    a Flutter one read off its semantics label, :func:`_flutter_heading`); '' when it has none. A
+    screen headed by the data of the list item that opened it ("AAPL", tapped on the AAPL row) is
+    named by its root id when it has one ("Asset"); a heading that only repeats a row's name (a
+    settings row's "Privacy", a feed's "Today") still names its screen."""
     screen = result.screens[fp]
     owned = _owned(screen, app_package)
     if _item_root(result, app_package, fp, chrome):
         return _root_title(owned, chrome)
+    bar = _bar_title(owned) if screen.platform == "ios" else ""
+    if bar:
+        return bar
     _lists, listed = _collections(screen, owned, screen.platform)
-    return _screen_title([e for e in owned if id(e) not in listed], chrome)
+    unlisted = [e for e in owned if id(e) not in listed]
+    return heading_title(unlisted, chrome) or (_flutter_heading(unlisted) if screen.toolkit == "flutter" else "")
+
+
+def _opener(result: CrawlResult, fp: str) -> Optional[Tuple[str, CrawlElement]]:
+    """(the screen, the control) of the first tap the crawl made from another screen into ``fp``."""
+    return next(((src, element) for src, element, dst in result.transitions if dst == fp and src != fp), None)
+
+
+def _overlay_base(result: CrawlResult, app_package: str, fp: str, chrome: Chrome) -> Optional[str]:
+    """The screen the untitled overlay ``fp`` is over: the screen that opened it, or, when that is
+    an untitled overlay itself (a menu that opened a sheet), the one under it — "Queue sheet", not
+    "Queue menu sheet". None when the climb comes back round to a screen it passed: untitled
+    overlays that open each other (a map's start sheet and the place details it opens, whose Close
+    leads back) are over no page of their own, and each is named as any untitled screen is."""
+    climbed = [fp]
+    opener = _opener(result, fp)
+    src = opener[0] if opener is not None else None
+    while src is not None and _untitled_overlay(result, app_package, src, chrome):
+        if src in climbed:
+            return None
+        climbed.append(src)
+        opener = _opener(result, src)
+        src = opener[0] if opener is not None else None
+    return src
+
+
+def _untitled_overlay(result: CrawlResult, app_package: str, fp: str, chrome: Chrome) -> bool:
+    """Whether ``fp`` is an overlay with no title of its own that some other screen opened: one
+    named after the screen under it (:func:`_overlay_base`)."""
+    return (
+        _opener(result, fp) is not None
+        and not _own_title(result, app_package, fp, chrome)
+        and bool(_overlay_kind(_owned(result.screens[fp], app_package)))
+    )
+
+
+def _bar_title(owned: Owned) -> str:
+    """The title of the iOS navigation bar on top (the last in the source): the bar's name, when
+    the bar shows it (a static text in it reads the same) — the name of a bar showing no title is
+    a view controller's, not the screen's (an article's bar is named "Feeds", after the list
+    beneath it) — or when it is the title a search gives its query ("Search: test", the search
+    field holding "test" -> "Search"). '' when there is none, or it reads as a value."""
+    bars = [e for e in owned if e.class_name == "NavigationBar" and e.resource_id.strip()]
+    if not bars:
+        return ""
+    bar = bars[-1]
+    name = bar.resource_id.strip()
+    shown = any(e.class_name == "StaticText" and e.text.strip() == name and _contains(bar, e) for e in owned)
+    query = re.fullmatch(r"(.+?):\s*(.+)", name)
+    if not shown and query is not None:
+        searched = {e.text.strip() for e in owned if e.class_name == "SearchField"}
+        name, shown = query.group(1).strip(), query.group(2).strip() in searched
+    return name if shown and not _data_text(name) else ""
+
+
+# A Flutter label that names nothing: a pager's place ("page 1 of 3.", "wonder 1 of 8.").
+_POSITION_LABEL = re.compile(r"\b\d+ of \d+\b")
+
+
+def _flutter_heading(owned: Sequence[CrawlElement]) -> str:
+    """A Flutter screen's heading — Flutter draws text with no ``text`` of its own, only a
+    semantics label (``content-desc``): the first short one-line label of a non-control element
+    ("Wonderous"), never a paragraph, a value, a pager's place or an adjustable control's value."""
+    from framework.crawler.classify import classify
+
+    for e in owned:
+        label = e.content_desc.strip()
+        if (
+            not e.clickable
+            and not e.text.strip()
+            and label
+            and "\n" not in label
+            and re.search(r"[A-Za-z]", label)
+            and classify(e)[0] in ("text", "generic")
+            and not _looks_verbose(label)
+            and not _data_text(label)
+            and not _POSITION_LABEL.search(label)
+            and not _is_universal_chrome(e)
+            and not shows_adjusted_value(e, list(owned))
+        ):
+            return label
+    return ""
+
+
+# A bottom sheet's container: Material's ``design_bottom_sheet`` (``bottomSheet``, ``bottom_sheet``).
+_BOTTOM_SHEET_ID = re.compile(r"bottom_?sheet", re.IGNORECASE)
+# The containers a pop-up menu or a picker lists its options in (a PopupWindow's ``ListView``, a
+# ``UIMenu``'s ``CollectionView``).
+_OPTION_LISTS = ("ListView", "RecyclerView", "Table", "CollectionView")
+# A control that names the screen it opens: "Open main menu" -> "Main menu".
+_OPENS = re.compile(r"open\s+(.+)", re.IGNORECASE)
+
+
+def _overlay_kind(owned: Sequence[CrawlElement]) -> str:
+    """What a screen with no heading is: a ``"sheet"`` when it sits in a bottom sheet (its
+    container's id, :data:`_BOTTOM_SHEET_ID`), a ``"menu"`` when it is only options — two or more
+    labelled controls in one list (:data:`_OPTION_LISTS`), one under another at one left edge (a
+    pop-up's or a picker's rows: Refresh, Configure home screen; EUR, USD, GBP), no field and no
+    labelled control outside that list — else ''."""
+    from framework.crawler.classify import classify
+
+    if any(_BOTTOM_SHEET_ID.search(e.resource_id) for e in owned):
+        return "sheet"
+    if any(classify(e)[0] == "input" for e in owned):
+        return ""
+    options = [e for e in owned if e.clickable and (e.text or e.content_desc).strip() and not _is_universal_chrome(e)]
+    lists = [e for e in owned if e.class_name.split(".")[-1].removeprefix("XCUIElementType") in _OPTION_LISTS]
+    listed = any(all(_contains(o, e) for e in options) for o in lists)
+    one_column = len({e.bounds[0] for e in options}) == 1 and len({e.bounds[1] for e in options}) == len(options)
+    return "menu" if len(options) >= 2 and listed and one_column else ""
 
 
 def _analyze(result: CrawlResult, app_package: str) -> ScreenAnalysis:
@@ -1351,51 +1501,64 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
         members[page.name] = group
         by_fp.update({fp: page for fp in group})
 
-    _choose_identities(pages, members, found_on, data)
+    _choose_identities(pages, members, found_on, data, result)
     return pages, by_fp
 
 
 def _choose_identities(
-    pages: List[PageDef], members: Dict[str, List[str]], found_on: Dict[int, Set[str]], data: Set[int]
+    pages: List[PageDef],
+    members: Dict[str, List[str]],
+    found_on: Dict[int, Set[str]],
+    data: Set[int],
+    result: CrawlResult,
 ) -> None:
     """Set each page's identity (and mark the elements every other page shows too).
 
     ``members``: each page's states; ``found_on``: the states each element was found on;
-    ``data``: the crawled elements that are a list's data items."""
+    ``data``: the crawled elements that are a list's data items; ``result``: the crawl, whose
+    recorded page sources an identity must find nothing in off its page."""
     # Identity: an element whose locator resolves on this page and on no other the crawl saw
     # (never shared chrome such as a logo or app bar, which is on screen before a tap too —
-    # asserting it passes even when the tap navigated nowhere). Chosen by LOCATOR, not label:
-    # a unique title located by a toolbar id every screen reuses is found on the next screen
-    # just as well. Its fallbacks that resolve elsewhere are dropped, so self-healing cannot
-    # bind it to a look-alike on another screen — the guarantee graph._non_advance_anchor
-    # gives a "the form did not advance" check. Prefer the page title; never rest on a
-    # positional/fragile locator, nor on one that also finds a hidden node (a covered screen
-    # under a sheet): the driver may return that one, and it is never displayed — selector_for
-    # scores such a locator below the assertion bar.
+    # asserting it passes even when the tap navigated nowhere). Proved by RESOLVING the locator
+    # in every other page's recorded page source (hidden nodes too: a navigation bar still in the
+    # tree under a sheet layered over its page counts), not only by comparing locator strings:
+    # ``//*[@name="Today" and @label="Today"]`` is no other page's locator, yet it finds the
+    # "Today" row of the Feeds list. Its fallbacks that resolve elsewhere are dropped, so
+    # self-healing cannot bind it to a look-alike on another screen — the guarantee
+    # graph._non_advance_anchor gives a "the form did not advance" check. Prefer the page title;
+    # never rest on a positional/fragile locator, nor on one that also finds a hidden node (a
+    # covered screen under a sheet): the driver may return that one, and it is never displayed —
+    # selector_for scores such a locator below the assertion bar.
+    for page in pages:  # what each element's page was found showing it (see _assert_call)
+        for el in page.elements:
+            el.states = set(found_on[id(el)])
     values = {p.name: {s.value for e in p.elements for s in [e.selector, *e.selector.fallbacks]} for p in pages}
+    snapshots = _snapshots(result)
     for page in pages:
         others = [values[p.name] for p in pages if p is not page]
         elsewhere: Set[str] = set().union(*others)
         for e in page.elements:
             e.everywhere = len(others) >= 2 and all(e.selector.value in other for other in others)
+        alone, held = _alone_on(page, members, result, elsewhere, snapshots), _held(page)
         # Never an error message: it is the bug, and the page must still be recognised once
         # the bug is fixed and the message is gone.
         # Nor one found by a value it shows (:func:`_located_by_value`), nor a list's data item
-        # (:func:`_data_items`: transaction t01 is gone once the account has newer ones). And it is
-        # on every state of the page: the "Frozen" badge proves the Card page only while the card
-        # is frozen.
+        # (:func:`_data_items`: transaction t01 is gone once the account has newer ones), nor a
+        # busy indicator (:func:`is_busy`: the spinner is gone once the page has loaded), nor an
+        # element tagged with an item's index (:func:`_indexed_tag`: ``newsResourceCard:2`` is
+        # another card once the feed changes). And it is on every state of the page: the "Frozen"
+        # badge proves the Card page only while the card is frozen.
         distinctive = [
             e
             for e in page.elements
             if e.label
             and e.assertable
             and not e.collection
-            and e.selector.value not in elsewhere
-            and e.selector.score >= _ASSERTABLE_SCORE
             and not is_generic_error(e.label)
             and not _located_by_value(e)
-            and not any(id(source) in data for source in e.sources)
+            and not any(id(source) in data or is_busy(source) or _indexed_tag(source) for source in e.sources)
             and found_on[id(e)] == set(members[page.name])
+            and _identity_selector(e.selector, _proves(e, alone, held)) is not None
         ]
         # The screen's own root first (``portfolio.root``), then its title; an empty state's content
         # (a "Welcome" panel, "No saved updates") last: it is gone once the account holds data, and
@@ -1403,9 +1566,93 @@ def _choose_identities(
         pool = sorted(distinctive, key=lambda e: _identity_rank(e, page))
         page.identity = pool[0].key if pool else None
         if pool:
-            crawled, pool[0].selector = pool[0].selector, _identity_selector(pool[0].selector, elsewhere)
+            crawled, chosen = pool[0].selector, _identity_selector(pool[0].selector, _proves(pool[0], alone, held))
+            assert chosen is not None  # it is in ``distinctive``
+            pool[0].selector = chosen
             if _sel_key(crawled) != _sel_key(pool[0].selector):  # a crawl step on it still finds it
                 page.aliases.setdefault(_sel_key(crawled), (pool[0].key, None))
+
+
+def _recorded_sources(screen: CrawlScreen) -> List[CrawlElement]:
+    """Everything a locator searches in one recorded page source: its elements and the nodes it
+    carries off screen (the page a sheet is layered over, its navigation bar still in the tree)."""
+    return [*screen.elements, *screen.hidden]
+
+
+def _snapshots(result: CrawlResult) -> Dict[str, List[List[CrawlElement]]]:
+    """Per screen, the elements of each scrolled or swiped snapshot the crawl recorded of it — but
+    never one that is another recorded screen (its fingerprint is that screen's): a pop-up the
+    crawl "scrolled" by dismissing it recorded the page beneath, which is not the pop-up's."""
+    recorded = {fp: {fp, _fingerprint(s.elements, ios=s.platform == "ios")} for fp, s in result.screens.items()}
+    out: Dict[str, List[List[CrawlElement]]] = {}
+    for fp, screen in result.screens.items():
+        others = set().union(*(keys for key, keys in recorded.items() if key != fp))
+        out[fp] = [
+            state.elements
+            for state in screen.extra_states
+            if _fingerprint(state.elements, ios=screen.platform == "ios") not in others
+        ]
+    return out
+
+
+def _alone_on(
+    page: PageDef,
+    members: Dict[str, List[str]],
+    result: CrawlResult,
+    elsewhere: Set[str],
+    snapshots: Dict[str, List[List[CrawlElement]]],
+) -> Callable[[Selector], bool]:
+    """Whether a locator proves ``page``: it is no other page's locator (``elsewhere``), and it
+    finds exactly one element on each of the page's own states and nothing in any other page's
+    recorded page sources (:func:`_recorded_sources`, and its scrolled and swiped ``snapshots``) —
+    which a locator the matcher cannot evaluate (a Flutter finder) is not held to."""
+    own = set(members[page.name])
+    mine = [(_recorded_sources(s), s.platform) for fp, s in result.screens.items() if fp in own]
+    # Another page's scrolled or swiped snapshots count too: the kit's wait scrolls to find an
+    # element, so a heading below another page's fold is found on that page all the same.
+    theirs = [
+        (elements, s.platform)
+        for fp, s in result.screens.items()
+        if fp not in own
+        for elements in [_recorded_sources(s), *snapshots[fp]]
+    ]
+
+    def alone(sel: Selector) -> bool:
+        if sel.score < _ASSERTABLE_SCORE or sel.value in elsewhere:
+            return False
+        here = [resolve(sel, elements, platform) for elements, platform in mine]
+        there = [resolve(sel, elements, platform) for elements, platform in theirs]
+        if any(hits is None for hits in here + there):
+            return True
+        return all(hits is not None and len(hits) == 1 for hits in here) and not any(there)
+
+    return alone
+
+
+def _held(page: PageDef) -> Set[str]:
+    """What the fields of ``page`` hold on its recorded states: a hint, or what the crawl typed
+    (the "test" a search was made for)."""
+    return {s.text.strip() for e in page.elements if e.role == "input" for s in e.sources if s.text.strip()}
+
+
+def _proves(e: ElementDef, alone: Callable[[Selector], bool], held: AbstractSet[str]) -> Callable[[Selector], bool]:
+    """Whether a tier of ``e``'s locator proves its page (``alone``) — never one built from what a
+    field holds: not the field's own hint or typed value (a search field's "Search" hint, the
+    query typed over it), nor another element that echoes what a field of the page holds
+    (``held``) inside its own words — the navigation bar a search titles "Search: test" reads
+    otherwise once the test types something else, or before it types at all."""
+    own = {s.text.strip() for s in e.sources if s.text.strip()} if e.role == "input" else set()
+    return lambda tier: (
+        not any(value in tier.value for value in own)
+        and not any(_echoes(tier.value, value) for value in held)
+        and alone(tier)
+    )
+
+
+def _echoes(words: str, value: str) -> bool:
+    """Whether ``words`` carry ``value`` as a whole word or phrase inside longer text ("Search:
+    test" carries "test"; "Search" itself does not echo a field whose hint is "Search")."""
+    return words != value and re.search(rf"(?<!\w){re.escape(value)}(?!\w)", words) is not None
 
 
 def _identity_rank(e: ElementDef, page: PageDef) -> int:
@@ -1418,32 +1665,59 @@ def _identity_rank(e: ElementDef, page: PageDef) -> int:
     return 1 if e.label == page.title else 2
 
 
-def _identity_selector(sel: Selector, elsewhere: Set[str]) -> Selector:
-    """An identity's locator: without the fallbacks that find something on another page, and —
-    when it is found by its text alone — by the fallback that pins that text to its id
-    (``//*[@resource-id="titleLabel" and @text="Episodes"]``): the same words on a control of
-    another page in another app state ("Episodes" on Home's button once a podcast is subscribed)
-    must not prove this page, so the bare text is no tier of it."""
-    kept = [f for f in sel.fallbacks if f.value not in elsewhere]
-    if sel.strategy is SelectorStrategy.TEXT:
+def _identity_selector(sel: Selector, alone: Callable[[Selector], bool]) -> Optional[Selector]:
+    """An identity's locator: the first of ``sel``'s tiers that proves its page alone (``alone``) —
+    the text pinned to its id (``//*[@resource-id="emptyViewTitle" and @text="Type a query to
+    search"]``) when the id is on another page too — with only the fallbacks that do as well, so
+    self-healing never lands on another page; None when no tier does. When the tier is found by
+    its text alone, the fallback that pins that text to its id leads (``//*[@resource-id=
+    "titleLabel" and @text="Episodes"]``): the same words on a control of another page in another
+    app state ("Episodes" on Home's button once a podcast is subscribed) must not prove this page,
+    so the bare text is no tier of it."""
+    every = [replace(sel, fallbacks=[]), *sel.fallbacks]
+    tiers = [t for t in every if alone(t)]
+    if not tiers:
+        return None
+    first, kept = tiers[0], tiers[1:]
+    if first.strategy is SelectorStrategy.TEXT:
         pinned = next(
-            (
-                f
-                for f in kept
-                if f.strategy is SelectorStrategy.XPATH and "@resource-id=" in f.value and f.score >= _ASSERTABLE_SCORE
-            ),
+            (f for f in kept if f.strategy is SelectorStrategy.XPATH and "@resource-id=" in f.value),
             None,
-        )
+        ) or _pinned_text(first, every, alone)
         if pinned is not None:
             rest = [f for f in kept if f is not pinned and f.strategy is not SelectorStrategy.TEXT]
             return replace(pinned, fallbacks=rest, description=sel.description)
-    return replace(sel, fallbacks=kept)
+    return replace(first, fallbacks=kept, description=sel.description)
+
+
+def _pinned_text(text: Selector, tiers: List[Selector], alone: Callable[[Selector], bool]) -> Optional[Selector]:
+    """The Android text tier ``text`` pinned to the resource id another of the element's tiers
+    finds it by (``//*[@resource-id="…:id/emptyViewTitle" and @text="Type a query to search"]``),
+    when that proves the page alone — the id alone is on another page too, and the bare text would
+    prove this page on any screen that shows the same words; None when the element has no such id."""
+    by_id = next((t for t in tiers if t.strategy is SelectorStrategy.ID and ":id/" in t.value), None)
+    if by_id is None:
+        return None
+    value = f"//*[@resource-id={_xpath_literal(by_id.value)} and @text={_xpath_literal(text.value)}]"
+    pinned = Selector(SelectorStrategy.XPATH, value, score=by_id.score, description=text.description)
+    return pinned if alone(pinned) else None
 
 
 # The name of an empty state — what a screen shows while it holds no data (``welcomeContainer``,
 # ``bookmarks:empty``, ``emptyView``, ``no_results``), read as words of the id's own last part
 # (:func:`_empty_state`): the ``welcome.`` of ``welcome.signIn`` names its screen, not a state of it.
 _EMPTY_STATE_NAME = re.compile(r"(?:^|_)(?:empty|welcome|zero_state|no_(?:results?|items?|data|content))(?:_|$)")
+
+
+# An id tagging an element with its item's index (``newsResourceCard:2``, ``topic_3``): the
+# element is the list's Nth item, whichever record that is when the test runs.
+_INDEXED_TAG = re.compile(r"[:_.\-]\d+$")
+
+
+def _indexed_tag(e: CrawlElement) -> bool:
+    """Whether ``e``'s id is an item's index (:data:`_INDEXED_TAG`) — never an Android framework
+    id's own number (``android:id/text1``), which follows no separator."""
+    return bool(_INDEXED_TAG.search(e.resource_id.strip().split("/")[-1]))
 
 
 def _empty_state(o: CrawlElement) -> bool:
@@ -1668,6 +1942,32 @@ def _unbuilt(missing: str, unproven: Optional[PageDef], entry: PageDef, unsure: 
     return "Nothing it reaches is stable enough to check, so it would pass without testing anything."
 
 
+def _ends_unchecked(calls: List[Call], unchecked: str) -> bool:
+    """Whether a case's last steps go unverified because a check it makes after them could not
+    be made (``unchecked``): actions follow the last check made."""
+    return bool(unchecked) and len(_through_last_check(calls)) < len(calls)
+
+
+def _prove_end(calls: List[Call], unchecked: str, current: PageDef) -> bool:
+    """Prove where a case's last steps lead when the check it makes after them could not be made
+    (:func:`_ends_unchecked`) but the page they lead to has an identity: its identity check is
+    appended to ``calls``. Whether it was."""
+    if not _ends_unchecked(calls, unchecked) or current.identity is None:
+        return False
+    calls.append(Call(current.name, "is_displayed"))
+    return True
+
+
+def _unchecked_end(check: str) -> str:
+    """Why a flow case was not built though its first steps could be: the check it ends on
+    (``check``) is on no page, or proves nothing there, so nothing proves where its last steps
+    lead — cut to the steps before them, it would be another, shorter test under this one's name."""
+    return (
+        f"Its last check, '{check}', is nothing a page can check (it is on no screen the crawl mapped as a page, "
+        "or it shows there only now and then), so nothing proves where its last steps lead."
+    )
+
+
 def _pages_by_locator(pages: List[PageDef]) -> Dict[Tuple[str, str], List[PageDef]]:
     """Per crawl locator (:func:`_sel_key`): the pages that locate it (:meth:`PageDef.locate`)."""
     on_pages: Dict[Tuple[str, str], List[PageDef]] = {}
@@ -1726,16 +2026,18 @@ def _flow_scenarios(
         last_asserted: Optional[PageDef] = None
         acted = entry  # the page the last tap/entry happened on
         proven: Optional[PageDef] = entry  # the page a check proved on screen since the last move
+        produced: Optional[PageDef] = None  # the page the last tap or entry acted on and stayed on
         calls: List[Call] = []
         ok, asserted = True, False
         missing, unproven, unsure = "", None, ""
+        unchecked = ""  # a check of the case no page call could make since the last one made
         for step in case.steps:
             if step.action is ActionType.LAUNCH:
-                current, history, proven = entry, [], entry
+                current, history, proven, produced = entry, [], entry, None
                 continue
             if step.action is ActionType.BACK:
                 calls.append(Call(current.name, "back"))
-                current, proven = (history.pop() if history else entry), None
+                current, proven, produced = (history.pop() if history else entry), None, None
                 continue
             if step.assertion is AssertionType.APP_RUNNING:
                 # About the screen that was acted on (a form that got too-long input), not
@@ -1750,6 +2052,7 @@ def _flow_scenarios(
                 if step.action in (ActionType.TAP, ActionType.TYPE):
                     ok, missing = False, step.selector.description or step.selector.value
                     break
+                unchecked = step.selector.description or step.selector.value
                 continue
             page = current if current in candidates else candidates[0]
             found = page.locate(_sel_key(step.selector))
@@ -1765,28 +2068,33 @@ def _flow_scenarios(
             if step.action is ActionType.TAP:
                 tap, current = _tap_call(page, el, index, by_name, defect_taps or {})
                 calls.append(tap)
+                produced = page if current is page else None
                 if current is not page:
                     history.append(page)
                     proven = None
             elif step.action is ActionType.TYPE:
                 calls.append(Call(page.name, "enter", el.key, step.text or ""))
-                current = page
+                current = produced = page
             elif step.action is ActionType.ASSERT:
-                call = _assert_call(page, el, step)
+                call = _assert_call(page, el, step, produced is page)
                 if call is None:
+                    unchecked = step.selector.description or step.selector.value
                     continue
                 checks = _on_proven_page(page, proven, call)
                 if checks is None:
                     ok, unproven = False, page
                     break
-                asserted = True
+                asserted, unchecked = True, ""
                 current = last_asserted = proven = page
                 calls.extend(checks)
         if ok and not asserted and current.identity is None:
             unproven = current  # its one check was data (no locator): what could prove the page
-        if not ok or not asserted:
+        proved_end = ok and _prove_end(calls, unchecked, current)
+        asserted, last_asserted = asserted or proved_end, current if proved_end else last_asserted
+        ends_unchecked = ok and asserted and _ends_unchecked(calls, unchecked)
+        if not ok or not asserted or ends_unchecked:
             if skipped is not None:
-                reason = _unbuilt(missing, unproven, entry, unsure)
+                reason = _unchecked_end(unchecked) if ends_unchecked else _unbuilt(missing, unproven, entry, unsure)
                 group = (unproven or current).name
                 skipped.append(
                     Scenario(snake(case.name) or "scenario", _sentence(case.description or case.name), [], group)
@@ -1868,8 +2176,14 @@ def _on_proven_page(page: PageDef, proven: Optional[PageDef], call: Call) -> Opt
     return [Call(page.name, "is_displayed"), call]
 
 
-def _assert_call(page: PageDef, el: ElementDef, step: Step) -> Optional[Call]:
+def _assert_call(page: PageDef, el: ElementDef, step: Step, produced: bool = False) -> Optional[Call]:
     """An ASSERT step as the page call that checks it — None when it cannot be checked soundly.
+
+    An element only some of the page's states show (``el.states``) is checked only when the test
+    put the page in its state itself (``produced``: its last tap was on this page and stayed on
+    it — a segment picked, a form submitted). Otherwise the state is whatever the app holds when
+    the test arrives (an onboarding passed, a search made before), and the page's identity is what
+    proves it.
 
     A step whose locator the graph stripped of fallbacks (the non-advance / back anchor: unique
     to its screen) claims "THIS screen is on display". The page element's self-healing chain
@@ -1878,9 +2192,13 @@ def _assert_call(page: PageDef, el: ElementDef, step: Step) -> Optional[Call]:
     or not at all."""
     if not el.assertable:
         return None  # another screen shows it just the same: it proves nothing here
-    if el.transient and step.assertion in (None, AssertionType.VISIBLE):
-        # An empty state proves the page only while it holds no data: the page's identity proves it always.
+    state_bound = bool(el.states) and not produced and not set(page.states) <= el.states
+    if (el.transient or state_bound) and step.assertion in (None, AssertionType.VISIBLE):
+        # An empty state proves the page only while it holds no data, a state's own element only in
+        # that state: the page's identity proves it always.
         return Call(page.name, "is_displayed") if page.identity is not None else None
+    if state_bound:
+        return None  # its value, or its absence, holds in some of the page's states only
     if el.collection:
         # A list's item proves the list shows items; its value, or its absence, is data.
         return Call(page.name, "has", el.key) if step.assertion in (None, AssertionType.VISIBLE) else None

@@ -34,17 +34,10 @@ def test_titleless_screen_is_named_from_its_fingerprint_not_its_index():
     # screen renumbered every later one and churned diff-aware CHANGES.md. The name is now a
     # pure function of the screen's own fingerprint — so it can't shift when another screen is
     # inserted, because `index` no longer appears in it.
-    weak = _el("0")  # fragile numeric, no title
-    strong = CrawlElement(
-        resource_id="",
-        text="Freeze card",
-        content_desc="card.freezeToggle",
-        class_name="android.widget.Button",
-        clickable=True,
-        bounds=(0, 20, 10, 30),
-    )
+    weak = _el("0")  # fragile numeric, no title — and a value names no screen
+    icon = _el("", rid="com.x:id/icon")  # an id no one is shown names none either
     model = build_test_model(
-        CrawlResult(screens={"deadbeefcafe": _screen("deadbeefcafe", weak, strong)}, transitions=[]),
+        CrawlResult(screens={"deadbeefcafe": _screen("deadbeefcafe", weak, icon)}, transitions=[]),
         "com.x",
     )
     entry = _case(model, "screen_deadbeef")  # first 8 of the fingerprint
@@ -108,8 +101,8 @@ def test_state_case_skips_fragile_numeric_text_assertions():
     )
     result = CrawlResult(screens={"home": _screen("home", weak, strong)}, transitions=[])
     model = build_test_model(result, "com.example.app")
-    # A titleless screen is named from its fingerprint (stable across insertions), not its index.
-    entry = _case(model, "screen_home")
+    # The "0" names no screen either: the screen is named by its stable control.
+    entry = _case(model, "freeze_card_screen")
     assert entry is not None
     asserted = " ".join(s.selector.value for s in entry.steps if s.selector)
     assert "card.freezeToggle" in asserted  # the stable control is checked
