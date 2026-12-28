@@ -11,9 +11,9 @@ import hashlib
 import re
 import xml.etree.ElementTree as ET
 from collections import Counter
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
-from framework.crawler.models import CrawlElement, CrawlScreen
+from framework.crawler.models import RELATIVE_TIME, CrawlElement, CrawlScreen
 
 _BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 
@@ -251,17 +251,53 @@ def _parse_ios(root: ET.Element) -> Tuple[List[CrawlElement], List[CrawlElement]
     return elements, hidden
 
 
-def _fp_token(e: CrawlElement) -> str:
-    # content-desc often carries volatile per-row data ("Post by Alice, 3 likes")
-    # that makes identical feed rows look like distinct screens and defeats dedup —
-    # an endless feed then reads as endless screens. So use content-desc only when
-    # there's no resource-id to key on (Compose / iOS), and blank digits either way
-    # so counts/prices ("3 likes", "$4.99") don't fork one screen into many.
-    desc = re.sub(r"\d+", "", e.content_desc) if not e.resource_id else ""
+def _stable_text(text: str) -> str:
+    """``text`` without what changes while the screen stays the same: digits (counts, prices,
+    "3 likes") and a time relative to now ("Updated Just Now" / "Updated 11 minutes ago")."""
+    return re.sub(r"\d+", "", RELATIVE_TIME.sub("<time>", text))
+
+
+def _ios_key(e: CrawlElement, in_tab_bar: bool) -> str:
+    """What names an iOS element in the fingerprint: its accessibility identifier when it reports
+    one, else its label (digits and relative times blanked).
+
+    XCUITest's ``name`` (``resource_id``) is the identifier when the app sets one, else a copy of
+    the label. Keyed by the identifier, an element keeps its key while its label follows state,
+    data or the clock: "Show PIN" / "Hide PIN", "Play" / "Pause", "Good morning, Alex", a balance,
+    a list row's payee. The exception is a tab bar's button: SwiftUI reports a tab item's name as
+    its label ("Home") until the app is relaunched and as its identifier ("tabBar.home") after, so
+    keyed by its name every root became a new screen after a restart. Its label reads the same
+    either way."""
+    label, ident = e.content_desc.strip(), e.resource_id.strip()
+    if ident and ident != label and not in_tab_bar:
+        return ident
+    return _stable_text(label or ident)
+
+
+def _tab_bar_items(elements: List[CrawlElement]) -> Set[int]:
+    """The indices of the elements inside an XCUIElementTypeTabBar (its buttons, their images).
+    Parents precede their children in ``elements``, so one pass in order sees every ancestor."""
+    inside: Set[int] = set()
+    for i, e in enumerate(elements):
+        parent = e.parent
+        if 0 <= parent < i and (elements[parent].class_name == "TabBar" or parent in inside):
+            inside.add(i)
+    return inside
+
+
+def _fp_token(e: CrawlElement, ios: bool = False, in_tab_bar: bool = False) -> str:
+    # iOS: see _ios_key. Android: content-desc often carries volatile per-row data ("Post by
+    # Alice, 3 likes") that makes identical feed rows look like distinct screens and defeats
+    # dedup — an endless feed then reads as endless screens. So use content-desc only when
+    # there's no resource-id to key on (Compose), and blank digits and relative times so
+    # counts/prices ("3 likes", "$4.99") and the clock don't fork one screen into many.
+    if ios:  # Android's shape, so a screen keyed as it was before keeps its fingerprint
+        return f"{e.class_name}:{_ios_key(e, in_tab_bar)}::{int(e.clickable)}"
+    desc = _stable_text(e.content_desc) if not e.resource_id else ""
     return f"{e.class_name}:{e.resource_id}:{desc}:{int(e.clickable)}"
 
 
-def _fingerprint(elements: List[CrawlElement]) -> str:
+def _fingerprint(elements: List[CrawlElement], ios: bool = False) -> str:
     # Structural signature, ignoring volatile text so the same screen with
     # different data matches.
     #
@@ -274,7 +310,8 @@ def _fingerprint(elements: List[CrawlElement]) -> str:
     # login and a 2-button OTP screen are told apart only by that count — so a lone
     # control stays distinct while any repeated run collapses. Growth-to-load is
     # detected separately via _content_count, so clamping here doesn't blind that.
-    counts = Counter(_fp_token(e) for e in elements)
+    tab_bar = _tab_bar_items(elements) if ios else set()
+    counts = Counter(_fp_token(e, ios, i in tab_bar) for i, e in enumerate(elements))
     sig = "|".join(f"{tok}#{min(n, 2)}" for tok, n in sorted(counts.items()))
     return hashlib.md5(sig.encode()).hexdigest() if elements else ""
 
@@ -306,7 +343,7 @@ def parse_screen(xml: str) -> CrawlScreen:
         toolkit = "native"
 
     return CrawlScreen(
-        fingerprint=_fingerprint(elements),
+        fingerprint=_fingerprint(elements, ios=is_ios),
         elements=elements,
         platform="ios" if is_ios else "android",
         toolkit=toolkit,

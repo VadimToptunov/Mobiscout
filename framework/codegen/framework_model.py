@@ -24,12 +24,14 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from framework.codegen.emitters._naming import pascal, snake
 from framework.codegen.ir import ActionType, AssertionType, Platform, Selector, Step, TestCase, TestModel
-from framework.crawler.models import CrawlElement, CrawlResult, is_generic_error
+from framework.crawler.models import CrawlElement, CrawlResult, is_generic_error, is_relative_time
+from framework.crawler.screen_union import ScreenAnalysis, analyze
 from framework.crawler.to_codegen import (
     _ASSERTABLE_SCORE,
     Chrome,
     _assertable,
     _chrome,
+    _contains,
     _is_build_badge,
     _is_universal_chrome,
     _looks_like_data,
@@ -284,24 +286,35 @@ def _page_stem(index: int, owned: List[CrawlElement], chrome: Chrome = frozenset
     return f"Screen{index}", f"Screen {index}"
 
 
-def _page_names(result: CrawlResult, app_package: str, chrome: Chrome) -> Dict[str, Tuple[str, str, str]]:
+def _page_names(
+    result: CrawlResult, app_package: str, chrome: Chrome, analysis: Optional[ScreenAnalysis] = None
+) -> Dict[str, Tuple[str, str, str]]:
     """Per screen: (class stem, title, name). The stem is unique — two screens titled the same
     are AccountPage / Account5Page, the number being the second one's place in the crawl,
     re-checked since a numbered stem can itself be taken ("Step 3", "Step", "Step" -> Step3,
     Step, Step4); the name is the title numbered the same way ("Account 5"), which the
-    reports use, so a screen reads the same in them as in its page class."""
+    reports use, so a screen reads the same in them as in its page class. States of one logical
+    screen (:func:`screen_union.analyze`: a segment picked, a toggle flipped) are one page, named
+    after the first of them the crawl recorded. The reports list each state apart (their graph and
+    coverage are per state), so the others are named as states of that page: "Markets (state 2)"."""
+    analysis = analysis or analyze(result, app_package)
+    order = list(result.screens)
     names: Dict[str, Tuple[str, str, str]] = {}
     stems: List[str] = []
-    for i, (fp, screen) in enumerate(result.screens.items(), 1):
-        stem, title = _page_stem(i, _owned(screen, app_package), chrome)
+    for group in analysis.groups:
+        head = group.members[0]
+        i = order.index(head) + 1
+        stem, title = _page_stem(i, _owned(result.screens[head], app_package), chrome)
         if stem in _RESERVED_STEMS:  # a screen titled "Base" must not shadow BasePage
             stem = f"{stem}Screen"
         candidate, n = stem, i
         while candidate in stems:
             candidate, n = f"{stem}{n}", n + 1
         stems.append(candidate)
-        names[fp] = (candidate, title, title if candidate == stem else f"{title} {candidate[len(stem):]}")
-    return names
+        name = title if candidate == stem else f"{title} {candidate[len(stem):]}"
+        names.update({fp: (candidate, title, name) for fp in group.members[:1]})
+        names.update({fp: (candidate, title, f"{name} (state {k})") for k, fp in enumerate(group.members[1:], 2)})
+    return {fp: names[fp] for fp in order}
 
 
 def screen_names(result: CrawlResult, app_package: str) -> Dict[str, str]:
@@ -312,60 +325,118 @@ def screen_names(result: CrawlResult, app_package: str) -> Dict[str, str]:
     }
 
 
+def _located_by_value(el: ElementDef) -> bool:
+    """Whether an element is found by a value it shows: a time relative to now ("Updated Just
+    Now", which reads "Updated 11 minutes ago" on the next run), or a count or an amount that is
+    its whole locator (a badge's "3"). Such a locator proves no page. A keypad key located by its
+    id and its "5" is found by its name."""
+    return is_relative_time(el.label) or (el.selector.value == el.label and _looks_like_data(el.label))
+
+
+def _data_items(owned: List[CrawlElement]) -> Set[int]:
+    """The ``id()`` of every element that is a list's data item or inside one: a row (another
+    element of its class spans the same columns at the same height, above or below it) that shows
+    a value — an amount, a date, a count, a time (a text with a digit that :func:`_looks_like_data`,
+    or a relative time). A transaction, a holding, a feed item: the next run lists others, so none
+    proves its page. A menu's rows show names ("Downloads", "Settings"), and still can."""
+
+    def value(e: CrawlElement) -> bool:
+        return any(
+            (text := t.strip())
+            and (is_relative_time(text) or (_looks_like_data(text) and any(c.isdigit() for c in text)))
+            for t in (e.text, e.content_desc)
+        )
+
+    rows = [
+        e
+        for e in owned
+        if any(
+            o is not e
+            and o.class_name == e.class_name
+            and (o.bounds[0], o.bounds[2]) == (e.bounds[0], e.bounds[2])
+            and o.bounds[3] - o.bounds[1] == e.bounds[3] - e.bounds[1]
+            and o.bounds[1] != e.bounds[1]
+            for o in owned
+        )
+    ]
+    data = [r for r in rows if value(r) or any(_contains(r, e) and value(e) for e in owned)]
+    return {id(e) for e in owned if any(e is r or _contains(r, e) for r in data)}
+
+
 def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], Dict[str, PageDef]]:
-    """One PageDef per screen with locatable elements, plus a fingerprint -> page map."""
+    """One PageDef per logical screen with locatable elements, plus a fingerprint -> page map. The
+    states of one screen (:func:`screen_union.analyze`) make one page holding the locators of all
+    of them: Markets on Watchlist and on Stocks is MarketsPage, with both lists' rows."""
     pages: List[PageDef] = []
     by_fp: Dict[str, PageDef] = {}
     chrome = _chrome(result, app_package)  # what most screens share names none of them
-    names = _page_names(result, app_package, chrome)
+    # Grouped with analyze's own chrome (read in a fixed order), so the pages do not depend on
+    # the order the crawl met its screens in, and are the groups its tests pin.
+    analysis = analyze(result, app_package)
+    names = _page_names(result, app_package, chrome, analysis)
     persistent = persistent_chrome(result, app_package, chrome)
-    for fp, screen in result.screens.items():
-        owned = _owned(screen, app_package)
-        assertable = _assertable(owned, chrome)
+    # Per page: the states each of its elements was found on, so its identity is one every state shows.
+    found_on: Dict[int, Set[str]] = {}
+    members: Dict[str, List[str]] = {}
+    data: Set[int] = set()  # the crawled elements that are a list's data items (:func:`_data_items`)
+    for group in analysis.groups:
         elements: List[ElementDef] = []
         by_locator: Dict[Tuple[str, str], ElementDef] = {}
         taken: Set[str] = set()
-        for e in owned:
-            sel = selector_for(e, owned, screen.platform)
-            if sel is None:
-                continue
-            # A build badge is decoration, not a control: no tap method of its own unless a
-            # recorded tap on it opens a page (its ``navigates_to`` still renders one).
-            role = "text" if _is_build_badge(e) else _role(e)
-            # A check proves only what its locator finds alone and finds on no chrome.
-            proved = proven(sel, e, owned, screen.platform, persistent) if assertable(e) else None
-            checks = proved is not None
-            sel = proved if proved is not None else sel
-            same = by_locator.get(_sel_key(sel))
-            if same is not None:
-                # One locator is one element of the page, whatever else it found (a wrapper and
-                # its label, a heading and its nav bar): a second name for it is noise.
-                same.role = "tap" if "tap" in (same.role, role) else same.role
-                same.assertable = same.assertable and checks
-                same.sources.append(e)
-                continue
-            # Two elements sharing a label (a header and the button under it) must BOTH stay
-            # drivable — dropping one silently deletes every step that targets it. Unique in
-            # the PascalCase the JVM/JS/C# methods use too: "tier_2" and "tier2" are both Tier2.
-            base, label = _element_key(e, screen.platform, owned), _label(e, screen.platform, owned)
-            scope = ios_scope(e, owned) if sel.value.endswith(f"]//XCUIElementType{e.class_name}") else None
-            if scope is not None:  # located through its Toggle (an inner switch): named after it too
-                base = f"{_element_key(scope, 'ios', owned)}_{snake(e.class_name)}"
-                label = f"{_label(scope, 'ios', owned)} {e.class_name.lower()}"
-            key, n = base, 2
-            while pascal(key) in taken:
-                key, n = f"{base}_{n}", n + 1
-            taken.add(pascal(key))
-            elements.append(ElementDef(key=key, selector=sel, role=role, label=label, assertable=checks, sources=[e]))
-            by_locator[_sel_key(sel)] = elements[-1]
+        for fp in group.members:
+            screen = result.screens[fp]
+            owned = _owned(screen, app_package)
+            assertable = _assertable(owned, chrome)
+            data |= _data_items(owned)
+            for e in owned:
+                sel = selector_for(e, owned, screen.platform)
+                if sel is None:
+                    continue
+                # A build badge is decoration, not a control: no tap method of its own unless a
+                # recorded tap on it opens a page (its ``navigates_to`` still renders one).
+                role = "text" if _is_build_badge(e) else _role(e)
+                # A check proves only what its locator finds alone and finds on no chrome.
+                proved = proven(sel, e, owned, screen.platform, persistent) if assertable(e) else None
+                checks = proved is not None
+                sel = proved if proved is not None else sel
+                same = by_locator.get(_sel_key(sel))
+                if same is not None:
+                    # One locator is one element of the page, whatever else it found (a wrapper and
+                    # its label, a heading and its nav bar, the same control in another state): a
+                    # second name for it is noise.
+                    same.role = "tap" if "tap" in (same.role, role) else same.role
+                    same.assertable = same.assertable and checks
+                    same.sources.append(e)
+                    found_on[id(same)].add(fp)
+                    continue
+                # Two elements sharing a label (a header and the button under it) must BOTH stay
+                # drivable — dropping one silently deletes every step that targets it. Unique in
+                # the PascalCase the JVM/JS/C# methods use too: "tier_2" and "tier2" are both Tier2.
+                base, label = _element_key(e, screen.platform, owned), _label(e, screen.platform, owned)
+                scope = ios_scope(e, owned) if sel.value.endswith(f"]//XCUIElementType{e.class_name}") else None
+                if scope is not None:  # located through its Toggle (an inner switch): named after it too
+                    base = f"{_element_key(scope, 'ios', owned)}_{snake(e.class_name)}"
+                    label = f"{_label(scope, 'ios', owned)} {e.class_name.lower()}"
+                key, n = base, 2
+                while pascal(key) in taken:
+                    key, n = f"{base}_{n}", n + 1
+                taken.add(pascal(key))
+                elements.append(
+                    ElementDef(key=key, selector=sel, role=role, label=label, assertable=checks, sources=[e])
+                )
+                by_locator[_sel_key(sel)] = elements[-1]
+                found_on[id(elements[-1])] = {fp}
         if not elements:
             continue
-        stem, title, _name = names[fp]
+        head = group.members[0]
+        owned = _owned(result.screens[head], app_package)
+        stem, title, _name = names[head]
         root = _screen_root(owned, chrome)
         root_id = root.resource_id if root is not None and _root_title(owned, chrome) else ""
-        page = PageDef(name=stem, title=title, elements=elements, fingerprint=fp, root_id=root_id)
+        page = PageDef(name=stem, title=title, elements=elements, fingerprint=head, root_id=root_id)
         pages.append(page)
-        by_fp[fp] = page
+        members[page.name] = group.members
+        by_fp.update({fp: page for fp in group.members})
 
     # Identity: an element whose locator resolves on this page and on no other the crawl saw
     # (never shared chrome such as a logo or app bar, which is on screen before a tap too —
@@ -382,6 +453,10 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
         elsewhere: Set[str] = set().union(*(values[p.name] for p in pages if p is not page))
         # Never an error message: it is the bug, and the page must still be recognised once
         # the bug is fixed and the message is gone.
+        # Nor one found by a value it shows (:func:`_located_by_value`), nor a list's data item
+        # (:func:`_data_items`: transaction t01 is gone once the account has newer ones). And it is
+        # on every state of the page: the "Frozen" badge proves the Card page only while the card
+        # is frozen.
         distinctive = [
             e
             for e in page.elements
@@ -390,6 +465,9 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
             and e.selector.value not in elsewhere
             and e.selector.score >= _ASSERTABLE_SCORE
             and not is_generic_error(e.label)
+            and not _located_by_value(e)
+            and not any(id(source) in data for source in e.sources)
+            and found_on[id(e)] == set(members[page.name])
         ]
         titled = [e for e in distinctive if e.label == page.title]
         pool = titled or distinctive

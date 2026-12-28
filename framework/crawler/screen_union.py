@@ -7,28 +7,57 @@ layout similarity. Two states that look alike can be one screen in two states or
 flow sharing the same chrome, and nothing in their layout tells which. A false split is what every
 screen got before grouping existed; a false merge loses a page object and its tests.
 
-What the crawl records as the same screen today is a fingerprint's ``extra_states``: what a
-scroll revealed on it, and the form showing its error after a rejected submit that kept the
-fingerprint. Every edge between two fingerprints can change the screen: a ``tap`` may navigate, a
-``gate`` does, and a ``probe`` is a submit that either shows the error or wrongly advances (that is
-the validation bug it exists to find). So every fingerprint is its own logical screen, holding its
-extra states. Two fingerprints under one root tag joined by an edge are reported as kept apart.
+What the crawl records as the same screen:
 
-Pure: it reads a :class:`CrawlResult` and returns a :class:`ScreenAnalysis`. Nothing consumes it
-yet; page objects and the IR become group-aware in later slices.
+* a fingerprint's ``extra_states``: what a scroll revealed on it, and the form showing its error
+  after a rejected submit that kept the fingerprint;
+* two fingerprints the crawl flipped between **in place, both ways** — a segment picked and the
+  first one picked again, a toggle switched on and off — on one screen (one root tag, or one
+  title when neither has a root of its own): each tap was on a control of the screen's own that
+  is still there, at the same place, on the state it led to, and both states offer the same
+  controls bar their list rows. A tab bar item is chrome, not the screen's own; a wizard's Next
+  leads to a step with other fields;
+* two fingerprints the crawl tapped from one to the other and back (on anything, the tab bar
+  included) whose own content is the same, text and place alike, bar its values — Stocks read
+  before and after a tap on its own tab, its prices moved;
+* two fingerprints opened by a tap on the same control whose own content, text and place alike,
+  is one within the other — the search screen opened from three tabs, each highlighting its own
+  tab, one with a filter chip for the tab it came from.
+
+Places are compared give or take a layout's jitter (``_JITTER``): a relayout moves a toggle a point.
+
+Every other edge between two fingerprints can change the screen: a ``tap`` may navigate, a
+``gate`` does, and a ``probe`` is a submit that either shows the error or wrongly advances (that is
+the validation bug it exists to find). Two fingerprints under one root tag joined by such an edge
+are reported as kept apart; two joined are reported as joined, with the evidence.
+
+Pure: it reads a :class:`CrawlResult` and returns a :class:`ScreenAnalysis`. Page objects
+(``framework_model``) hold one page per group; the IR and the graph are still per fingerprint.
 """
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Set, Tuple
 
-from framework.crawler.models import CrawlResult, CrawlScreen
-from framework.crawler.to_codegen import Chrome, _chrome, _owned, _root_title, _screen_root
+from framework.crawler.models import CrawlElement, CrawlResult, CrawlScreen
+from framework.crawler.to_codegen import (
+    Chrome,
+    _assertable,
+    _chrome,
+    _looks_like_data,
+    _owned,
+    _root_title,
+    _screen_root,
+    _screen_title,
+    _shape,
+)
 
 # One recorded state of a screen: (fingerprint, snapshot index). Index 0 is
 # ``CrawlScreen.elements``; 1.. are its ``extra_states`` in capture order.
 StateRef = Tuple[str, int]
+Bounds = Tuple[int, int, int, int]
 
 
 @dataclass
@@ -47,7 +76,7 @@ class ScreenAnalysis:
 
     group_of: Dict[str, int]  # fingerprint -> index into groups
     groups: List[Group]  # ordered by first-seen member, so groups[0] holds the entry
-    report: List[str]  # states that look like one screen but were kept apart, in plain words
+    report: List[str]  # states joined, and states that look like one screen but were kept apart, in plain words
 
 
 def _anchor(screen: CrawlScreen, app_package: str, chrome: Chrome) -> Optional[str]:
@@ -57,9 +86,149 @@ def _anchor(screen: CrawlScreen, app_package: str, chrome: Chrome) -> Optional[s
     return root.resource_id if root is not None and _root_title(owned, chrome) else None
 
 
+def _own_elements(screen: CrawlScreen, app_package: str, chrome: Chrome) -> List[CrawlElement]:
+    """The screen's own elements: no chrome, no tab bar, nothing of the screen beneath. An id
+    that is chrome is chrome on every element carrying it — the tab labels of a bottom bar, the
+    one selected tab's label included, which reads as text rather than as a control."""
+    owned = _owned(screen, app_package)
+    assertable = _assertable(owned, chrome)
+    return [e for e in owned if assertable(e) and ("id", e.resource_id) not in chrome]
+
+
+def _is_row(e: CrawlElement, controls: List[CrawlElement]) -> bool:
+    """Whether a control is a list row: another control of its class spans the same columns at the
+    same height (a watchlist's assets, a feed's cells). A segmented control's segments sit side by
+    side, and a form's fields are told apart by their ids."""
+    x1, y1, x2, y2 = e.bounds
+    return any(
+        o is not e
+        and o.class_name == e.class_name
+        and (o.bounds[0], o.bounds[2]) == (x1, x2)
+        and o.bounds[3] - o.bounds[1] == y2 - y1
+        for o in controls
+    )
+
+
+def _controls(own: List[CrawlElement]) -> Tuple[frozenset, List[Tuple[str, Bounds]]]:
+    """The screen's own controls, bar its list rows: the ids of those with one, and the class and
+    place of each with no id of its own (XCUITest's name is then its label, which a toggle changes),
+    sorted. Compare two with :func:`_same_controls`."""
+    controls = [e for e in own if e.clickable]
+    ids = _shape(controls)
+    kept = [e for e in controls if not _is_row(e, controls)]
+    return (
+        frozenset(e.resource_id for e in kept if e.resource_id in ids),
+        sorted((e.class_name, e.bounds) for e in kept if e.resource_id not in ids),
+    )
+
+
+def _same_controls(
+    a: Tuple[frozenset, List[Tuple[str, Bounds]]], b: Tuple[frozenset, List[Tuple[str, Bounds]]]
+) -> bool:
+    """Whether two :func:`_controls` are the same controls: the same ids, and the unnamed ones of
+    the same classes at the same places, give or take a layout's jitter (:func:`_near`)."""
+    (ids_a, placed_a), (ids_b, placed_b) = a, b
+    return (
+        ids_a == ids_b
+        and len(placed_a) == len(placed_b)
+        and all(ca == cb and _near(ba, bb) for (ca, ba), (cb, bb) in zip(placed_a, placed_b))
+    )
+
+
+# How far two bounds may differ and still be one place: a relayout moves a toolbar button by a
+# point (NetNewsWire's Today filter toggle sat at y=65 and, flipped, at y=66).
+_JITTER = 4
+
+
+def _near(a: Bounds, b: Bounds) -> bool:
+    """Whether two bounds are one place, give or take :data:`_JITTER` on every edge."""
+    return all(abs(x - y) <= _JITTER for x, y in zip(a, b))
+
+
+def _content(own: List[CrawlElement]) -> tuple:
+    """Everything the screen shows of its own, text and place: what a user tells it apart by."""
+    return tuple(sorted((e.class_name, e.resource_id, e.text, e.content_desc, e.bounds) for e in own))
+
+
+def _named_content(own: List[CrawlElement]) -> tuple:
+    """:func:`_content` with every value blanked (a price, a change, a count, a time:
+    ``to_codegen._looks_like_data``): what the screen names, and where, whatever its data reads."""
+
+    def named(text: str) -> str:
+        return "<value>" if text.strip() and _looks_like_data(text) else text
+
+    return tuple(sorted((e.class_name, e.resource_id, named(e.text), named(e.content_desc), e.bounds) for e in own))
+
+
+def _within(small: tuple, large: tuple) -> bool:
+    """Whether every element of ``small`` (a :func:`_content`) is in ``large`` as well."""
+    return not Counter(small) - Counter(large)
+
+
+def _in_place(element: CrawlElement, src: List[CrawlElement], dst: CrawlScreen) -> bool:
+    """Whether a tap on ``element`` changed the screen in place: it is a control of the screen's
+    own (``src``), and the state it led to has a control of its class at its place (:func:`_near`)."""
+    tapped = (element.class_name, element.resource_id, element.content_desc)
+    return any(
+        (e.class_name, e.resource_id, e.content_desc) == tapped and _near(e.bounds, element.bounds) for e in src
+    ) and any(e.class_name == element.class_name and _near(e.bounds, element.bounds) for e in dst.elements)
+
+
+def _joins(result: CrawlResult, app_package: str, chrome: Chrome) -> List[Tuple[str, str, str]]:
+    """The pairs of fingerprints the crawl shows to be one screen, each with its evidence in plain
+    words (see the module docstring)."""
+    screens = result.screens
+    own = {fp: _own_elements(screen, app_package, chrome) for fp, screen in screens.items()}
+    anchors = {fp: _anchor(screen, app_package, chrome) for fp, screen in screens.items()}
+    titles = {fp: _screen_title(_owned(screen, app_package), chrome) for fp, screen in screens.items()}
+    defects = {f.dst for f in result.findings if f.kind == "error_screen"}
+
+    def one_screen(a: str, b: str) -> bool:
+        if a in defects or b in defects:
+            return False
+        if (screens[a].platform, screens[a].toolkit) != (screens[b].platform, screens[b].toolkit):
+            return False
+        if anchors[a] or anchors[b]:
+            return anchors[a] == anchors[b]
+        return bool(titles[a]) and titles[a] == titles[b]
+
+    taps: Set[Tuple[str, str]] = set()  # any tap that led from one state to the other
+    flips: Set[Tuple[str, str]] = set()
+    opened_by: Dict[str, Set[tuple]] = {}  # the controls whose tap opened each state, from elsewhere
+    for t in result.transitions:
+        src, element, dst = t
+        if getattr(t, "kind", "tap") == "tap" and src != dst and src in screens and dst in screens:
+            taps.add((src, dst))
+            if _in_place(element, own[src], screens[dst]):
+                flips.add((src, dst))
+            opened_by.setdefault(dst, set()).add(
+                (element.class_name, element.resource_id, element.content_desc, element.text)
+            )
+
+    controls = {fp: _controls(elements) for fp, elements in own.items()}
+    content = {fp: _content(elements) for fp, elements in own.items()}
+    named = {fp: _named_content(elements) for fp, elements in own.items()}
+    pairs: List[Tuple[str, str, str]] = []
+    order = sorted(screens)
+    for i, a in enumerate(order):
+        for b in order[i + 1 :]:
+            if not one_screen(a, b):
+                continue
+            if (a, b) in flips and (b, a) in flips and _same_controls(controls[a], controls[b]):
+                pairs.append((a, b, "flipped in place both ways, with the same controls"))
+            elif (a, b) in taps and (b, a) in taps and named[a] and named[a] == named[b]:
+                pairs.append((a, b, "tapped back and forth, its own content the same bar its values"))
+            elif content[a] and content[b] and opened_by.get(a, set()) & opened_by.get(b, set()):
+                small, large = sorted((content[a], content[b]), key=len)
+                if _within(small, large):
+                    pairs.append((a, b, "opened by the same control, one's own content within the other's"))
+    return pairs
+
+
 def analyze(result: CrawlResult, app_package: str, chrome: Optional[Chrome] = None) -> ScreenAnalysis:
-    """Group the crawl's fingerprints into logical screens: one per fingerprint, in crawl order,
-    each holding its first snapshot and then its extra states (see the module docstring).
+    """Group the crawl's fingerprints into logical screens, in crawl order: the fingerprints the
+    crawl shows to be one screen together (see the module docstring), every other one on its own.
+    Each group holds its members' first snapshots, base first, and then their extra states.
 
     ``chrome`` defaults to the crawl's own (``to_codegen._chrome``), read with the screens after
     the entry in fingerprint order: it counts each run of variant states once, keyed by the first
@@ -70,20 +239,44 @@ def analyze(result: CrawlResult, app_package: str, chrome: Optional[Chrome] = No
         chrome = _chrome(canonical, app_package)
     anchors = {fp: _anchor(screen, app_package, chrome) for fp, screen in result.screens.items()}
 
+    joins = _joins(result, app_package, chrome)
+    parent = {fp: fp for fp in order}
+
+    def find(fp: str) -> str:
+        while parent[fp] != fp:
+            fp = parent[fp]
+        return fp
+
+    for a, b, _why in joins:
+        parent[find(b)] = find(a)
+
+    members_of: Dict[str, List[str]] = {}
+    for fp in order:
+        members_of.setdefault(find(fp), []).append(fp)
     groups: List[Group] = []
     group_of: Dict[str, int] = {}
     for fp in order:
-        group_of[fp] = len(groups)
-        states = [(fp, i) for i in range(len(result.screens[fp].extra_states) + 1)]
-        groups.append(Group([fp], fp, anchors[fp], states))
+        members = members_of[find(fp)]
+        if members[0] != fp:
+            continue
+        index = len(groups)
+        group_of.update({m: index for m in members})
+        entered = {t[2] for t in result.transitions if t[2] in members and t[0] not in members}
+        base = next((m for m in members if m in entered), members[0])
+        ordered = [base] + [m for m in members if m != base]
+        states = [(m, 0) for m in ordered] + [
+            (m, i) for m in ordered for i in range(1, len(result.screens[m].extra_states) + 1)
+        ]
+        groups.append(Group(members, base, anchors[fp], states))
 
     edges: Dict[Tuple[str, str], Set[str]] = {}
     for src, dst, kind in [(t[0], t[2], getattr(t, "kind", "tap")) for t in result.transitions] + [
-        (child, parent, "back") for child, parent in result.back_returns
+        (child, parent_fp, "back") for child, parent_fp in result.back_returns
     ]:
         if src in anchors and dst in anchors and src != dst and anchors[src] and anchors[src] == anchors[dst]:
-            edges.setdefault((min(src, dst), max(src, dst)), set()).add(kind)
-    report = [
+            if group_of[src] != group_of[dst]:
+                edges.setdefault((min(src, dst), max(src, dst)), set()).add(kind)
+    report = [f"joined [{a[:8]}] and [{b[:8]}]: {why}" for a, b, why in joins] + [
         f"kept apart [{a[:8]}] and [{b[:8]}]: one root {anchors[a]} and a {'/'.join(sorted(kinds))} edge, "
         f"but no edge proves the screen did not change"
         for (a, b), kinds in sorted(edges.items())

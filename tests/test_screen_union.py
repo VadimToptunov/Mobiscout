@@ -1,10 +1,11 @@
 """Crawl states grouped into logical screens (``screen_union.analyze``).
 
 States join only on direct crawler evidence that the screen did not change (a fingerprint's extra
-states), never on layout similarity. These tests pin that: each app shape that once merged on a
-look-alike layout (wizard steps, pushed pages, tabs, probes that advance) stays apart, a
-fingerprint's extra states are states of its screen, two real ChaosBank crawls (Android and iOS)
-replay as one screen per fingerprint, and the result does not depend on crawl order.
+states, an in-place flip both ways, identical own content), never on layout similarity. These tests
+pin that: each app shape that once merged on a look-alike layout (wizard steps, pushed pages, tabs,
+probes that advance) stays apart, a fingerprint's extra states are states of its screen, the real
+ChaosBank Android crawl replays as one screen per fingerprint and the iOS one joins only its Markets
+segments, and the result does not depend on crawl order.
 """
 
 import copy
@@ -1044,7 +1045,11 @@ def test_analysis_leaves_the_crawl_untouched():
 def _kept_apart(result, analysis):
     """The report's kept-apart pairs as 1-based crawl positions."""
     position = {fp[:8]: i + 1 for i, fp in enumerate(result.screens)}
-    pairs = [line.split(":")[0].removeprefix("kept apart ").split(" and ") for line in analysis.report]
+    pairs = [
+        line.split(":")[0].removeprefix("kept apart ").split(" and ")
+        for line in analysis.report
+        if line.startswith("kept apart")
+    ]
     return [sorted(position[p.strip("[]")] for p in pair) for pair in pairs]
 
 
@@ -1068,15 +1073,22 @@ def test_chaosbank_android_crawl_is_one_screen_per_fingerprint():
     assert _kept_apart(result, analysis) == [[3, 6]]
 
 
-def test_chaosbank_ios_crawl_is_one_screen_per_fingerprint():
-    # Markets 2-5 (watchlist, stocks twice, crypto) share markets.root and are linked by segment
-    # taps, but a segment tap is recorded like a tab or a row tap: four screens, as today. The
-    # AAPL, NVDA and BTC details stay apart as before.
+def test_chaosbank_ios_markets_segments_are_one_screen():
+    # Markets 2-5 (watchlist, stocks twice, crypto) share markets.root. The crawl picked Stocks and
+    # then Watchlist again (2 <-> 3), and Crypto and then Watchlist (2 <-> 5): segment taps that
+    # left the segments where they were, both ways, with the same controls bar the asset rows. 3 and
+    # 4 are Stocks before and after a tap on the tab bar strip, both ways: the strip is chrome, so
+    # the tap proves nothing by itself, but everything Stocks shows of its own is the same on both
+    # bar the prices. So 2-5 are one Markets screen, and Markets4 (no identity, its tests skipped)
+    # is gone. The AAPL, NVDA and BTC details stay apart as before.
     result, package = _load("ios")
     analysis = analyze(result, package)
-    assert _numbered(result, analysis) == [[n] for n in range(1, 11)]
-    assert [g.anchor for g in analysis.groups][1:5] == ["markets.root"] * 4
-    assert sorted(_kept_apart(result, analysis)) == [[2, 3], [2, 5], [3, 4]]
+    assert _numbered(result, analysis) == [[1], [2, 3, 4, 5], [6], [7], [8], [9], [10]]
+    assert analysis.groups[1].anchor == "markets.root"
+    assert not _kept_apart(result, analysis)
+    joined = [line for line in analysis.report if line.startswith("joined")]
+    assert sum("flipped in place both ways" in line for line in joined) == 2
+    assert sum("tapped back and forth" in line for line in joined) == 1
 
 
 def _shuffled(result, rng):
