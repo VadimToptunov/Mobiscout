@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 from typing import Callable, Dict
 
+from framework.codegen.emitters._espresso_common import ANDROID_TEST_ROOT, GRADLE_SNIPPET
 from framework.codegen.emitters._naming import pascal
 from framework.codegen.ir import Platform, TestModel
 
@@ -399,25 +400,16 @@ def _kotlin_espresso(model: TestModel, server: str, target: str) -> Dict[str, st
     not a runnable project of its own (an honest shell beats a broken one)."""
     cls = pascal(model.name)
     snippet = (
-        "// Merge into your Android app module's build.gradle(.kts), and move\n"
-        f"// {target}/mobiscout/{cls}Test.kt into src/androidTest/java/mobiscout/.\n"
-        "dependencies {\n"
-        '    androidTestImplementation("androidx.test.ext:junit:1.2.1")\n'
-        '    androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")\n'
-        '    androidTestImplementation("androidx.test:runner:1.6.2")\n'
-        "}\n\n"
-        "android {\n"
-        "    defaultConfig {\n"
-        '        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"\n'
-        "    }\n"
-        "}\n"
+        "// Merge into your Android app module's build.gradle(.kts), and copy\n"
+        f"// {target}/src/ into the module (the test lands in {ANDROID_TEST_ROOT}/mobiscout/{cls}Test.kt).\n"
+        + GRADLE_SNIPPET
     )
     readme = (
         "# Generated Espresso tests (Kotlin)\n\n"
         f"App under test: `{model.app_package}` (Android).\n\n"
         "Espresso runs **inside your app's** instrumented test suite, so there is no\n"
         "standalone project. To use the generated test:\n\n"
-        f"1. Move `{target}/mobiscout/{cls}Test.kt` into your app module's `src/androidTest/java/mobiscout/`.\n"
+        f"1. Copy `{target}/src/` into your app module: the test lands in its `{ANDROID_TEST_ROOT}/mobiscout/`.\n"
         "2. Merge `espresso.gradle.kts` into that module's `build.gradle(.kts)`.\n"
         "3. Run `./gradlew connectedAndroidTest` with an emulator/device attached.\n"
     )
