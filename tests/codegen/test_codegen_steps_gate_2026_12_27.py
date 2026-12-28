@@ -36,7 +36,6 @@ from xml.sax.saxutils import escape
 
 import pytest
 from appium.webdriver.common.appiumby import AppiumBy
-from lxml import etree
 from selenium.common.exceptions import NoSuchElementException
 
 from framework.codegen import get_emitter
@@ -651,6 +650,7 @@ def test_a_flat_python_scroll_to_searches_the_whole_list_as_uiscrollable_did(tar
 
 
 def test_the_bdd_scroll_to_quotes_any_text_into_a_valid_xpath():
+    etree = pytest.importorskip("lxml.etree")  # the codegen CI job installs the package without its lxml extra
     xpath_literal = _flat_scroll_helpers("python_pytest_bdd")["_xpath_literal"]
     shown = {"a": 'Say "hi"', "b": "It's", "c": 'It\'s "hi"'}
     root = etree.fromstring(

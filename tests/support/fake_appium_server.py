@@ -46,7 +46,21 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from framework.codegen.emitters._naming import android_text_xpath
+
 ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf"
+_UI_SELECTOR_TEXT = re.compile(r'new UiSelector\(\)\.text\("((?:[^"\\]|\\.)*)"\)')
+
+
+def _as_the_device_resolves(by: str, value: str) -> Tuple[str, str]:
+    """One locator per element, however a kit spells it: ``new UiSelector().text("X")`` (the JVM
+    and .NET kits) finds what ``//*[@text="X"]`` (the Python kits, the app model) finds."""
+    match = _UI_SELECTOR_TEXT.fullmatch(value) if by == "-android uiautomator" else None
+    if match is None:
+        return by, value
+    return "xpath", android_text_xpath(re.sub(r"\\(.)", r"\1", match.group(1)))
+
+
 _RUNNING_IN_FOREGROUND, _NOT_RUNNING = 4, 1
 
 
@@ -245,6 +259,7 @@ class FakeAppiumServer:
         return self._unknown(method, f"/session/:id{rest}")
 
     def _find(self, app: _App, by: str, value: str, many: bool) -> Any:
+        by, value = _as_the_device_resolves(by, value)
         found = app.present(by, value)
         if many:
             return [self._ref(by, value)] if found else []

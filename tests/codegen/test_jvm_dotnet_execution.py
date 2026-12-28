@@ -187,7 +187,7 @@ def test_kit_taps_a_compose_testtag_by_resource_id_xpath(target, tmp_path):
     result = _compose_tags()
     _emit(target, result, tmp_path, ios=False)
     app = _fake_app(result, "com.x")
-    app["transitions"] = [t for t in app["transitions"] if t[1] == "xpath"]
+    app["transitions"] = [t for t in app["transitions"] if t[1] == "xpath" and "@resource-id" in t[2]]
     assert [t[2] for t in app["transitions"]] == ['//*[@resource-id="home.signIn"]']
     with FakeAppiumServer(app) as server:
         proc = _run(tmp_path, tool, args, server)
