@@ -93,19 +93,15 @@ export default class BasePage {
         return (await driver.queryAppState(APP)) === FOREGROUND;
     }
 
-    /** One pass over the element's ranked selectors, no waiting. */
+    /**
+     * One pass over the element's ranked selectors, no waiting. The tree still drawing is thrown, not
+     * read as absence: only the wait polling it knows what "can't tell yet" means.
+     */
     async _locate(name) {
         for (const selector of this.locators[name]) {
-            try {
-                const element = await $(selector);
-                if (await element.isExisting()) {
-                    return element;
-                }
-            } catch (error) {
-                if (!isTransient(error)) {
-                    throw error;
-                }
-                return null; // the app is still drawing: the wait polls again
+            const element = await $(selector);
+            if (await element.isExisting()) {
+                return element;
             }
         }
         return null;
@@ -124,7 +120,14 @@ export default class BasePage {
         try {
             await driver.waitUntil(
                 async () => {
-                    found = await this._locate(name);
+                    try {
+                        found = await this._locate(name);
+                    } catch (error) {
+                        if (!isTransient(error)) {
+                            throw error;
+                        }
+                        return false; // the app is still drawing: poll again, without scrolling
+                    }
                     if (found !== null || Date.now() - started < SCROLL_AFTER) {
                         return found !== null;
                     }
@@ -160,10 +163,19 @@ export default class BasePage {
     /** Whether the element is absent — returns the moment it is, not after the full timeout. */
     async _isGone(name) {
         try {
-            await driver.waitUntil(async () => (await this._locate(name)) === null, {
-                timeout: TIMEOUT,
-                interval: POLL,
-            });
+            await driver.waitUntil(
+                async () => {
+                    try {
+                        return (await this._locate(name)) === null;
+                    } catch (error) {
+                        if (!isTransient(error)) {
+                            throw error;
+                        }
+                        return false; // the app is still drawing: that says nothing of the element, poll again
+                    }
+                },
+                { timeout: TIMEOUT, interval: POLL },
+            );
             return true;
         } catch {
             return false;

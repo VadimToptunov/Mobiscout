@@ -121,7 +121,8 @@ class BasePage:
 
     # --- locating -------------------------------------------------------------------
     def _locate(self, name):
-        """One pass over the element's ranked locators, no waiting."""
+        """One pass over the element's ranked locators, no waiting. The tree still drawing is
+        raised, not read as absence: only the wait polling it knows what "can't tell yet" means."""
 {% if multi %}
         for by, value in self.LOCATORS[name].get(PLATFORM, []):
 {% else %}
@@ -131,10 +132,6 @@ class BasePage:
                 return self.driver.find_element(by, value)
             except NoSuchElementException:
                 continue
-            except WebDriverException as error:
-                if not _transient(error):
-                    raise
-                return None  # the app is still drawing: the wait polls again
         return None
 
     def _find(self, name):
@@ -145,7 +142,12 @@ class BasePage:
 
         def located(_driver):
             nonlocal scrolls, rewound
-            found = self._locate(name)
+            try:
+                found = self._locate(name)
+            except WebDriverException as error:
+                if not _transient(error):
+                    raise
+                return False  # the app is still drawing: poll again, without scrolling
             if found is not None or time.monotonic() - started < self.SCROLL_AFTER:
                 return found or False
             if scrolls < self.SCROLL_TRIES:
@@ -190,10 +192,17 @@ class BasePage:
     def _is_gone(self, name):
         """Whether the element is absent — returns the moment it is, rather than waiting
         out the whole timeout the way ``not has_x()`` would."""
+
+        def gone(_driver):
+            try:
+                return self._locate(name) is None
+            except WebDriverException as error:
+                if not _transient(error):
+                    raise
+                return False  # the app is still drawing: that says nothing of the element, poll again
+
         try:
-            return WebDriverWait(self.driver, self.TIMEOUT, poll_frequency=self.POLL).until(
-                lambda _driver: self._locate(name) is None
-            )
+            return WebDriverWait(self.driver, self.TIMEOUT, poll_frequency=self.POLL).until(gone)
         except TimeoutException:
             return False
 

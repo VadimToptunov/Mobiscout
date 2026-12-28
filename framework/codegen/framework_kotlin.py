@@ -30,7 +30,7 @@ from typing import Dict, List, Optional, Set
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from framework.codegen.emitters._kotlin_common import by_expr, kotlin_str
-from framework.codegen.emitters._naming import camel, pascal
+from framework.codegen.emitters._naming import camel, pascal, screen_name
 from framework.codegen.framework_java import _methods, _var, platform_context
 from framework.codegen.framework_model import Call, FrameworkModel, PageDef, Scenario, repeated
 from framework.codegen.launch_args import intent_extras
@@ -87,6 +87,7 @@ def _env() -> Environment:
         kotlin_opt_str=_kotlin_opt_str,
         kotlin_str_list=_kotlin_str_list,
         kdoc=_kdoc,
+        screen=screen_name,
         by_items=_by_items,
         intent_extras=intent_extras,
     )
@@ -175,7 +176,7 @@ def _render_test_class(fm: FrameworkModel, page: PageDef, scenarios: List[Scenar
     return (
         "package mobiscout.tests\n\n"
         + "".join(f"import {i}\n" for i in sorted(imports))
-        + f"\n/**\n * Tests for the {_kdoc(page.title)} screen.\n *\n * {_HEADER}\n */\n"
+        + f"\n/**\n * Tests for the {_kdoc(screen_name(page.title))}.\n *\n * {_HEADER}\n */\n"
         + f"class {page.name}Test : BaseTest() {{\n\n"
         + source
         + "}\n"

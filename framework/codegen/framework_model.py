@@ -26,7 +26,7 @@ from dataclasses import dataclass, field, replace
 from typing import AbstractSet, Any, Callable, Dict, FrozenSet, Iterator, List, Optional, Sequence, Set, Tuple
 
 from framework.codegen.emitters._naming import TAB_BAR_ID as _TAB_BAR_ID
-from framework.codegen.emitters._naming import id_words, pascal, snake
+from framework.codegen.emitters._naming import id_words, pascal, screen_name, snake
 from framework.codegen.ir import (
     ActionType,
     AssertionType,
@@ -204,6 +204,8 @@ class Call:
     element: Optional[str] = None
     # what ``enter`` types, what ``text_is`` expects; a collection tap's item index; a swipe's finger direction
     value: Optional[str] = None
+    # a swipe's: the screen state the crawl's swipe landed in (the coverage report counts it as reached)
+    reaches: Optional[str] = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -1355,6 +1357,57 @@ _FRAMEWORK_LAYOUT_IDS = frozenset(
 )
 
 
+# An Android row's on/off control, by its widget class, and the word prose names it by.
+_ROW_TOGGLES = {
+    "CheckBox": "checkbox",
+    "Switch": "switch",
+    "SwitchCompat": "switch",
+    "SwitchMaterial": "switch",
+    "RadioButton": "radio button",
+    "ToggleButton": "toggle",
+}
+# The ids that name only the widget a toggle is (``android:id/checkbox``, a preference's
+# ``switch_widget``), lower-cased with "_" dropped: they say nothing of what it turns on.
+_WIDGET_IDS = {"checkbox", "check", "switch", "switchwidget", "toggle", "radio", "radiobutton", "togglebutton"}
+
+
+def _row_toggle_label(e: CrawlElement, owned: Sequence[CrawlElement], elements: Sequence[CrawlElement]) -> str:
+    """How prose names an unlabelled Android on/off control whose id names only its widget
+    (``checkbox``): after the row it sits in — "Lock queue checkbox" for the checkbox of the "Lock
+    queue" menu item. The row is the nearest element around it holding one label (its own text or
+    content-desc, no value); a row with several, or none, leaves it unnamed (empty)."""
+    word = _ROW_TOGGLES.get(e.class_name.split(".")[-1])
+    rid = e.resource_id.split("/")[-1].replace("_", "").lower()
+    if word is None or (e.text or e.content_desc).strip() or rid not in _WIDGET_IDS:
+        return ""
+    i, steps = e.parent, 0
+    while 0 <= i < len(elements) and steps < 4:
+        labels = {
+            label
+            for o in owned
+            if _inside(elements[i], o, elements)
+            for label in [(o.content_desc or o.text).strip()]
+            if label and not _data_text(label)
+        }
+        if labels:
+            return f"{labels.pop()} {word}" if len(labels) == 1 else ""
+        i, steps = elements[i].parent, steps + 1
+    return ""
+
+
+def _named(
+    e: CrawlElement, platform: str, owned: Sequence[CrawlElement], elements: Sequence[CrawlElement]
+) -> Tuple[str, str]:
+    """(key stem, label) of a page element: as :func:`_element_key` and :func:`_label` name it, but
+    an unlabelled Android row toggle after its row (:func:`_row_toggle_label`): "Lock queue
+    checkbox", ``lock_queue_checkbox`` — never just its widget's id, "checkbox"."""
+    base, label = _element_key(e, platform, owned), _label(e, platform, owned)
+    row = _row_toggle_label(e, owned, elements) if platform != "ios" else ""
+    if row:
+        return _words_upto(re.sub(r"[^0-9a-z_]", "", snake(row)), 30) or base, row
+    return base, label
+
+
 def _framework_layout(e: CrawlElement) -> bool:
     """Whether ``e`` is a frame Android or a library drew around the app's content
     (:data:`_FRAMEWORK_LAYOUT_IDS`) — no control, no text: never a locator of the page."""
@@ -1589,7 +1642,7 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
                 # Two elements sharing a label (a header and the button under it) must BOTH stay
                 # drivable — dropping one silently deletes every step that targets it. Unique in
                 # the PascalCase the JVM/JS/C# methods use too: "tier_2" and "tier2" are both Tier2.
-                base, label = _element_key(e, screen.platform, owned), _label(e, screen.platform, owned)
+                base, label = _named(e, screen.platform, owned, screen.elements)
                 if _sel_key(crawled) in varying and e.resource_id.strip():
                     # It shows each record's own ("Apple Inc.", "NVIDIA Corp."): named, and found, by its id.
                     base = label = _ident(e.resource_id.strip().split("/")[-1])
@@ -2135,7 +2188,7 @@ def _swipe_scenarios(
             if t[0] != fp or t[2] in ways or t[2] not in by_fp or tuple(t) in defects:
                 continue
             if kind in GESTURE_KINDS:
-                call = Call(by_fp[fp].name, "swipe", value=_FINGER[kind])
+                call = Call(by_fp[fp].name, "swipe", value=_FINGER[kind], reaches=t[2])
             elif kind == "tap" and (located := _tap_located(result, app_package, by_fp, t)) is not None:
                 call = Call(located[0].name, "tap", located[1].key, None if located[2] is None else str(located[2]))
             else:
@@ -2182,12 +2235,12 @@ def _unprovable(page: PageDef, entry: PageDef) -> str:
     own_root = page.root_id if page.root_id != entry.root_id else ""
     if own_root:
         return (
-            f"The {page.title} screen already has its own root id `{own_root}`, but Mobiscout found nothing "
+            f"The {screen_name(page.title)} already has its own root id `{own_root}`, but Mobiscout found nothing "
             "on it that tells it apart from the other screens it mapped, so it cannot prove the tap arrived "
             "there. This is a Mobiscout limitation, not a missing id in the app."
         )
     return (
-        f"Nothing on the {page.title} screen is distinctive enough to prove the tap arrived there; "
+        f"Nothing on the {screen_name(page.title)} is distinctive enough to prove the tap arrived there; "
         "give the screen an accessibility id or a unique title."
     )
 
@@ -2217,11 +2270,12 @@ def _ends_unchecked(calls: List[Call], unchecked: str) -> bool:
     return bool(unchecked) and len(_through_last_check(calls)) < len(calls)
 
 
-def _prove_end(calls: List[Call], unchecked: str, current: PageDef) -> bool:
+def _prove_end(calls: List[Call], unchecked: str, current: Optional[PageDef]) -> bool:
     """Prove where a case's last steps lead when the check it makes after them could not be made
-    (:func:`_ends_unchecked`) but the page they lead to has an identity: its identity check is
-    appended to ``calls``. Whether it was."""
-    if not _ends_unchecked(calls, unchecked) or current.identity is None:
+    (:func:`_ends_unchecked`) but the page they lead to is known (``current``; None after a tap the
+    crawl never saw lead anywhere — no check may claim it stayed) and has an identity: its identity
+    check is appended to ``calls``. Whether it was."""
+    if current is None or not _ends_unchecked(calls, unchecked) or current.identity is None:
         return False
     calls.append(Call(current.name, "is_displayed"))
     return True
@@ -2231,7 +2285,7 @@ def _back_elsewhere(backed: PageDef, checked: PageDef) -> str:
     """Why a case checking ``checked`` after Back was not built: on the way the test gets there,
     Back returns to ``backed`` — the screen it came from — so the check would fail on a working app."""
     return (
-        f"After Back it checks the {checked.title} screen, but on the way this test gets there Back returns to "
+        f"After Back it checks the {screen_name(checked.title)}, but on the way this test gets there Back returns to "
         f"{backed.title}, the screen it came from; the crawl saw Back reach {checked.title} only from elsewhere."
     )
 
@@ -2262,12 +2316,14 @@ def _tap_call(
     index: Optional[int],
     by_name: Dict[str, PageDef],
     defect_taps: Dict[Tuple[str, str], str],
-) -> Tuple[Call, PageDef]:
+) -> Tuple[Call, Optional[PageDef]]:
     """A crawled tap as a page call — on item ``index`` of a list, when it is one — and the page
     it leaves on screen: where the crawl saw that item, or the element, lead, a defect's error
-    page (:func:`_defect_taps`), else the same page."""
+    page (:func:`_defect_taps`), the same page where the crawl saw the tap keep it there
+    (``ElementDef.stays``), else None: where it leads is not known."""
     target = el.targets.get(index, "") if index is not None else ""
-    after = by_name.get(target or el.navigates_to or defect_taps.get((page.name, el.key), ""), page)
+    dest = target or el.navigates_to or defect_taps.get((page.name, el.key), "")
+    after = by_name.get(dest, page) if dest else (page if el.stays else None)
     return Call(page.name, "tap", el.key, None if index is None else str(index)), after
 
 
@@ -2420,15 +2476,16 @@ def _flow_scenarios(
         unchecked = ""  # a check of the case no page call could make since the last one made
         misplaced = ""  # why a check after Back is about another page than the one Back returns to
         route = _Route(None if case.name.startswith("journey") else walk, entry.fingerprint)
+        lost = False  # the last action was a tap the crawl never saw lead anywhere: where it is, is not known
         for step in case.steps:
             route.mark(calls, history)
             if step.action is ActionType.LAUNCH:
-                current, history, proven, produced = entry, [], entry, None
+                current, history, proven, produced, lost = entry, [], entry, None, False
                 route.state, route.backed = entry.fingerprint, None
                 continue
             if step.action is ActionType.BACK:
                 calls.append(Call(current.name, "back"))
-                current, proven, produced = (history.pop() if history else entry), None, None
+                current, proven, produced, lost = (history.pop() if history else entry), None, None, False
                 route.state, route.backed = None, current
                 continue
             if step.assertion is AssertionType.APP_RUNNING:
@@ -2462,8 +2519,9 @@ def _flow_scenarios(
             if step.action in (ActionType.TAP, ActionType.TYPE):
                 acted = page
             if step.action is ActionType.TAP:
-                tap, current = _tap_call(page, el, index, by_name, defect_taps or {})
-                current = route.tapped(el, index, current, by_name)
+                tap, after = _tap_call(page, el, index, by_name, defect_taps or {})
+                current = route.tapped(el, index, after or page, by_name)
+                lost = after is None and current is page  # neither the element nor the walk says where
                 calls.append(tap)
                 produced = page if current is page else None
                 if current is not page:
@@ -2472,6 +2530,7 @@ def _flow_scenarios(
             elif step.action is ActionType.TYPE:
                 calls.append(Call(page.name, "enter", el.key, step.text or ""))
                 current = produced = page
+                lost = False
                 route.state = None  # typed into: no longer a state the crawl's record walks from
             elif step.action is ActionType.ASSERT:
                 call = _assert_call(page, el, step, produced is page)
@@ -2482,12 +2541,12 @@ def _flow_scenarios(
                 if checks is None:
                     ok, unproven = False, page
                     break
-                asserted, unchecked = True, ""
+                asserted, unchecked, lost = True, "", False
                 current = last_asserted = proven = page
                 calls.extend(checks)
         if ok and not asserted and current.identity is None:
             unproven = current  # its one check was data (no locator): what could prove the page
-        proved_end = ok and _prove_end(calls, unchecked, current)
+        proved_end = ok and _prove_end(calls, unchecked, None if lost else current)
         asserted, last_asserted = asserted or proved_end, current if proved_end else last_asserted
         ends_unchecked = ok and asserted and _ends_unchecked(calls, unchecked)
         if not ok or not asserted or ends_unchecked:
@@ -2525,7 +2584,7 @@ def _named_for_page(name: str, description: str, page: PageDef) -> Tuple[str, st
     """A screen's state case named after the page it checks — ``asset_screen_shows_expected_controls``
     on the Asset page, not after the record the crawl saw it show (``aapl_...``, the IR's name from
     the screen's heading). A page with no title of its own ("Screen 3") keeps the IR's name."""
-    slug = _slug(page.title)
+    slug = _slug(page.title).removesuffix("_screen")  # "Configure home screen": one "screen", not two
     if not name.endswith(_STATE_CASE) or re.fullmatch(r"Screen \d+", page.title) or not slug:
         return name, description
     if name == f"{slug}{_STATE_CASE}":

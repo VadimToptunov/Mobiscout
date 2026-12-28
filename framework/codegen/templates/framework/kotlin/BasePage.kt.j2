@@ -53,13 +53,12 @@ abstract class BasePage(protected val driver: AppiumDriver) {
     fun isAppRunning(): Boolean =
         (driver as InteractsWithApps).queryAppState(APP) == ApplicationState.RUNNING_IN_FOREGROUND
 
+    /**
+     * One pass over the element's ranked locators, no waiting. The tree still drawing is thrown, not
+     * read as absence: only the wait polling it knows what "can't tell yet" means.
+     */
     private fun locate(name: String): WebElement? =
-        try {
-            locators.getValue(name).firstNotNullOfOrNull { by -> driver.findElements(by).firstOrNull() }
-        } catch (e: WebDriverException) {
-            if (!transient(e)) throw e
-            null // the app is still drawing: the wait polls again
-        }
+        locators.getValue(name).firstNotNullOfOrNull { by -> driver.findElements(by).firstOrNull() }
 
     /**
      * The element, waiting for it to appear — and, once the screen has had SCROLL_AFTER to show it,
@@ -72,7 +71,12 @@ abstract class BasePage(protected val driver: AppiumDriver) {
         var rewound = false
         try {
             return WebDriverWait(driver, TIMEOUT, POLL).until {
-                val found = locate(name)
+                val found = try {
+                    locate(name)
+                } catch (e: WebDriverException) {
+                    if (!transient(e)) throw e
+                    return@until null // the app is still drawing: poll again, without scrolling
+                }
                 val waited = System.nanoTime() - started >= SCROLL_AFTER.toNanos()
                 if (found == null && waited) {
                     if (scrolls < SCROLL_TRIES) {
@@ -120,7 +124,14 @@ abstract class BasePage(protected val driver: AppiumDriver) {
     /** Whether the element is absent — returns the moment it is, not after the full timeout. */
     protected fun isGone(name: String): Boolean =
         try {
-            WebDriverWait(driver, TIMEOUT, POLL).until { locate(name) == null }
+            WebDriverWait(driver, TIMEOUT, POLL).until {
+                try {
+                    locate(name) == null
+                } catch (e: WebDriverException) {
+                    if (!transient(e)) throw e
+                    false // the app is still drawing: that says nothing of the element, poll again
+                }
+            }
         } catch (e: TimeoutException) {
             false
         }

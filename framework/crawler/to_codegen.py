@@ -1217,8 +1217,9 @@ def _screen_cases(
     # regeneration reported spurious added/removed churn. The fingerprint prefix is stable
     # across insertions (it moves only when this screen's own content changes).
     stable = title or f"screen_{screen.fingerprint[:8]}"
-    name = f"{title}_screen_shows_expected_controls" if title else f"{stable}_shows_expected_controls"
-    human = title.replace("_", " ") if title else stable.replace("_", " ")
+    stem = title.removesuffix("_screen")  # "Configure home screen" says "screen" once, not twice
+    name = f"{stem}_screen_shows_expected_controls" if title else f"{stable}_shows_expected_controls"
+    human = stem.replace("_", " ") if title else stable.replace("_", " ")
     return TestCase(name=name, steps=steps, description=f"The {human} screen shows its expected controls")
 
 

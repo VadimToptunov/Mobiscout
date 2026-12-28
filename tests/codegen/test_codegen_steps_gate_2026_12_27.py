@@ -690,7 +690,7 @@ _FIND = {  # target: (renderer, base page file, find method, its scroll down / b
         "test/pageobjects/base.page.js",
         "async _find(name)",
         ("this._scroll('down')", "this._scroll('up')"),
-        "} catch",
+        "} catch {",  # the wait's own catch, not the busy-tree one inside it
     ),
 }
 

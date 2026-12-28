@@ -23,7 +23,7 @@ from typing import Dict, List, Optional, Sequence, Set
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
-from framework.codegen.emitters._naming import snake
+from framework.codegen.emitters._naming import screen_name, snake
 from framework.codegen.emitters._python_common import locator_chain, py_str
 from framework.codegen.framework_model import (
     Call,
@@ -72,6 +72,7 @@ def _env() -> Environment:
         py_opt_str=_py_opt_str,
         py_list=_py_list,
         doc=_doc,
+        screen=screen_name,
         locator_chain=locator_chain,
         intent_extras=intent_extras,
     )
@@ -201,7 +202,10 @@ def _render_test_module(fm: FrameworkModel, page: PageDef, scenarios: List[Scena
     if any(sc.defect or sc.skip or sc.platforms for sc in scenarios):
         imports = "import pytest\n\n" + imports
     return (
-        f'"""\nTests for the {_doc(page.title)} screen.\n\n{_HEADER}\n"""\n\n' + imports + "\n\n" + "\n\n".join(bodies)
+        f'"""\nTests for the {_doc(screen_name(page.title))}.\n\n{_HEADER}\n"""\n\n'
+        + imports
+        + "\n\n"
+        + "\n\n".join(bodies)
     )
 
 

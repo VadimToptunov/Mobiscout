@@ -25,7 +25,7 @@ from typing import Dict, List, Optional, Set
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from framework.codegen.emitters._java_common import by_expr, java_str
-from framework.codegen.emitters._naming import camel, pascal
+from framework.codegen.emitters._naming import camel, pascal, screen_name
 from framework.codegen.framework_model import Call, FrameworkModel, PageDef, Scenario, doc_label, kit_xpaths, repeated
 from framework.codegen.launch_args import intent_extras
 from framework.codegen.ir import Selector
@@ -90,6 +90,7 @@ def _env() -> Environment:
         java_opt_str=_java_opt_str,
         java_str_list=_java_str_list,
         javadoc=_javadoc,
+        screen=screen_name,
         by_items=_by_items,
         intent_extras=intent_extras,
     )
@@ -255,7 +256,7 @@ def _render_test_class(fm: FrameworkModel, page: PageDef, scenarios: List[Scenar
         "import mobiscout.support.BaseTest;\n"
         + ("import org.testng.SkipException;\n" if skips else "")
         + "import org.testng.annotations.Test;\n\n"
-        f"/**\n * Tests for the {_javadoc(page.title)} screen.\n *\n * <p>{_HEADER}\n */\n"
+        f"/**\n * Tests for the {_javadoc(screen_name(page.title))}.\n *\n * <p>{_HEADER}\n */\n"
         f"public class {cls} extends BaseTest {{\n\n" + "\n".join(bodies) + "}\n"
     )
 

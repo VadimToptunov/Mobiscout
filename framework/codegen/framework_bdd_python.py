@@ -23,7 +23,7 @@ from __future__ import annotations
 from typing import Dict, List, Set, Tuple
 
 from framework.codegen.bdd_model import PARAM, BddModel, StepDef, build_bdd_model, item_number, render_feature
-from framework.codegen.emitters._naming import snake
+from framework.codegen.emitters._naming import screen_name, snake
 from framework.codegen.emitters._python_common import py_str
 from framework.codegen.framework_model import FrameworkModel
 from framework.codegen.framework_python import (
@@ -151,7 +151,7 @@ def _step_module(bm: BddModel, page_name: str, flavour: str) -> str:
         imports = "import re\n\n" + imports
         text_type = "\n\n" + _TEXT_TYPE + ("\n\nregister_type(Text=text)\n" if behave else "")
     return (
-        f'"""\nSteps on the {_doc(title)} screen — each one a call on a page object.\n\n{_HEADER}\n"""\n\n'
+        f'"""\nSteps on the {_doc(screen_name(title))} — each one a call on a page object.\n\n{_HEADER}\n"""\n\n'
         f"{imports}\n{pages}{text_type}\n\n" + "\n\n".join(blocks)
     )
 

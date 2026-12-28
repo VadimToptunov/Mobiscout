@@ -25,7 +25,7 @@ from typing import Dict, List, Set, Tuple
 from framework.codegen.bdd_model import BddModel, StepDef, build_bdd_model, item_number, render_feature
 from framework.codegen.emitters._java_common import java_str
 from framework.codegen.emitters._kotlin_common import kotlin_str
-from framework.codegen.emitters._naming import camel, pascal, snake
+from framework.codegen.emitters._naming import camel, pascal, screen_name, snake
 from framework.codegen.framework_java import _env as _java_env
 from framework.codegen.framework_java import _javadoc, java_value, platform_context, render_java_pages
 from framework.codegen.framework_kotlin import _env as _kotlin_env
@@ -157,7 +157,7 @@ def _java_steps(bm: BddModel, page_name: str) -> str:
         + "\n".join(sorted(static))
         + "\n\n"
         + "\n".join(sorted(imports))
-        + f"\n\n/**\n * Steps on the {_javadoc(title)} screen — each one a call on a page object.\n *\n * <p>{_HEADER}\n */\n"
+        + f"\n\n/**\n * Steps on the {_javadoc(screen_name(title))} — each one a call on a page object.\n *\n * <p>{_HEADER}\n */\n"
         + f"public class {pascal(page_name)}Steps {{\n\n"
         + "\n".join(blocks)
         + (_JAVA_TEXT if any(d.has_param for d in defs) else "")
@@ -189,7 +189,7 @@ def _kotlin_steps(bm: BddModel, page_name: str) -> str:
     return (
         "package mobiscout.steps\n\n"
         + "".join(f"import {i}\n" for i in sorted(imports))
-        + f"\n/**\n * Steps on the {_kdoc(title)} screen — each one a call on a page object.\n *\n * {_HEADER}\n */\n"
+        + f"\n/**\n * Steps on the {_kdoc(screen_name(title))} — each one a call on a page object.\n *\n * {_HEADER}\n */\n"
         + f"class {pascal(page_name)}Steps {{\n\n"
         + "\n".join(blocks)
         + (_KOTLIN_TEXT if any(d.has_param for d in defs) else "")

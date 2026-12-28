@@ -123,17 +123,16 @@ public abstract class BasePage {
         return String.valueOf(e.getMessage()).contains("AccessibilityNodeInfo");
     }
 
+    /**
+     * One pass over the element's ranked locators, no waiting. The tree still drawing is thrown, not
+     * read as absence: only the wait polling it knows what "can't tell yet" means.
+     */
     private WebElement locate(String name) {
         for (By by : locators(name)) {
             try {
                 return driver.findElement(by);
             } catch (NoSuchElementException ignored) {
                 // try the next, more fragile locator
-            } catch (WebDriverException e) {
-                if (!isTransient(e)) {
-                    throw e;
-                }
-                return null; // the app is still drawing: the wait polls again
             }
         }
         return null;
@@ -150,7 +149,15 @@ public abstract class BasePage {
         boolean[] rewound = {false};
         try {
             return new WebDriverWait(driver, TIMEOUT, POLL).until(d -> {
-                WebElement found = locate(name);
+                WebElement found;
+                try {
+                    found = locate(name);
+                } catch (WebDriverException e) {
+                    if (!isTransient(e)) {
+                        throw e;
+                    }
+                    return null; // the app is still drawing: poll again, without scrolling
+                }
                 boolean waited = System.nanoTime() - started >= SCROLL_AFTER.toNanos();
                 if (found == null && waited) {
                     if (scrolls[0] < SCROLL_TRIES) {
@@ -205,7 +212,16 @@ public abstract class BasePage {
     /** Whether the element is absent — returns the moment it is, not after the full timeout. */
     protected boolean isGone(String name) {
         try {
-            return new WebDriverWait(driver, TIMEOUT, POLL).until(d -> locate(name) == null);
+            return new WebDriverWait(driver, TIMEOUT, POLL).until(d -> {
+                try {
+                    return locate(name) == null;
+                } catch (WebDriverException e) {
+                    if (!isTransient(e)) {
+                        throw e;
+                    }
+                    return false; // the app is still drawing: that says nothing of the element, poll again
+                }
+            });
         } catch (TimeoutException e) {
             return false;
         }

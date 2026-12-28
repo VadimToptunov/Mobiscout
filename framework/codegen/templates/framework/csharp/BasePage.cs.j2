@@ -167,7 +167,15 @@ public abstract class BasePage({{ driver }} driver)
         {
             return Wait(Timeout).Until(_ =>
             {
-                var found = Locate(name);
+                IWebElement? found;
+                try
+                {
+                    found = Locate(name);
+                }
+                catch (WebDriverException e) when (IsTransient(e))
+                {
+                    return null; // the app is still drawing: poll again, without scrolling
+                }
                 if (found is not null || DateTime.UtcNow - started < ScrollAfter)
                 {
                     return found;
@@ -234,7 +242,17 @@ public abstract class BasePage({{ driver }} driver)
     {
         try
         {
-            return Wait(Timeout).Until(_ => Locate(name) is null);
+            return Wait(Timeout).Until(_ =>
+            {
+                try
+                {
+                    return Locate(name) is null;
+                }
+                catch (WebDriverException e) when (IsTransient(e))
+                {
+                    return false; // the app is still drawing: that says nothing of the element, poll again
+                }
+            });
         }
         catch (WebDriverTimeoutException)
         {
@@ -289,17 +307,12 @@ public abstract class BasePage({{ driver }} driver)
     }
 
 {% endif %}
-    private IWebElement? Locate(string name)
-    {
-        try
-        {
-            return Locators[name].Select(by => Driver.FindElements(by).FirstOrDefault()).FirstOrDefault(e => e is not null);
-        }
-        catch (WebDriverException e) when (IsTransient(e))
-        {
-            return null; // the app is still drawing: the wait polls again
-        }
-    }
+    /// <summary>
+    /// One pass over the element's ranked locators, no waiting. The tree still drawing is thrown, not read as
+    /// absence: only the wait polling it knows what "can't tell yet" means.
+    /// </summary>
+    private IWebElement? Locate(string name) =>
+        Locators[name].Select(by => Driver.FindElements(by).FirstOrDefault()).FirstOrDefault(e => e is not null);
 
     private WebDriverWait Wait(TimeSpan timeout) => new(Driver, timeout) { PollingInterval = Poll };
 

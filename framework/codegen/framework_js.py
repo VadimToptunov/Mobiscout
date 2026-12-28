@@ -26,7 +26,7 @@ from typing import Dict, List, Optional, Set
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from framework.codegen.emitters._js_common import js_str, selector_array
-from framework.codegen.emitters._naming import camel, pascal
+from framework.codegen.emitters._naming import camel, pascal, screen_name
 from framework.codegen.framework_java import platform_context
 from framework.codegen.framework_model import Call, FrameworkModel, PageDef, Scenario, doc_label, repeated
 from framework.codegen.launch_args import intent_extras
@@ -72,6 +72,7 @@ def _env() -> Environment:
         js_opt_str=_js_opt_str,
         js_list=_js_list,
         jsdoc=_jsdoc,
+        screen=screen_name,
         selector_array=selector_array,
         intent_extras=intent_extras,
     )
@@ -201,9 +202,9 @@ def _render_spec(fm: FrameworkModel, page: PageDef, scenarios: List[Scenario]) -
     if any(sc.platforms for sc in scenarios):
         imports = "import { PLATFORM } from '../pageobjects/base.page.js';\n" + imports
     return (
-        f"/**\n * Specs for the {_jsdoc(page.title)} screen.\n *\n * {_HEADER}\n */\n\n"
+        f"/**\n * Specs for the {_jsdoc(screen_name(page.title))}.\n *\n * {_HEADER}\n */\n\n"
         + imports
-        + f"\ndescribe({js_str(page.title + ' screen')}, () => {{\n"
+        + f"\ndescribe({js_str(screen_name(page.title))}, () => {{\n"
         + "\n".join(blocks)
         + "});\n"
     )

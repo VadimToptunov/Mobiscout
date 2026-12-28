@@ -487,16 +487,6 @@ def test_wnd12_the_swiping_kit_runs_green_and_fails_when_the_pager_does_not_turn
     assert stuck.returncode != 0, stuck.stdout
 
 
-def test_wnd12_the_coverage_report_no_longer_says_no_test_swipes_there():
-    from framework.crawler.coverage_report import build_coverage
-    from framework.crawler.graph import build_graph
-
-    result, model, fm = _pager()
-    report = build_coverage(result, build_graph(result, "com.x"), model, fm=fm)
-    tested = [s for s in report.screens if s.tested and s.by_swipe]
-    assert tested and not [s for s in report.swipe_only_path if s.tested]
-
-
 # --- AP-18 / AP-9: steps and names in the user's words, no frame locators ------------------------------
 
 
@@ -569,3 +559,227 @@ def test_ap18_kotlin_names_two_alike_tests_by_number_not_by_their_id():
     tests = "\n".join(v for k, v in render_kotlin(fm).items() if k.endswith("Test.kt"))
     assert "fun `The screen shows it (2)`()" in tests or "fun `The screen shows it. (2)`()" in tests, tests
     assert "controls 2)" not in tests
+
+
+# --- Review fixes ---------------------------------------------------------------------------------------
+
+
+def _python_base_page(tmp_path, monkeypatch):
+    """The Python kit's BasePage, importable, with short waits."""
+    _, _, fm = _nia()
+    pages = tmp_path / "pages"
+    pages.mkdir()
+    (pages / "__init__.py").write_text("")
+    (pages / "base_page.py").write_text(render_python(fm)["pages/base_page.py"])
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(__import__("sys").modules, "pages", raising=False)
+    monkeypatch.delitem(__import__("sys").modules, "pages.base_page", raising=False)
+    from pages.base_page import BasePage  # type: ignore[import-not-found]
+
+    class Page(BasePage):
+        SCREEN = "For you"
+        TIMEOUT = 1
+        POLL = 0.01
+        SCROLL_AFTER = 0
+        LOCATORS = {"error": [("id", "com.x:id/error")]}
+
+    return Page
+
+
+class _BusyTree:
+    """UiAutomator2 with its tree busy for the first ``busy`` lookups; then ``present`` says whether
+    the element is on screen."""
+
+    def __init__(self, present, busy=1):
+        self.present, self.busy, self.scrolled = present, busy, 0
+
+    def find_element(self, by, value):
+        from selenium.common.exceptions import NoSuchElementException, WebDriverException
+
+        if self.busy:
+            self.busy -= 1
+            raise WebDriverException("Timed out after 10000ms waiting for the root AccessibilityNodeInfo")
+        if not self.present:
+            raise NoSuchElementException(value)
+        return object()
+
+    def get_window_size(self):
+        return {"width": 1080, "height": 2400}
+
+    def execute_script(self, *args):
+        self.scrolled += 1
+
+
+def test_nia14_a_busy_tree_is_no_proof_an_element_is_gone(tmp_path, monkeypatch):
+    # F1: the root-node error read as "absent" made "Then I do not see X" pass with X on screen.
+    page = _python_base_page(tmp_path, monkeypatch)
+    assert page(_BusyTree(present=True))._is_gone("error") is False
+    assert page(_BusyTree(present=False))._is_gone("error") is True  # it polls on, and sees it gone
+    # Nor does finding it scroll away while the tree is busy: it waits, then finds it.
+    driver = _BusyTree(present=True, busy=3)
+    assert page(driver)._find("error") is not None and driver.scrolled == 0
+
+
+def test_nia14_every_language_waits_out_a_busy_tree_in_lacks_checks_not_reads_it_as_absent():
+    _, _, fm = _nia()
+    pages = {
+        "python": (render_python(fm)["pages/base_page.py"], "def _locate(", "def _is_gone("),
+        "java": (
+            render_java(fm)["src/test/java/mobiscout/pages/BasePage.java"],
+            "private WebElement locate(",
+            "protected boolean isGone(",
+        ),
+        "kotlin": (
+            render_kotlin(fm)["src/test/kotlin/mobiscout/pages/BasePage.kt"],
+            "private fun locate(",
+            "protected fun isGone(",
+        ),
+        "js": (render_js(fm)["test/pageobjects/base.page.js"], "async _locate(", "async _isGone("),
+        "csharp": (render_csharp(fm)["Pages/BasePage.cs"], "private IWebElement? Locate(", "protected bool IsGone("),
+    }
+    for language, (source, locate, gone) in pages.items():
+        locate_body = source[source.index(locate) :].split("\n\n")[0]
+        assert "ransient" not in locate_body, (language, locate_body)  # a busy tree is never "not found"
+        gone_body = source[source.index(gone) :][:900]
+        assert re.search(r"ransient\(", gone_body) and re.search(r"return false|False|\bfalse\b", gone_body), language
+
+
+def _pager_and_a_screen_nothing_proves():
+    """Wonderous' pager, which a scroll also leads off to a screen with nothing distinctive on it."""
+    result, _, _ = _pager()
+    twin = [
+        _el("android.widget.Button", desc="Open main menu", clickable=True, bounds=(0, 80, 120, 200), app="com.x"),
+        _el("android.widget.TextView", text="Wonderous", bounds=(40, 80, 600, 160), app="com.x"),
+    ]
+    screens = {fp: s.elements for fp, s in result.screens.items()}
+    screens["gallery"] = twin
+    taps = [("p1", 1, "p2", "swipe"), ("p2", 1, "p3", "swipe"), ("p3", 3, "home"), ("p2", 1, "gallery", "scroll")]
+    return _result(screens, taps, app="com.x")
+
+
+def test_wnd12_a_check_after_a_swipe_is_on_the_state_the_swipe_reached():
+    # F2a: a swipe drives the app into the pager's next state as a tap into the state it enters,
+    # so a check made after it tests that state, not the pager's first.
+    from framework.crawler.coverage_report import _exercised
+
+    _, _, fm = _pager()
+    [sc] = [s for s in fm.scenarios if any(c.op == "swipe" for c in s.calls)]
+    assert [c.reaches for c in sc.calls if c.op == "swipe"] == ["p2", "p3"]
+    pager = fm.pages[0]
+    checked = next(e.key for e in pager.elements if e.assertable)
+    swipe = Call(pager.name, "swipe", value="left", reaches="p2")
+    fm.scenarios = [Scenario("pager_turns", "", [swipe, Call(pager.name, "has", checked)], pager.name)]
+    assert _exercised(fm)[2] == {"p2"}
+    # Teeth: the same check with no swipe before it is on the pager's first state.
+    fm.scenarios[0].calls = fm.scenarios[0].calls[1:]
+    assert _exercised(fm)[2] == {"p1"}
+
+
+def test_wnd12_a_swipe_only_screen_left_untested_is_not_said_to_be_for_want_of_swiping():
+    # F2b: the tests do swipe now; a screen still listed is one its swiping test could not prove.
+    from framework.crawler.coverage_report import build_coverage
+    from framework.crawler.graph import build_graph
+
+    result, model, fm = _pager_and_a_screen_nothing_proves()
+    assert any(s.name.startswith("swiping_reaches_") and s.skip for s in fm.skipped)
+    md = build_coverage(result, build_graph(result, "com.x"), model, fm=fm).to_markdown()
+    section = md[md.index("## Reached only by a swipe") :].split("\n## ")[0]
+    assert "`gallery`" in section and "only tap" not in section
+    assert "distinctive enough to prove it arrived" in section
+
+
+def test_ap20_espresso_too_returns_no_page_from_a_tap_the_crawl_never_followed():
+    # F3: AntennaPod's and ChaosBank's Android gates generate the Espresso kit too.
+    from framework.codegen.framework_espresso import render_espresso
+
+    _, model, fm = _three_screens()
+    page = next(v for k, v in render_espresso(fm, model).items() if k.endswith("/SavedPage.kt"))
+    assert "fun tapSettings(): SettingsPage" in page
+    fm.page("Saved").element("settings").navigates_to = None  # as if the crawl never tapped it
+    page = next(v for k, v in render_espresso(fm, model).items() if k.endswith("/SavedPage.kt"))
+    assert 'fun tapSettings() = tap("settings")' in page and "fun tapSettings(): SavedPage" not in page
+    assert "returns no page" in page
+
+
+def test_ap18_a_title_ending_in_screen_says_screen_once_in_every_name_and_doc():
+    # F4: "Configure home screen screen" survived in scenario titles, test names and docstrings.
+    a = _APP
+    configure = [
+        _el(
+            "android.widget.TextView", rid=f"{a}:id/toolbar_title", text="Configure home screen", bounds=(0, 0, 900, 90)
+        ),
+        _el("android.widget.CheckBox", rid=f"{a}:id/queue", text="Queue", clickable=True, bounds=(0, 200, 900, 300)),
+    ]
+    _, _, fm = _result({"configure": configure})
+    files = {}
+    for render in (render_python, render_java, render_kotlin, render_js, render_csharp):
+        files.update(render(fm))
+    files["feature"] = "\n".join(render_feature(f, "app") for f in build_bdd_model(fm).features)
+    assert any("Configure home screen" in v for v in files.values())
+    doubled = {k for k, v in files.items() if re.search(r"screen[ _]screen", v, re.I) and "base" not in k.lower()}
+    assert not doubled, doubled
+
+
+def test_ap18_a_checkbox_named_only_checkbox_is_named_after_its_row():
+    # F4: AntennaPod's queue menu: "Lock queue" with a checkbox whose only id is ``checkbox``.
+    a = "de.danoeh.antennapod"
+    menu = [_el("android.widget.ListView", bounds=(530, 111, 1069, 639), app=a)]
+    for n, title in enumerate(["Clear queue", "Lock queue"]):
+        top = 111 + n * 132
+        row = len(menu)
+        menu.append(_el("android.widget.LinearLayout", bounds=(530, top, 1069, top + 132), parent=0, app=a))
+        menu.append(
+            _el(
+                "android.widget.TextView",
+                rid=f"{a}:id/title",
+                text=title,
+                clickable=True,
+                bounds=(574, top + 36, 893, top + 95),
+                parent=row,
+                app=a,
+            )
+        )
+    menu.append(_el("android.widget.CheckBox", rid=f"{a}:id/checkbox", bounds=(893, 243, 1025, 375), parent=3, app=a))
+    _, _, fm = _result({"menu": menu}, app=a)
+    checkbox = next(e for e in fm.pages[0].elements if e.sources[0].resource_id.endswith("/checkbox"))
+    assert readable_label(checkbox) == "Lock queue checkbox" and checkbox.key == "lock_queue_checkbox"
+    feature = "\n".join(render_feature(f, "app") for f in build_bdd_model(fm).features)
+    assert "I see checkbox" not in feature
+
+
+def _settings_and_a_browser():
+    """Settings, whose Feedback the crawl saw open a browser: another app's screen, no page of the kit."""
+    a = _APP
+    settings = [
+        _el("android.widget.TextView", rid=f"{a}:id/settings_title", text="Settings", bounds=(0, 0, 900, 90)),
+        _el(
+            "android.widget.Button", rid=f"{a}:id/feedback", text="Feedback", clickable=True, bounds=(0, 200, 500, 300)
+        ),
+    ]
+    browser = [
+        _el(
+            "android.widget.TextView",
+            rid="com.android.chrome:id/url_bar",
+            text="goo.gle",
+            bounds=(0, 0, 900, 90),
+            app="com.android.chrome",
+        )
+    ]
+    return _result({"settings": settings, "browser": browser}, [("settings", 1, "browser")])
+
+
+def test_a_case_ending_on_a_tap_that_left_for_no_page_is_not_proved_by_the_page_it_left():
+    # F5: "after Feedback, Settings is still shown" is the same-screen claim AP-20 removes.
+    _, _, fm = _settings_and_a_browser()
+    a = _APP
+    steps = [
+        Step(ActionType.TAP, selector=_sel(f"{a}:id/feedback")),
+        Step(ActionType.ASSERT, selector=_sel("com.android.chrome:id/url_bar"), assertion=AssertionType.VISIBLE),
+    ]
+    skipped = []
+    assert _flow_scenarios([TestCase("feedback_opens_browser", steps)], fm.pages, skipped) == []
+    assert skipped and skipped[0].skip
+    # Teeth: where the crawl saw the tap keep its page, the end is that page, and proved.
+    fm.page("Settings").element("feedback").stays = True
+    [sc] = _flow_scenarios([TestCase("feedback_stays", steps)], fm.pages, [])
+    assert [(c.page, c.op) for c in sc.calls] == [("Settings", "tap"), ("Settings", "is_displayed")]

@@ -43,7 +43,7 @@ from framework.codegen.emitters._espresso_common import (
     refuse_flutter,
 )
 from framework.codegen.emitters._kotlin_common import kotlin_str
-from framework.codegen.emitters._naming import camel, pascal
+from framework.codegen.emitters._naming import camel, pascal, screen_name
 from framework.codegen.framework_java import _methods, _var
 from framework.codegen.framework_kotlin import _kdoc, _kotlin_opt_str, kotlin_value
 from framework.codegen.framework_model import Call, FrameworkModel, PageDef, Scenario
@@ -71,7 +71,9 @@ def _env() -> Environment:
         keep_trailing_newline=True,
         undefined=StrictUndefined,
     )
-    env.filters.update(kotlin_str=kotlin_str, kotlin_opt_str=_kotlin_opt_str, kdoc=_kdoc, single_line=single_line)
+    env.filters.update(
+        kotlin_str=kotlin_str, kotlin_opt_str=_kotlin_opt_str, kdoc=_kdoc, single_line=single_line, screen=screen_name
+    )
     return env
 
 
@@ -111,12 +113,12 @@ def _page_locators(page: PageDef, toolkit: str) -> _Locators:
             loc.matchers[el.key] = matcher
         elif matcher:
             loc.missing[el.key] = (
-                f"Espresso cannot locate {label} on the {page.title} screen: the only locator it can express, "
+                f"Espresso cannot locate {label} on the {screen_name(page.title)}: the only locator it can express, "
                 f"{matcher}, matches another control there as well, so the test could act on the wrong one."
             )
         elif el.key not in loc.refused:
             loc.missing[el.key] = (
-                f"Espresso cannot locate {label} on the {page.title} screen: the crawl located it by XPath only, "
+                f"Espresso cannot locate {label} on the {screen_name(page.title)}: the crawl located it by XPath only, "
                 f"which Espresso has no matcher for."
             )
     return loc
@@ -129,8 +131,8 @@ def _unlocatable(fm: FrameworkModel, sc: Scenario, locators: Dict[str, _Locators
         page = fm.page(call.page)
         if call.op == "swipe":
             return (
-                f"It swipes on the {page.title} screen to get where it goes, and the Espresso kit does not swipe; "
-                "the Appium kits run it."
+                f"It swipes on the {screen_name(page.title)} to get where it goes, and the Espresso kit does not "
+                "swipe; the Appium kits run it."
             )
         key = page.identity if call.op == "is_displayed" else call.element
         loc = locators[page.name]
@@ -226,7 +228,7 @@ def _render_test_class(fm: FrameworkModel, page: PageDef, scenarios: List[Scenar
     return (
         "package mobiscout.tests\n\n"
         + "".join(f"import {i}\n" for i in sorted(imports))
-        + f"\n/**\n * Tests for the {_kdoc(page.title)} screen.\n *\n * {_HEADER}\n */\n"
+        + f"\n/**\n * Tests for the {_kdoc(screen_name(page.title))}.\n *\n * {_HEADER}\n */\n"
         + "@RunWith(AndroidJUnit4::class)\n"
         + f"class {page.name}Test : BaseTest() {{\n\n"
         + source

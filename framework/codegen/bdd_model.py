@@ -26,6 +26,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 
+from framework.codegen.emitters._naming import screen_name as screen
 from framework.codegen.framework_model import (
     Call,
     FrameworkModel,
@@ -172,12 +173,6 @@ def _label(page: PageDef, key: str) -> str:
     (:func:`readable_label`: "notifications bell", never ``home.notificationsBell``), else its key
     in words."""
     return _words(readable_label(page.element(key))) or key.replace("_", " ")
-
-
-def screen(title: str) -> str:
-    """A screen's title as prose names the screen: "Queue screen", and "Configure home screen" —
-    never "Configure home screen screen"."""
-    return title if title.lower().endswith(" screen") else f"{title} screen"
 
 
 def _screen(fm: FrameworkModel, page: PageDef) -> str:
