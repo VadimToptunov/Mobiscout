@@ -14,12 +14,13 @@ something to paper over with a local process.
 
 from __future__ import annotations
 
+import atexit
 import os
 import shutil
 import socket
 import subprocess
 import time
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from framework.crawler.errors import CrawlerDriverError
 from framework.health.preflight import appium_status
@@ -35,6 +36,9 @@ _READY_TIMEOUT_S = 40.0
 _READY_POLL_S = 0.5
 # What to do when auto-start fails: the user can still run Appium themselves or use a hub.
 _AUTOSTART_HINT = " Start Appium yourself (`appium`) and retry, or point 'server' at your Appium / cloud-grid hub."
+# How long a server child left behind by the server (WebDriverAgent's xcodebuild) gets
+# to exit on SIGTERM before it is SIGKILLed.
+_ORPHAN_GRACE_S = 5.0
 
 
 def _is_default_local(server: Optional[str]) -> bool:
@@ -103,6 +107,9 @@ class ManagedAppiumServer:
             self._proc = subprocess.Popen(cmd, **popen_kwargs)  # noqa: S603 - fixed argv, no shell
         except Exception as exc:  # a broken install / not actually executable
             raise CrawlerDriverError(f"Could not launch Appium ({self._executable}): {exc}.{_AUTOSTART_HINT}") from exc
+        # Whatever ends this Python process (a Ctrl-C mid-start, an error before the caller's
+        # teardown runs), the server and its WDA build must not outlive it.
+        atexit.register(self.stop)
 
         deadline = time.monotonic() + ready_timeout
         while time.monotonic() < deadline:
@@ -122,11 +129,18 @@ class ManagedAppiumServer:
         )
 
     def stop(self) -> None:
-        """Terminate the server (and its process group), best-effort and idempotent."""
+        """Terminate the server, its process group and every process it started that
+        left that group (WebDriverAgent's xcodebuild); best-effort and idempotent."""
+        atexit.unregister(self.stop)
         proc = self._proc
         self._proc = None
         if proc is None or proc.poll() is not None:
             return
+        # The xcuitest driver spawns WDA's `xcodebuild ... test-without-building` detached
+        # (its own session), so the group kill below never reaches it and, once the server
+        # dies, it is re-parented to launchd and keeps WDA + the simulator busy. Snapshot
+        # the server's process tree now, while those children still hang under it.
+        orphans = _descendants(proc.pid, _process_table()) if os.name != "nt" else {}
         try:
             if os.name != "nt":
                 os.killpg(os.getpgid(proc.pid), 15)  # SIGTERM the whole group
@@ -141,6 +155,71 @@ class ManagedAppiumServer:
                     proc.kill()
         except (ProcessLookupError, PermissionError, OSError):
             pass
+        _terminate_leftovers(orphans)
+
+
+def _process_table() -> Dict[int, Tuple[int, str]]:
+    """``{pid: (ppid, command)}`` for every process on this (POSIX) host, or ``{}`` if
+    ``ps`` can't be run — then only the server's own process group is stopped."""
+    try:
+        out = subprocess.run(
+            ["ps", "-axww", "-o", "pid=,ppid=,command="], capture_output=True, text=True, timeout=10
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    table: Dict[int, Tuple[int, str]] = {}
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            table[int(parts[0])] = (int(parts[1]), parts[2])
+    return table
+
+
+def _descendants(root: int, table: Dict[int, Tuple[int, str]]) -> Dict[int, str]:
+    """Every process below ``root`` in ``table`` (children, grandchildren, ...) as
+    ``{pid: command}`` — only processes this server started, never a same-named one."""
+    children: Dict[int, List[int]] = {}
+    for pid, (ppid, _command) in table.items():
+        children.setdefault(ppid, []).append(pid)
+    found: Dict[int, str] = {}
+    stack = list(children.get(root, []))
+    while stack:
+        pid = stack.pop()
+        if pid not in found:
+            found[pid] = table[pid][1]
+            stack.extend(children.get(pid, []))
+    return found
+
+
+def _still_running(snapshot: Dict[int, str]) -> List[int]:
+    """The pids from ``snapshot`` that are still alive running the same command — a pid
+    the OS has since handed to an unrelated process is left alone."""
+    table = _process_table()
+    return [pid for pid, command in snapshot.items() if pid in table and table[pid][1] == command]
+
+
+def _signal_all(pids: List[int], sig: int) -> None:
+    """Send ``sig`` to each pid, ignoring ones that are already gone."""
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+
+def _terminate_leftovers(snapshot: Dict[int, str], grace: float = _ORPHAN_GRACE_S) -> None:
+    """SIGTERM the server's children that outlived it, then SIGKILL any still up after
+    ``grace`` seconds. Only pids from ``snapshot`` (the server's own tree) are touched."""
+    alive = _still_running(snapshot)
+    if not alive:
+        return
+    logger.info("Stopping %d process(es) the auto-started Appium left behind: %s", len(alive), alive)
+    _signal_all(alive, 15)
+    deadline = time.monotonic() + grace
+    while alive and time.monotonic() < deadline:
+        time.sleep(0.1)
+        alive = _still_running({pid: snapshot[pid] for pid in alive})
+    _signal_all(alive, 9)
 
 
 def _unreachable_error(target: str, appium_installed: bool) -> CrawlerDriverError:
