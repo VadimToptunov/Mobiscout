@@ -52,6 +52,11 @@ ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf"
 _UI_SELECTOR_TEXT = re.compile(r'new UiSelector\(\)\.text\("((?:[^"\\]|\\.)*)"\)')
 
 
+# The XPath a kit waits on after a (re)launch for anything of its app on screen (framework_model.ready_xpath):
+# the app's first frame. Any screen of the model is something of the app.
+_READY = re.compile(r"//\*\[@package=|//XCUIElementTypeWindow//\*\[string-length")
+
+
 def _as_the_device_resolves(by: str, value: str) -> Tuple[str, str]:
     """One locator per element, however a kit spells it: ``new UiSelector().text("X")`` (the JVM
     and .NET kits) finds what ``//*[@text="X"]`` (the Python kits, the app model) finds."""
@@ -107,6 +112,8 @@ class _App:
             self.dialog = True
 
     def present(self, by: str, value: str) -> bool:
+        if by == "xpath" and _READY.match(value):  # a kit's "anything of the app on screen"
+            return self.running and not self.dialog and bool(self.screens[self.current])
         return self.running and not self.dialog and (by, value) in self.screens[self.current]
 
     def valid_input(self) -> bool:
@@ -309,6 +316,8 @@ class FakeAppiumServer:
         script = re.sub(r"^mobile:\s*", "mobile: ", script.strip())  # Appium accepts both spellings
         if script in ("mobile: scroll", "mobile: scrollGesture"):
             return False  # nothing further below the fold
+        if script in ("mobile: swipe", "mobile: swipeGesture"):
+            return False  # no pager here
         if script == "mobile: isKeyboardShown":
             return False
         if script == "mobile: hideKeyboard":

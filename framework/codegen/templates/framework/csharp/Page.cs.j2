@@ -65,22 +65,25 @@ public sealed class {{ page.class_name }}({{ driver }} driver) : BasePage(driver
         Tap({{ m.key | cs_str }});
         return new {{ m.target }}(Driver);
     }
-{% else %}
+{% elif m.stays %}
     /// <summary>Tap {{ m.label | xmldoc }}.</summary>
     public {{ page.class_name }} Tap{{ m.pascal }}()
     {
         Tap({{ m.key | cs_str }});
         return this;
     }
+{% else %}
+    /// <summary>Tap {{ m.label | xmldoc }}. Where it leads is not known, so it returns no page.</summary>
+    public void Tap{{ m.pascal }}() => Tap({{ m.key | cs_str }});
 {% endif %}
 {% elif m.kind == "tap_item" %}
-    /// <summary>Tap item <paramref name="index"/> (0 = the first) of {{ m.label | xmldoc }}{% if m.target %} — opens the {{ m.target_title | xmldoc }} screen{% endif %}.</summary>
-    public {{ m.target or page.class_name }} Tap{{ m.pascal }}(int index)
+    /// <summary>Tap item <paramref name="index"/> (0 = the first) of {{ m.label | xmldoc }}{% if m.target %} — opens the {{ m.target_title | xmldoc }} screen{% endif %}.{% if not m.target and not m.stays %} Where it leads is not known, so it returns no page.{% endif %}</summary>
+    public {% if m.target %}{{ m.target }}{% elif m.stays %}{{ page.class_name }}{% else %}void{% endif %} Tap{{ m.pascal }}(int index)
     {
         TapItem({{ m.key | cs_str }}, index);
 {% if m.target %}
         return new {{ m.target }}(Driver);
-{% else %}
+{% elif m.stays %}
         return this;
 {% endif %}
     }

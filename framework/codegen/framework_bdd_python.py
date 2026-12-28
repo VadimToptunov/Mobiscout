@@ -55,6 +55,7 @@ def _fn_name(d: StepDef) -> str:
         "is_enabled": f"{el}_is_enabled",
         "app_running": "app_is_running",
         "back": "go_back",
+        "swipe": f"swipe_{d.sample}",
     }[d.op]
 
 
@@ -81,6 +82,7 @@ def _body(bm: BddModel, d: StepDef, driver: str) -> Tuple[List[str], Set[str]]:
         "is_enabled": f"assert {page.class_name}({driver}).{el}_is_enabled()",
         "app_running": f"assert {page.class_name}({driver}).is_app_running()",
         "back": f"{page.class_name}({driver}).go_back()",
+        "swipe": f"{page.class_name}({driver}).swipe({py_value(d.sample)})",
     }[d.op]
     return [call], {d.page}
 

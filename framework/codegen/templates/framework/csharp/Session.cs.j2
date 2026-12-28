@@ -156,6 +156,7 @@ public static class Session
 {% else %}
         apps.ActivateApp(App);
 {% endif %}
+        MobileTests.Pages.BasePage.WaitUntilReady(Driver); // its first screen drawn and loaded
     }
 
     /// <summary>Close the session, if one is open.</summary>
@@ -315,6 +316,7 @@ public static class Session
 {% else %}
         Driver.ActivateApp(App);
 {% endif %}
+        MobileTests.Pages.BasePage.WaitUntilReady(Driver); // its first screen drawn and loaded
     }
 
     /// <summary>Close the session, if one is open.</summary>

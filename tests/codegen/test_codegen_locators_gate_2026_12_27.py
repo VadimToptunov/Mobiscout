@@ -137,7 +137,11 @@ def test_ios_tab_sharing_its_name_with_the_heading_is_located_by_type_and_named_
     tab = next(
         e
         for e in fm.pages[0].elements
-        if e.selector.value.startswith('//*[@name="Markets" and @type="XCUIEl' 'ementTypeButton"]')
+        # behind its label in the tab bar (IOS-TAB-TRANSIENT-LOCATOR)
+        if any(
+            t.value.startswith('//*[@name="Markets" and @type="XCUIEl' 'ementTypeButton"]')
+            for t in [e.selector, *e.selector.fallbacks]
+        )
     )
     assert tab.key == "markets_tab"  # never "1", its XCUI value when selected
 

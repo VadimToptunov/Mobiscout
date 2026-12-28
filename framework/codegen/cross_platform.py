@@ -82,6 +82,7 @@ def merge_platform_models(models: Dict[str, FrameworkModel]) -> FrameworkModel:
         scenarios=scenarios,
         skipped=skipped,
         apps={p: PlatformApp(fm.app_package, fm.app_activity, list(fm.launch_args)) for p, fm in models.items()},
+        busy={p: xpath for fm in models.values() for p, xpath in fm.busy.items()},
     )
 
 

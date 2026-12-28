@@ -127,6 +127,11 @@ def _unlocatable(fm: FrameworkModel, sc: Scenario, locators: Dict[str, _Locators
     Raises when it uses a locator Espresso refuses outright (a Compose testTag)."""
     for call in sc.calls:
         page = fm.page(call.page)
+        if call.op == "swipe":
+            return (
+                f"It swipes on the {page.title} screen to get where it goes, and the Espresso kit does not swipe; "
+                "the Appium kits run it."
+            )
         key = page.identity if call.op == "is_displayed" else call.element
         loc = locators[page.name]
         if not key or key in loc.matchers:

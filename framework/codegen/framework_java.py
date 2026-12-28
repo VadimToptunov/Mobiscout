@@ -26,7 +26,7 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from framework.codegen.emitters._java_common import by_expr, java_str
 from framework.codegen.emitters._naming import camel, pascal
-from framework.codegen.framework_model import Call, FrameworkModel, PageDef, Scenario, doc_label, repeated
+from framework.codegen.framework_model import Call, FrameworkModel, PageDef, Scenario, doc_label, kit_xpaths, repeated
 from framework.codegen.launch_args import intent_extras
 from framework.codegen.ir import Selector
 
@@ -131,6 +131,7 @@ def _methods(fm: FrameworkModel, page: PageDef) -> List[dict]:
                     "kind": "tap_item" if e.collection else "tap",
                     "target": target.class_name if target else None,
                     "target_title": target.title if target else None,
+                    "stays": e.stays,
                 }
             )
         if e.collection:  # a list: how many items, one by index, one by the text it shows
@@ -202,6 +203,8 @@ def _render_call(
         lines.append(f"assertTrue({var}.isAppRunning());")
     elif call.op == "back":
         lines.append(f"{var}.goBack();")
+    elif call.op == "swipe":
+        lines.append(f"{var}.swipe({java_str(call.value or '')});")
     return lines
 
 
@@ -258,10 +261,22 @@ def _render_test_class(fm: FrameworkModel, page: PageDef, scenarios: List[Scenar
 
 
 def platform_context(fm: FrameworkModel) -> dict:
-    """Template context for a cross-platform kit (``multi``: pick the platform at run time), and
-    whether any page has a list (``lists``: the base page grows its list helpers)."""
+    """Template context for a cross-platform kit (``multi``: pick the platform at run time), whether
+    any page has a list (``lists``: the base page grows its list helpers), and per platform what shows
+    the app is busy and that it has drawn its first screen (``busy_by``, ``ready_by``; ``busy`` and
+    ``ready`` on the model's own platform — see :func:`kit_xpaths`)."""
     lists = any(e.collection for p in fm.pages for e in p.elements)
-    return {"multi": bool(fm.apps), "apps": fm.apps, "platforms": list(fm.apps), "lists": lists}
+    busy, ready = kit_xpaths(fm)
+    return {
+        "multi": bool(fm.apps),
+        "apps": fm.apps,
+        "platforms": list(fm.apps),
+        "lists": lists,
+        "busy_by": busy,
+        "ready_by": ready,
+        "busy": busy.get(fm.platform.value, ""),
+        "ready": ready.get(fm.platform.value, ""),
+    }
 
 
 def render_java_pages(fm: FrameworkModel) -> Dict[str, str]:
@@ -270,10 +285,9 @@ def render_java_pages(fm: FrameworkModel) -> Dict[str, str]:
     ctx = platform_context(fm)
     platform = fm.platform.value
     ios = platform == "ios"
-    busy = "//XCUIElementTypeActivityIndicator" if ios else "//android.widget.ProgressBar"
     files: Dict[str, str] = {
         f"{_SRC}/pages/BasePage.java": env.get_template("BasePage.java.j2").render(
-            ios=ios, busy=busy, app_package=fm.app_package, **ctx
+            ios=ios, app_package=fm.app_package, **ctx
         ),
     }
     if fm.apps:

@@ -57,6 +57,7 @@ def _method(d: StepDef) -> str:
         "is_enabled": f"{camel(d.element or '')}IsEnabled",
         "app_running": "appIsRunning",
         "back": "goBack",
+        "swipe": f"swipe{pascal(d.sample or '')}",
     }[d.op]
 
 
@@ -85,6 +86,7 @@ def _call(bm: BddModel, d: StepDef, new: str, driver: str) -> Tuple[str, Set[str
         "is_enabled": f"assertTrue({obj}.{camel(el)}IsEnabled())",
         "app_running": f"assertTrue({obj}.isAppRunning())",
         "back": f"{obj}.goBack()",
+        "swipe": f"{obj}.swipe({java_str(d.sample or '') if new else kotlin_str(d.sample or '')})",
     }[d.op]
     return statement, {cls}
 

@@ -61,6 +61,7 @@ def _statements(bm: BddModel, d: StepDef) -> Tuple[List[str], Set[str]]:
         "is_enabled": f"expect(await {var}.{camel(el)}IsEnabled()).toBe(true);",
         "app_running": f"expect(await {var}.isAppRunning()).toBe(true);",
         "back": f"await {var}.goBack();",
+        "swipe": f"await {var}.swipe({js_value(d.sample)});",
     }[d.op]
     return [statement], {d.page}
 

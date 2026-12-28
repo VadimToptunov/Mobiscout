@@ -6,6 +6,8 @@ from appium.options.ios import XCUITestOptions
 {% else %}
 from appium.options.android import UiAutomator2Options
 {% endif %}
+
+from pages.base_page import BasePage
 {% endmacro %}
 
 {# Which device the session drives. ``ios``: "yes" | "no" | "multi" (PLATFORM decides at run time). #}
@@ -167,7 +169,8 @@ class Session:
         self._driver = None
 
     def restart_app(self):
-        """The live session with the app cold-restarted, so the test begins clean."""
+        """The live session with the app cold-restarted — and ready: its first screen drawn and
+        loaded — so the test begins clean."""
         driver = self._live()
         try:
             driver.terminate_app(APP)
@@ -178,6 +181,7 @@ class Session:
 {% else %}
         driver.activate_app(APP)
 {% endif %}
+        BasePage(driver).wait_until_ready()
         return driver
 
     def close(self):
@@ -217,7 +221,7 @@ from appium import webdriver
 from appium.options.android import UiAutomator2Options
 from appium.options.ios import XCUITestOptions
 
-from pages.base_page import APPS, PLATFORM
+from pages.base_page import APPS, PLATFORM, BasePage
 {% endmacro %}
 
 {% macro options_multi(apps) %}

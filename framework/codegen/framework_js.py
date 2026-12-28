@@ -127,6 +127,7 @@ def _methods(fm: FrameworkModel, page: PageDef) -> List[dict]:
                     "target": target.class_name if target else None,
                     "target_var": _var(target) if target else None,
                     "target_title": target.title if target else None,
+                    "stays": e.stays,
                 }
             )
         if e.collection:  # a list: how many items, one by index, one by the text it shows
@@ -172,6 +173,8 @@ def _render_call(fm: FrameworkModel, call: Call) -> str:
         return f"expect(await {var}.isAppRunning()).toBe(true);"
     if call.op == "back":
         return f"await {var}.goBack();"
+    if call.op == "swipe":
+        return f"await {var}.swipe({js_str(call.value or '')});"
     return f"expect(await {var}.{camel(el)}IsEnabled()).toBe(true);"  # is_enabled
 
 
@@ -258,12 +261,11 @@ def render_js(fm: FrameworkModel) -> Dict[str, str]:
     env = _env()
     platform = fm.platform.value
     ios = platform == "ios"
-    busy = "//XCUIElementTypeActivityIndicator" if ios else "//android.widget.ProgressBar"
     files: Dict[str, str] = {
         "package.json": package_json(suite_platforms(fm)),
         "wdio.conf.js": render_wdio_conf(fm, cucumber=False),
         f"{_PAGES}/base.page.js": env.get_template("base.page.js.j2").render(
-            ios=ios, busy=busy, app_package=fm.app_package, **platform_context(fm)
+            ios=ios, app_package=fm.app_package, **platform_context(fm)
         ),
     }
     page_tpl = env.get_template("page.js.j2")

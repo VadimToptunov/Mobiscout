@@ -367,9 +367,9 @@ class CoverageReport:
 
     @property
     def swipe_only_path(self) -> List[ScreenCoverage]:
-        """Screens the crawl's record reaches from the entry only through a swipe: no generated
-        test makes one yet, so none reaches them either."""
-        return [s for s in self.screens if not s.has_path and s.by_swipe]
+        """Screens the crawl's record reaches from the entry only through a swipe, and no test of the
+        kit reaches by swiping there."""
+        return [s for s in self.screens if not s.has_path and s.by_swipe and not s.tested]
 
     @property
     def dead_ends(self) -> List[ScreenCoverage]:

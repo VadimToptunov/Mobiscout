@@ -41,16 +41,20 @@ class {{ page.class_name }} extends BasePage {
 {% for m in methods %}
 
 {% if m.kind == "tap" %}
-    /** Tap {{ m.label | jsdoc }}{% if m.target %} — opens the {{ m.target_title | jsdoc }} screen{% endif %}. */
+    /** Tap {{ m.label | jsdoc }}{% if m.target %} — opens the {{ m.target_title | jsdoc }} screen{% endif %}.{% if not m.target_var and not m.stays %} Where it leads is not known, so it returns no page.{% endif %} */
     async tap{{ m.pascal }}() {
         await this._tap({{ m.key | js_str }});
+{% if m.target_var or m.stays %}
         return {{ m.target_var or "this" }};
+{% endif %}
     }
 {% elif m.kind == "tap_item" %}
-    /** Tap item `index` (0 = the first) of {{ m.label | jsdoc }}{% if m.target %} — opens the {{ m.target_title | jsdoc }} screen{% endif %}. */
+    /** Tap item `index` (0 = the first) of {{ m.label | jsdoc }}{% if m.target %} — opens the {{ m.target_title | jsdoc }} screen{% endif %}.{% if not m.target_var and not m.stays %} Where it leads is not known, so it returns no page.{% endif %} */
     async tap{{ m.pascal }}(index) {
         await this._tapItem({{ m.key | js_str }}, index);
+{% if m.target_var or m.stays %}
         return {{ m.target_var or "this" }};
+{% endif %}
     }
 {% elif m.kind == "items" %}
     /** How many items of {{ m.label | jsdoc }} are on screen. */

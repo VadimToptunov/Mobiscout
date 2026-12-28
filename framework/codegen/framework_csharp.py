@@ -139,6 +139,8 @@ def _render_call(fm: FrameworkModel, call: Call, declared: Set[str], later_pages
         lines.append(f"{var}.Enter{el}({cs_value(call.value)});")
     elif call.op == "back":
         lines.append(f"{var}.GoBack();")
+    elif call.op == "swipe":
+        lines.append(f"{var}.Swipe({cs_str(call.value or '')});")
     elif call.op == "text_is":
         lines.append(f"Assert.That({var}.{el}Text(), Is.EqualTo({cs_str(call.value or '')}));")
     else:
@@ -190,7 +192,6 @@ def _base(fm: FrameworkModel, reqnroll: bool) -> Dict[str, str]:
     ctx = platform_context(fm)
     # One suite for both platforms drives either, so it holds the common driver type.
     driver = "AppiumDriver" if fm.apps else ("IOSDriver" if ios else "AndroidDriver")
-    busy = "//XCUIElementTypeActivityIndicator" if ios else "//android.widget.ProgressBar"
     files: Dict[str, str] = {
         "MobileTests.csproj": env.get_template("MobileTests.csproj.j2").render(versions=VERSIONS, reqnroll=reqnroll),
         "Support/Session.cs": env.get_template("Session.cs.j2").render(
@@ -202,7 +203,7 @@ def _base(fm: FrameworkModel, reqnroll: bool) -> Dict[str, str]:
             **ctx,
         ),
         "Pages/BasePage.cs": env.get_template("BasePage.cs.j2").render(
-            ios=ios, driver=driver, busy=busy, app_package=fm.app_package, **ctx
+            ios=ios, driver=driver, app_package=fm.app_package, **ctx
         ),
     }
     if fm.apps:
@@ -254,6 +255,7 @@ def _step_method(d: StepDef) -> str:
         "is_enabled": f"{el}IsEnabled",
         "app_running": "AppIsRunning",
         "back": "GoBack",
+        "swipe": f"Swipe{pascal(d.sample or '')}",
     }[d.op]
 
 
@@ -273,6 +275,7 @@ def _step_body(bm: BddModel, d: StepDef) -> Tuple[str, Set[str]]:
         "enter": f"{obj}.Enter{el}(Unescape(value))",
         "enter_long": f"{obj}.Enter{el}({cs_value(d.sample)})",
         "back": f"{obj}.GoBack()",
+        "swipe": f"{obj}.Swipe({cs_value(d.sample)})",
         "text_is": f"Assert.That({obj}.{el}Text(), Is.EqualTo(Unescape(value)))",
         "is_displayed": f"Assert.That({obj}.IsDisplayed(), Is.True)",
         "stays": f"Assert.That({obj}.IsDisplayed(), Is.True)",

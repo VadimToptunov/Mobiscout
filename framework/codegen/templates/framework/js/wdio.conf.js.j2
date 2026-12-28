@@ -28,6 +28,8 @@ await driver.execute('mobile: startActivity', {
 import { execFileSync } from 'node:child_process';
 {% endif %}
 
+import { waitUntilReady } from './test/pageobjects/base.page.js';
+
 {% if multi %}
 /** Which platform this run drives — one suite serves both (MOBISCOUT_PLATFORM: android | ios). */
 const PLATFORM = (process.env.MOBISCOUT_PLATFORM ?? {{ platforms[0] | js_str }}).toLowerCase();
@@ -243,5 +245,6 @@ export const config = {
 {% else %}
         await driver.activateApp(APP);
 {% endif %}
+        await waitUntilReady(); // its first screen drawn and loaded
     },
 };

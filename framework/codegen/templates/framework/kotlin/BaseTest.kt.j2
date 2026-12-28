@@ -26,6 +26,7 @@ abstract class BaseTest {
             // the app was not running
         }
         {{ launch.relaunch("Session.driver", "Session.APP", "Session.apps.activateApp(Session.APP)", None, None, None, None, apps) | indent(8) }}
+        mobiscout.pages.BasePage.waitUntilReady(Session.driver) // its first screen drawn and loaded
     }
 
     /** Skip the calling test unless this run drives [platform] (Back is Android-only). */
@@ -61,6 +62,7 @@ abstract class BaseTest {
             // the app was not running
         }
         {{ launch.relaunch("driver", "Session.APP", "driver.activateApp(Session.APP)", "ios" if ios else "android", app_package, app_activity, launch_args, {}) | indent(8) }}
+        mobiscout.pages.BasePage.waitUntilReady(driver) // its first screen drawn and loaded
     }
 }
 {% endif %}
