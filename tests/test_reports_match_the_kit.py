@@ -268,7 +268,7 @@ def test_a_swipe_only_onboarding_is_named_as_the_gap(tmp_path):
     _, cov = _kit(_onboarding(), tmp_path)
     [line] = cov["not_explored"]
     assert line["reason"] == "swipe_only"
-    assert "has a pager the crawl does not swipe (**page 1 of 3.**)" in line["text"]
+    assert "has a pager the crawl did not page through (**page 1 of 3.**)" in line["text"]
 
 
 def test_an_alert_held_first_screen_says_no_tap_got_off_it(tmp_path):

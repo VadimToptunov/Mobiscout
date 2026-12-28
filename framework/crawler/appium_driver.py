@@ -374,13 +374,16 @@ class IOSCrawlerDriver:
         except Exception:
             try:
                 size = self._driver.get_window_size()
-                x = size["width"] // 2
-                lo, hi = int(size["height"] * 0.75), int(size["height"] * 0.25)
-                from_y, to_y = (lo, hi) if direction == "down" else (hi, lo)
-                self._driver.execute_script(
-                    "mobile: dragFromToForDuration",
-                    {"fromX": x, "fromY": from_y, "toX": x, "toY": to_y, "duration": 0.4},
-                )
+                x, y = size["width"] // 2, size["height"] // 2
+                if direction in ("right", "left"):  # a pager's next / previous page
+                    near, far = int(size["width"] * 0.85), int(size["width"] * 0.15)
+                    from_x, to_x = (near, far) if direction == "right" else (far, near)
+                    drag = {"fromX": from_x, "fromY": y, "toX": to_x, "toY": y, "duration": 0.4}
+                else:
+                    lo, hi = int(size["height"] * 0.75), int(size["height"] * 0.25)
+                    from_y, to_y = (lo, hi) if direction == "down" else (hi, lo)
+                    drag = {"fromX": x, "fromY": from_y, "toX": x, "toY": to_y, "duration": 0.4}
+                self._driver.execute_script("mobile: dragFromToForDuration", drag)
             except Exception:
                 pass
         self._settle_wait()

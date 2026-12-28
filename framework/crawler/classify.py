@@ -22,11 +22,12 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple, cast
 
-from framework.crawler.app_crawler import CrawlElement
+from framework.crawler.app_crawler import CrawlElement, CrawlScreen
 
 if TYPE_CHECKING:
     from framework.ml.element_classifier import ElementClassifier
@@ -358,4 +359,31 @@ def reset_cache() -> Optional[object]:
     global _model
     _model = _UNSET
     _classify_cache.clear()
+    return None
+
+
+# What marks a pager on a screen, a control the crawl swipes rather than taps: a pager widget (an
+# Android ViewPager, an iOS page indicator), a label saying the screen is one page of several or to
+# swipe on, or a scrollable element labelled as one item of several ("wonder 1 of 8"; not a tab's
+# "Tab 2 of 4", which a tap selects).
+_PAGER_CLASSES = ("ViewPager", "ViewPager2", "PageIndicator", "XCUIElementTypePageIndicator")
+# The pager classes whose bounds are the pages themselves (an indicator or a label is only beside them).
+PAGER_WIDGETS = ("ViewPager", "ViewPager2")
+_PAGER_LABEL = re.compile(r"\bpage \d+ of \d+\b|\bswipe (?:left|right)\b", re.I)
+_ITEM_OF = re.compile(r"\b(?!tab\b)\w+ \d+ of \d+\b", re.I)
+
+
+def pager(screen: CrawlScreen, app_package: str) -> Optional[CrawlElement]:
+    """The app's pager on ``screen`` (see ``_PAGER_CLASSES``), or None. Works the same on Android
+    Views, Compose, iOS and Flutter: each reads as a pager class or as a page label."""
+    for e in screen.elements:
+        if e.package not in ("", app_package):
+            continue
+        label = (e.content_desc or e.text or "").strip()
+        if (
+            e.class_name.rsplit(".", 1)[-1] in _PAGER_CLASSES
+            or _PAGER_LABEL.search(label)
+            or (e.scrollable and _ITEM_OF.search(label))
+        ):
+            return e
     return None

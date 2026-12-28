@@ -815,6 +815,8 @@ def _not_covered_section(coverage: Any, not_generated: int) -> List[str]:
         gaps.append(f"{len(coverage.screens_untested)} reachable screen(s) that no test exercises")
     if coverage.no_path:
         gaps.append(f"{len(coverage.no_path)} screen(s) mapped with no recorded path from the entry screen")
+    if coverage.swipe_only_path:
+        gaps.append(f"{len(coverage.swipe_only_path)} screen(s) the crawl reached only by a swipe, which no test makes")
     if not gaps and not not_generated:
         return []
     lines = ["## Not covered", ""]

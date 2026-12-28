@@ -291,10 +291,19 @@ class AdbCrawlerDriver:
         720x1280 phone and on *any* device in landscape — Android drops a motion
         event that starts outside the display, so the scroll was a silent no-op and
         everything below the fold went uncrawled.
+
+        ``right`` reveals what lies to the right — a pager's next page (swipe from right to left
+        across the middle of the screen) — and ``left`` goes back a page.
         """
         w, h = self._screen_size()
         if w <= 0 or h <= 0:
             return  # unknown geometry — a blind swipe would likely be dropped anyway
+        if direction in ("right", "left"):
+            y, near, far = h // 2, int(w * 0.85), int(w * 0.15)
+            from_x, to_x = (near, far) if direction == "right" else (far, near)
+            self._run("shell", "input", "swipe", str(from_x), str(y), str(to_x), str(y), "300")
+            self._settle_wait()
+            return
         x, lo, hi = w // 2, int(h * 0.75), int(h * 0.25)
         from_y, to_y = (lo, hi) if direction == "down" else (hi, lo)
         self._run("shell", "input", "swipe", str(x), str(from_y), str(x), str(to_y), "300")
