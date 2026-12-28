@@ -87,6 +87,8 @@ class ManagedAppiumServer:
         self._executable = executable
         self._host = host
         self._proc: Optional[subprocess.Popen] = None
+        # The server's process tree, captured by the first stop() (see there).
+        self._orphans: Optional[Dict[int, str]] = None
         self.url: str = ""
 
     def start(self, ready_timeout: float = _READY_TIMEOUT_S) -> "ManagedAppiumServer":
@@ -130,32 +132,52 @@ class ManagedAppiumServer:
 
     def stop(self) -> None:
         """Terminate the server, its process group and every process it started that
-        left that group (WebDriverAgent's xcodebuild); best-effort and idempotent."""
-        atexit.unregister(self.stop)
+        left that group (WebDriverAgent's xcodebuild); best-effort and idempotent.
+
+        The safety nets (``_proc``, the snapshot and the atexit hook) are dropped only
+        once everything is down: an interrupt mid-stop (a second Ctrl-C while we wait)
+        leaves them in place, so a retry or the atexit hook finishes the job."""
         proc = self._proc
-        self._proc = None
-        if proc is None or proc.poll() is not None:
+        if proc is None:
             return
-        # The xcuitest driver spawns WDA's `xcodebuild ... test-without-building` detached
-        # (its own session), so the group kill below never reaches it and, once the server
-        # dies, it is re-parented to launchd and keeps WDA + the simulator busy. Snapshot
-        # the server's process tree now, while those children still hang under it.
-        orphans = _descendants(proc.pid, _process_table()) if os.name != "nt" else {}
+        if self._orphans is None:
+            if proc.poll() is not None:  # exited on its own before we ever stopped it
+                self._forget()
+                return
+            # The xcuitest driver spawns WDA's `xcodebuild ... test-without-building` detached
+            # (its own session), so the group kill below never reaches it and, once the server
+            # dies, it is re-parented to launchd and keeps WDA + the simulator busy. Snapshot
+            # the server's process tree now, while those children still hang under it; kept
+            # on self because a retry after the server died can no longer rebuild it.
+            self._orphans = _descendants(proc.pid, _process_table()) if os.name != "nt" else {}
+        if proc.poll() is None:  # a retry may find it already gone: never signal a reaped pid
+            _kill_server(proc)
+        _terminate_leftovers(self._orphans)
+        self._forget()
+
+    def _forget(self) -> None:
+        """Drop the stopped server's state and its atexit hook."""
+        self._proc = None
+        self._orphans = None
+        atexit.unregister(self.stop)
+
+
+def _kill_server(proc: subprocess.Popen) -> None:
+    """SIGTERM the server's whole process group (terminate on Windows), SIGKILL after 5 s."""
+    try:
+        if os.name != "nt":
+            os.killpg(os.getpgid(proc.pid), 15)  # SIGTERM the whole group
+        else:
+            proc.terminate()
         try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
             if os.name != "nt":
-                os.killpg(os.getpgid(proc.pid), 15)  # SIGTERM the whole group
+                os.killpg(os.getpgid(proc.pid), 9)  # SIGKILL
             else:
-                proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                if os.name != "nt":
-                    os.killpg(os.getpgid(proc.pid), 9)  # SIGKILL
-                else:
-                    proc.kill()
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
-        _terminate_leftovers(orphans)
+                proc.kill()
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
 
 
 def _process_table() -> Dict[int, Tuple[int, str]]:

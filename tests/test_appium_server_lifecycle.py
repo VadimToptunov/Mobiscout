@@ -174,16 +174,54 @@ def test_start_registers_an_atexit_stop_and_stop_unregisters_it(monkeypatch):
 
     class _Proc:
         pid = -1
+        returncode = None
 
         def poll(self):
-            return None
+            return self.returncode
 
-    monkeypatch.setattr(appium_server.subprocess, "Popen", lambda cmd, **kw: _Proc())
+    proc = _Proc()
+    monkeypatch.setattr(appium_server.subprocess, "Popen", lambda cmd, **kw: proc)
     server = ManagedAppiumServer("/fake/appium").start()
     assert registered == [server.stop]
-    server._proc = None  # nothing real to kill
+    proc.returncode = 0  # it has exited: nothing real to kill
     server.stop()
     assert unregistered == [server.stop]
+
+
+@posix_only
+def test_an_interrupted_stop_keeps_its_safety_nets_so_a_retry_finishes_the_job(tmp_path, real_start, monkeypatch):
+    """A second Ctrl-C while stop() waits for the server to exit must not orphan WDA for
+    good: the atexit hook stays registered and a retry still stops the detached child —
+    even though the server itself is dead by then and its tree can't be re-read."""
+    executable, pid_file = _fake_appium(tmp_path)
+    server = ManagedAppiumServer(executable).start(ready_timeout=10)
+    wda = _read_pid(pid_file)
+    proc = server._proc
+    real_wait = proc.wait
+
+    def _second_ctrl_c(timeout=None):
+        real_wait(timeout=timeout)  # the group SIGTERM lands: the server dies, WDA does not
+        raise KeyboardInterrupt
+
+    unregistered = []
+    monkeypatch.setattr(appium_server.atexit, "unregister", unregistered.append)
+    try:
+        proc.wait = _second_ctrl_c
+        with pytest.raises(KeyboardInterrupt):
+            server.stop()
+        assert proc.poll() is not None, "precondition: the server is gone, only WDA is left"
+        assert _alive(wda), "precondition: the interrupt landed before WDA was stopped"
+        assert unregistered == [], "an interrupted stop() dropped its atexit safety net"
+
+        proc.wait = real_wait
+        server.stop()  # what the atexit hook (or a caller's retry) does
+        assert _wait_gone(wda), f"detached child {wda} survived an interrupted stop() and its retry"
+        assert unregistered == [server.stop]
+    finally:
+        try:
+            os.kill(wda, 9)
+        except ProcessLookupError:
+            pass
 
 
 def test_ctrl_c_during_ios_session_start_stops_the_auto_started_server(monkeypatch):
