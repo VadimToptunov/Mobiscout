@@ -563,7 +563,7 @@ def _make_driver(config: Dict[str, Any]) -> Any:
                 process_args=config.get("process_args"),
                 answer_system_alerts=True,  # a crawl: get past a permission prompt (see the driver)
             )
-        except Exception:
+        except BaseException:  # a Ctrl-C during the (long) WDA session start included
             if managed is not None:
                 managed.stop()
             raise
@@ -586,7 +586,7 @@ def _make_driver(config: Dict[str, Any]) -> Any:
                     server=server,
                     extra_caps=config.get("extra_caps") or {},
                 )
-            except Exception:
+            except BaseException:  # a Ctrl-C during the session start included
                 if managed is not None:
                     managed.stop()
                 raise
@@ -727,12 +727,13 @@ def _crawl(config: Dict[str, Any], driver: Any = None, cancel: Optional[threadin
     owns = False
     if driver is None:
         driver, owns = _make_driver(config)
-    # Gate-passing instructions (login/OTP/biometric/permission) as JSON dicts from
-    # the CLI/plugin -> Waypoint objects, so the crawl explores behind gates.
-    from framework.crawler.waypoints import Waypoint
-
-    waypoints = [Waypoint(**w) for w in config.get("waypoints") or []]
     try:
+        # Gate-passing instructions (login/OTP/biometric/permission) as JSON dicts from
+        # the CLI/plugin -> Waypoint objects, so the crawl explores behind gates. Inside the
+        # try: a bad waypoint must still end the session and stop an auto-started Appium.
+        from framework.crawler.waypoints import Waypoint
+
+        waypoints = [Waypoint(**w) for w in config.get("waypoints") or []]
         # Opt-in device prep (grant permissions / reset state) before exploring;
         # self-gates on ``grant_permissions`` / ``reset_state`` and no-ops otherwise.
         from framework.devices.prepare import prepare_device
@@ -758,12 +759,15 @@ def _crawl(config: Dict[str, Any], driver: Any = None, cancel: Optional[threadin
         # Extra entry way: seed the graph from deeplinks the UI walk can't reach.
         return _seed_deeplinks(config, driver, result, waypoints, cancel)
     finally:
-        if owns and hasattr(driver, "quit"):
-            driver.quit()
-        # Stop any Appium server we auto-started for this crawl (attached by _make_driver).
-        managed = getattr(driver, "_managed_appium", None)
-        if managed is not None:
-            managed.stop()
+        try:
+            if owns and hasattr(driver, "quit"):
+                driver.quit()
+        finally:
+            # Stop any Appium server we auto-started for this crawl (attached by _make_driver),
+            # even if quitting the session failed.
+            managed = getattr(driver, "_managed_appium", None)
+            if managed is not None:
+                managed.stop()
 
 
 def _ios_crashes(config: Dict[str, Any], since: float) -> "List[tuple[str, bytes]]":
