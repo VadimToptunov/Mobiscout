@@ -12,7 +12,8 @@
  * 'appium:bundleId' = {{ model.app_package }}.
 {% else %}
  * wdio.conf.js with platformName 'Android', automationName 'UiAutomator2',
- * 'appium:appPackage' = {{ model.app_package }}.
+ * 'appium:appPackage' = {{ model.app_package }} and 'appium:autoGrantPermissions' = true
+ * (with noReset off, the session clears the app's data and that revokes its permissions).
 {% endif %}
  */
 
@@ -136,6 +137,15 @@ async function resetApp() {
     } catch (e) {
         // clearApp isn't supported by every driver/version — tolerate and rely on relaunch.
     }
+{% if model.platform.value != "ios" %}
+    try {
+        // Clearing revoked the app's runtime permissions: grant them again before it starts, or a
+        // permission dialog (Android 13+ asks to post notifications) covers it.
+        await driver.execute('mobile: changePermissions', { permissions: 'all', action: 'grant', appPackage: APP_PACKAGE });
+    } catch (e) {
+        // a driver without it: the test runs as before
+    }
+{% endif %}
 {% if model.launch_args %}
     // The crawl's launch arguments, again: a relaunch without them opens the gate they skip.
 {% if model.platform.value == "ios" %}

@@ -177,7 +177,8 @@ BUDGET_STOPS = ("step_budget", "time_budget", "novelty_plateau")
 # to a screen showing the tab bar, a screen it could read nothing on, a control opening
 # a screen the device returned nothing for, a control leading past the depth limit, a control
 # opening a terminal obstacle the crawl never goes past (see obstacles.terminal_obstacle),
-# controls a budget left untried, or the rest of the app after the device stopped answering.
+# controls a budget left untried, the rest of the app after the device stopped answering, or the
+# rest of the app behind a system alert the crawl may not answer (errors.SystemAlertError).
 # The kit's reports add two the walk does not note (coverage_report.with_untried_interactions):
 # a pager the crawl does not swipe, and a first screen no tap of the crawl got off.
 NOT_EXPLORED_REASONS = (
@@ -198,6 +199,7 @@ NOT_EXPLORED_REASONS = (
     "integrity_block",
     *BUDGET_STOPS,
     "device_error",
+    "system_alert",
     "swipe_only",
     "no_way_on",
 )
@@ -300,6 +302,9 @@ class CrawlResult:
     # and it did not lead back: the screen stayed, or the app was left. The evidence the
     # structural invariants need before they call a screen a trap or one-way.
     back_failed: List[str] = field(default_factory=list)
+    # Each system alert the crawl answered to go on (a permission prompt the page source does not
+    # show, see IOSCrawlerDriver), as "<its title> (tapped <button>)". The kit names each one.
+    system_alerts: List[str] = field(default_factory=list)
 
     def note_gap(
         self, reason: str, what: str = "", where: str = "", count: int = 1, leads_to: str = "", after_restart: str = ""

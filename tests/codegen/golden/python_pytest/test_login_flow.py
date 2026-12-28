@@ -223,6 +223,10 @@ def _make_driver():
     options.app_package = "com.example.app"
     options.app_activity = ".MainActivity"
     options.set_capability("noReset", False)
+    # The session clears the app's data (noReset is off), which revokes its runtime permissions;
+    # this grants them again before the app starts, so a permission dialog (Android 13+ asks to
+    # post notifications) does not cover it.
+    options.set_capability("autoGrantPermissions", True)
     # Starting a session is by far the slow part (~30 s vs a ~3 s app-data reset, measured),
     # and on a loaded machine UiAutomator2's server occasionally misses the default 30 s and
     # the session ERRORS before the test runs ("instrumentation process cannot be
@@ -241,6 +245,19 @@ def _make_driver():
     return webdriver.Remote(_server, options=options)
 
 
+def _grant_permissions(drv):
+    """Grant the app every runtime permission it asks for. Clearing its data revoked them, and the
+    permission dialog (Android 13+ asks to post notifications) would cover the app in every test.
+    A driver without the command: the test runs as before."""
+    try:
+        drv.execute_script(
+            "mobile: changePermissions",
+            {"permissions": "all", "action": "grant", "appPackage": "com.example.app"},
+        )
+    except Exception:
+        pass
+
+
 def _reset_app(drv):
     """Return the app to first-run state before a test.
 
@@ -257,6 +274,7 @@ def _reset_app(drv):
         return
     try:
         drv.execute_script("mobile: clearApp", {"appId": "com.example.app"})
+        _grant_permissions(drv)
         # Relaunch by explicit component, not activateApp: an app that declares more than one
         # launcher entry (a debug build shipping LeakCanary adds a second icon) makes
         # Android's launcher resolution ambiguous, and activateApp then quietly fails —

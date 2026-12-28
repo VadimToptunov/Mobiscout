@@ -94,3 +94,39 @@ def test_a_re_rendered_element_goes_stale_once_and_a_re_find_works():
         assert status == 404 and err["error"] == "stale element reference"
         assert _tap(server, sid, "go")[0] == 200
         assert _call(server, "POST", f"/session/{sid}/elements", {"using": "id", "value": "arrived"})[1]
+
+
+def _finds(server, sid, rid):
+    return _call(server, "POST", f"/session/{sid}/elements", {"using": "id", "value": rid})[1]
+
+
+def _execute(server, sid, script, params=None):
+    return _call(server, "POST", f"/session/{sid}/execute/sync", {"script": script, "args": [params or {}]})
+
+
+def _start_app(server, sid):
+    _call(server, "POST", f"/session/{sid}/appium/device/terminate_app", {"appId": "x"})
+    _call(server, "POST", f"/session/{sid}/appium/device/activate_app", {"appId": "x"})
+
+
+def test_a_permission_granted_before_the_app_starts_keeps_its_dialog_off():
+    asks = {**MODEL, "asks_permission": True}
+    with FakeAppiumServer(asks) as server:
+        caps = {"capabilities": {"alwaysMatch": {"appium:noReset": True, "appium:autoLaunch": False}}}
+        sid = _call(server, "POST", "/session", caps)[1]["sessionId"]
+        _execute(server, sid, "mobile: changePermissions", {"permissions": "all", "action": "grant"})
+        _start_app(server, sid)
+        assert _finds(server, sid, "go")
+
+
+def test_a_grant_after_the_app_asked_leaves_its_dialog_over_it():
+    # The pessimistic case the kits must not rely on: the session started the app, the dialog came
+    # up, and neither the grant nor a restart of the app (another package's dialog) takes it down.
+    asks = {**MODEL, "asks_permission": True}
+    with FakeAppiumServer(asks) as server:
+        sid = _call(server, "POST", "/session", {"capabilities": {"alwaysMatch": {"appium:noReset": True}}})[1][
+            "sessionId"
+        ]
+        _execute(server, sid, "mobile: changePermissions", {"permissions": "all", "action": "grant"})
+        _start_app(server, sid)
+        assert _finds(server, sid, "go") == []

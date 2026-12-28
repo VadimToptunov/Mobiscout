@@ -47,6 +47,9 @@ public abstract class BaseTest {
             // Don't wait for the UI to go idle after every command: a live app rarely does.
             ios.setSetting("waitForIdleTimeout", 0);
             ios.setSetting("animationCoolOffTimeout", 0);
+            // Tap a system alert's "Allow..." button whenever one comes up, so a permission prompt (a
+            // fresh install asks to send notifications) does not cover the app. Never "Don't Allow".
+            ios.setSetting("autoClickAlertSelector", "**/XCUIElementTypeButton[`label BEGINSWITH 'Allow'`]");
             driver = ios;
         } else {
             UiAutomator2Options options = new UiAutomator2Options()
@@ -59,11 +62,22 @@ public abstract class BaseTest {
             options.setCapability("appium:optionalIntentArguments", {{ apps["android"].launch_args | join(" ") | java_str }});
 {% endif %}
             options.setCapability("appium:disableWindowAnimation", true); // animations only cost time
+            // Don't start the app with the session: it would ask for a permission before the grant
+            // below, which is not known to take that dialog down. Each test starts the app after the grant.
+            options.setCapability("appium:autoLaunch", false);
             device().forEach(options::setCapability); // which device: see device()
             AndroidDriver android = new AndroidDriver(server, options);
             // Don't wait for the UI to go idle after every command: a live app rarely does, and
             // UiAutomator2 would otherwise stall up to 10 s per command.
             android.setSetting("waitForIdleTimeout", 100);
+            // Grant the app every runtime permission it asks for, so a permission dialog (Android 13+
+            // asks to post notifications on a fresh install) does not cover it. appium:autoGrantPermissions
+            // would not: it grants only when Appium installs or resets the app, and noReset keeps it.
+            try {
+                android.executeScript("mobile: changePermissions", Map.of("permissions", "all", "action", "grant"));
+            } catch (RuntimeException ignored) {
+                // a driver without it: the tests run as before
+            }
             driver = android;
         }
     }
@@ -164,6 +178,9 @@ public abstract class BaseTest {
         // Don't wait for the UI to go idle after every command: a live app rarely does.
         driver.setSetting("waitForIdleTimeout", 0);
         driver.setSetting("animationCoolOffTimeout", 0);
+        // Tap a system alert's "Allow..." button whenever one comes up, so a permission prompt (a
+        // fresh install asks to send notifications) does not cover the app. Never "Don't Allow".
+        driver.setSetting("autoClickAlertSelector", "**/XCUIElementTypeButton[`label BEGINSWITH 'Allow'`]");
 {% else %}
         UiAutomator2Options options = new UiAutomator2Options()
                 .setAppPackage(APP)
@@ -175,11 +192,22 @@ public abstract class BaseTest {
         options.setCapability("appium:optionalIntentArguments", {{ launch_args | join(" ") | java_str }});
 {% endif %}
         options.setCapability("appium:disableWindowAnimation", true); // animations only cost time
+        // Don't start the app with the session: it would ask for a permission before the grant
+        // below, which is not known to take that dialog down. Each test starts the app after the grant.
+        options.setCapability("appium:autoLaunch", false);
         device().forEach(options::setCapability); // which device: see device()
         driver = new AndroidDriver(URI.create(SERVER).toURL(), options);
         // Don't wait for the UI to go idle after every command: a live app rarely does, and
         // UiAutomator2 would otherwise stall up to 10 s per command.
         driver.setSetting("waitForIdleTimeout", 100);
+        // Grant the app every runtime permission it asks for, so a permission dialog (Android 13+
+        // asks to post notifications on a fresh install) does not cover it. appium:autoGrantPermissions
+        // would not: it grants only when Appium installs or resets the app, and noReset keeps it.
+        try {
+            driver.executeScript("mobile: changePermissions", Map.of("permissions", "all", "action", "grant"));
+        } catch (RuntimeException ignored) {
+            // a driver without it: the tests run as before
+        }
 {% endif %}
     }
 

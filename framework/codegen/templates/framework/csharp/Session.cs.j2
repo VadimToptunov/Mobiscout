@@ -212,6 +212,9 @@ public static class Session
             // Don't wait for the UI to go idle after every command: a live app rarely does.
             iosSession.SetSetting("waitForIdleTimeout", 0);
             iosSession.SetSetting("animationCoolOffTimeout", 0);
+            // Tap a system alert's "Allow..." button whenever one comes up, so a permission prompt (a
+            // fresh install asks to send notifications) does not cover the app. Never "Don't Allow".
+            iosSession.SetSetting("autoClickAlertSelector", "**/XCUIElementTypeButton[`label BEGINSWITH 'Allow'`]");
             return iosSession;
         }
         var android = new AppiumOptions { PlatformName = "Android", AutomationName = AutomationName.AndroidUIAutomator2 };
@@ -223,12 +226,27 @@ public static class Session
         android.AddAdditionalAppiumOption("optionalIntentArguments", {{ apps["android"].launch_args | join(" ") | cs_str }});
 {% endif %}
         android.AddAdditionalAppiumOption("disableWindowAnimation", true); // animations only cost time
+        // Don't start the app with the session: it would ask for a permission before the grant
+        // below, which is not known to take that dialog down. Each test starts the app after the grant.
+        android.AddAdditionalAppiumOption("autoLaunch", false);
         android.AddAdditionalAppiumOption("noReset", true); // keep app data; each test restarts the app itself
         PickDevice(android);
         var androidSession = new AndroidDriver(Server, android);
         // Don't wait for the UI to go idle after every command: a live app rarely does, and
         // UiAutomator2 would otherwise stall up to 10 s per command.
         androidSession.SetSetting("waitForIdleTimeout", 100);
+        // Grant the app every runtime permission it asks for, so a permission dialog (Android 13+
+        // asks to post notifications on a fresh install) does not cover it. appium:autoGrantPermissions
+        // would not: it grants only when Appium installs or resets the app, and noReset keeps it.
+        try
+        {
+            androidSession.ExecuteScript(
+                "mobile: changePermissions", new Dictionary<string, object> { ["permissions"] = "all", ["action"] = "grant" });
+        }
+        catch (WebDriverException)
+        {
+            // a driver without it: the tests run as before
+        }
         return androidSession;
     }
 
@@ -362,6 +380,9 @@ public static class Session
         options.AddAdditionalAppiumOption("optionalIntentArguments", {{ launch_args | join(" ") | cs_str }});
 {% endif %}
         options.AddAdditionalAppiumOption("disableWindowAnimation", true); // animations only cost time
+        // Don't start the app with the session: it would ask for a permission before the grant
+        // below, which is not known to take that dialog down. Each test starts the app after the grant.
+        options.AddAdditionalAppiumOption("autoLaunch", false);
 {% endif %}
         options.AddAdditionalAppiumOption("noReset", true); // keep app data; each test restarts the app itself
         PickDevice(options);
@@ -370,10 +391,25 @@ public static class Session
         // Don't wait for the UI to go idle after every command: a live app rarely does.
         session.SetSetting("waitForIdleTimeout", 0);
         session.SetSetting("animationCoolOffTimeout", 0);
+        // Tap a system alert's "Allow..." button whenever one comes up, so a permission prompt (a
+        // fresh install asks to send notifications) does not cover the app. Never "Don't Allow".
+        session.SetSetting("autoClickAlertSelector", "**/XCUIElementTypeButton[`label BEGINSWITH 'Allow'`]");
 {% else %}
         // Don't wait for the UI to go idle after every command: a live app rarely does, and
         // UiAutomator2 would otherwise stall up to 10 s per command.
         session.SetSetting("waitForIdleTimeout", 100);
+        // Grant the app every runtime permission it asks for, so a permission dialog (Android 13+
+        // asks to post notifications on a fresh install) does not cover it. appium:autoGrantPermissions
+        // would not: it grants only when Appium installs or resets the app, and noReset keeps it.
+        try
+        {
+            session.ExecuteScript(
+                "mobile: changePermissions", new Dictionary<string, object> { ["permissions"] = "all", ["action"] = "grant" });
+        }
+        catch (WebDriverException)
+        {
+            // a driver without it: the tests run as before
+        }
 {% endif %}
         return session;
     }

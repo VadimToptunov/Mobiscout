@@ -44,6 +44,10 @@ public class LoginFlow {
         options.setPlatformName("Android");
         options.setAutomationName("UiAutomator2");
         options.setAppPackage("com.example.app");
+        // The session clears the app's data (noReset is off), which revokes its runtime permissions;
+        // this grants them again before the app starts, so a permission dialog (Android 13+ asks to
+        // post notifications) does not cover it.
+        options.setCapability("autoGrantPermissions", true);
         options.setAppActivity(".MainActivity");
         device().forEach(options::setCapability); // which device: see device()
         driver = new AndroidDriver(new URL(SERVER), options);

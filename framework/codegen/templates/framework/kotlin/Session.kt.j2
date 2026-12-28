@@ -123,6 +123,9 @@ object Session {
                 // Don't wait for the UI to go idle after every command: a live app rarely does.
                 setSetting("waitForIdleTimeout", 0)
                 setSetting("animationCoolOffTimeout", 0)
+                // Tap a system alert's "Allow..." button whenever one comes up, so a permission prompt (a
+                // fresh install asks to send notifications) does not cover the app. Never "Don't Allow".
+                setSetting("autoClickAlertSelector", "**/XCUIElementTypeButton[`label BEGINSWITH 'Allow'`]")
             }
         }
         val options = UiAutomator2Options()
@@ -135,11 +138,22 @@ object Session {
         options.setCapability("appium:optionalIntentArguments", {{ apps["android"].launch_args | join(" ") | kotlin_str }})
 {% endif %}
         options.setCapability("appium:disableWindowAnimation", true) // animations only cost time
+        // Don't start the app with the session: it would ask for a permission before the grant
+        // below, which is not known to take that dialog down. Each test starts the app after the grant.
+        options.setCapability("appium:autoLaunch", false)
         device().forEach { (capability, value) -> options.setCapability(capability, value) } // which device: see device()
         return AndroidDriver(url, options).apply {
             // Don't wait for the UI to go idle after every command: a live app rarely does, and
             // UiAutomator2 would otherwise stall up to 10 s per command.
             setSetting("waitForIdleTimeout", 100)
+            // Grant the app every runtime permission it asks for, so a permission dialog (Android 13+
+            // asks to post notifications on a fresh install) does not cover it. appium:autoGrantPermissions
+            // would not: it grants only when Appium installs or resets the app, and noReset keeps it.
+            try {
+                executeScript("mobile: changePermissions", mapOf("permissions" to "all", "action" to "grant"))
+            } catch (ignored: RuntimeException) {
+                // a driver without it: the tests run as before
+            }
         }
     }
 
@@ -223,6 +237,9 @@ object Session {
             // Don't wait for the UI to go idle after every command: a live app rarely does.
             setSetting("waitForIdleTimeout", 0)
             setSetting("animationCoolOffTimeout", 0)
+            // Tap a system alert's "Allow..." button whenever one comes up, so a permission prompt (a
+            // fresh install asks to send notifications) does not cover the app. Never "Don't Allow".
+            setSetting("autoClickAlertSelector", "**/XCUIElementTypeButton[`label BEGINSWITH 'Allow'`]")
         }
 {% else %}
         val options = UiAutomator2Options()
@@ -235,11 +252,22 @@ object Session {
         options.setCapability("appium:optionalIntentArguments", {{ launch_args | join(" ") | kotlin_str }})
 {% endif %}
         options.setCapability("appium:disableWindowAnimation", true) // animations only cost time
+        // Don't start the app with the session: it would ask for a permission before the grant
+        // below, which is not known to take that dialog down. Each test starts the app after the grant.
+        options.setCapability("appium:autoLaunch", false)
         device().forEach { (capability, value) -> options.setCapability(capability, value) } // which device: see device()
         return AndroidDriver(URI.create(server).toURL(), options).apply {
             // Don't wait for the UI to go idle after every command: a live app rarely does, and
             // UiAutomator2 would otherwise stall up to 10 s per command.
             setSetting("waitForIdleTimeout", 100)
+            // Grant the app every runtime permission it asks for, so a permission dialog (Android 13+
+            // asks to post notifications on a fresh install) does not cover it. appium:autoGrantPermissions
+            // would not: it grants only when Appium installs or resets the app, and noReset keeps it.
+            try {
+                executeScript("mobile: changePermissions", mapOf("permissions" to "all", "action" to "grant"))
+            } catch (ignored: RuntimeException) {
+                // a driver without it: the tests run as before
+            }
         }
 {% endif %}
     }
