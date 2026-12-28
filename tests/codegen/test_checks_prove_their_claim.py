@@ -256,12 +256,18 @@ def test_every_check_finds_its_element_alone_and_no_chrome(platform):
 
 def test_ios_tab_named_headings_carry_no_check():
     # "Home"/"Card"/"Portfolio" is also the tab button on every tab: the gate's has_home matched 3.
+    # Each is now located apart by its type (the nav bar, the heading, the tab button), and a
+    # bare "Home" that finds all three is no locator at all.
     result, app, model, fm = _built("ios")
     for title in ("Home", "Portfolio", "Card"):
         page = fm.page(title)
-        named = [e for e in page.elements if e.selector.value == title]
-        assert named and not any(e.assertable for e in named), (title, named)
-        assert page.identity is not None and page.element(page.identity).selector.value == f"{title.lower()}.root"
+        assert not [e for e in page.elements if e.selector.value == title], title
+        tab = page.element(f"{title.lower()}_tab")
+        assert tab.selector.value == f'//*[@name="{title}" and @type="XCUIElementTypeButton"]' and not tab.assertable
+        assert page.identity is not None and page.element(page.identity).selector.value in (
+            f"{title.lower()}.root",
+            f'//*[@name="{title}" and @type="XCUIElementTypeNavigationBar"]',
+        )
     for case in model.cases:  # the flat kits' checks too
         for step in case.steps:
             if step.selector is not None and step.assertion is not None:
@@ -270,7 +276,7 @@ def test_ios_tab_named_headings_carry_no_check():
         files, _ = target_files(target, result, model, app, pom=True)
         tests = "\n".join(t for p, t in files.items() if "page" not in p.lower() or p.endswith(".feature"))
         assert not re.search(r"\bhas_?(home|card|portfolio)\(", tests, re.I), target
-        assert not re.search(r"I see (Home|Card|Portfolio)$", tests, re.M), target
+        # "Then I see Home" may stay: it checks the nav bar title, the one element its locator finds.
 
 
 def test_android_heading_shared_with_the_bottom_tab_is_no_check():
@@ -375,8 +381,9 @@ def test_one_locator_is_one_page_element(platform):
         dupes = {loc for loc in locators if locators.count(loc) > 1}
         assert not dupes, f"{page.class_name}: {dupes}"
     if platform == "android":
-        plus = [e for e in fm.page("Home").elements if e.selector.value == "＋"]
-        assert len(plus) == 1 and not plus[0].assertable  # the add button and a row both read "＋"
+        # The add button and a row both read "＋", and nothing (no id around either) tells them
+        # apart: no locator that would find whichever comes first.
+        assert not [e for e in fm.page("Home").elements if e.selector.value == "＋"]
 
 
 @pytest.mark.parametrize("crawl", ["ios_tabs", "compose", "ios_pin", "ios_toggle_rows", "views"])

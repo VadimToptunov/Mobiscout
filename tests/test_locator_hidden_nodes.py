@@ -106,10 +106,11 @@ def test_the_exchange_page_identity_is_unique_including_hidden_nodes():
     searched = [*owned, *owned.hidden]
     title = next(e for e in owned if e.class_name == "StaticText")
     # The title cannot be told apart from the covered quick action by name + label, so it is
-    # never given that XPath as if it were exact.
+    # never given that XPath as if it were exact — its type tells them apart.
     title_sel = selector_for(title, owned, "ios")
     assert title_sel.value != '//*[@name="Exchange" and @label="Exchange"]'
-    assert len(resolve(title_sel, searched, "ios")) > 1
+    assert title_sel.value == '//*[@name="Exchange" and @type="XCUIElementTypeStaticText"]'
+    assert resolve(title_sel, searched, "ios") == [title]
 
     kit = build_framework_kit(result, build_test_model(result, ""), "")
     assert "exchange.executeButton" in _identity_locators(kit, "pages/exchange_page.py")
@@ -118,7 +119,17 @@ def test_the_exchange_page_identity_is_unique_including_hidden_nodes():
 
 
 def test_locator_check_reports_a_locator_that_also_finds_a_hidden_node():
-    result, sheet = _sheet_over_home()
+    # The covered Home shows an "Exchange" text too: neither label nor type tells the title apart.
+    covered = _ios(
+        "Other",
+        "home.root",
+        w=402,
+        h=874,
+        visible="false",
+        children=_ios("StaticText", "Exchange", "Exchange", "Exchange", 16, 400, visible="false"),
+    )
+    sheet = parse_screen(_source(covered + _SHEET))
+    result = CrawlResult(screens={sheet.fingerprint: sheet})
     findings = [f for f in ambiguous_locators(result, "") if f.startswith(sheet.fingerprint)]
     assert any("'Exchange'" in f and "(1 not on screen)" in f for f in findings), findings
 

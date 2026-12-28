@@ -102,7 +102,7 @@ def _methods(fm: FrameworkModel, page: PageDef) -> List[dict]:
             target = fm.page(e.navigates_to) if e.navigates_to else None
             methods.append(
                 {
-                    "kind": "tap",
+                    "kind": "tap_item" if e.collection else "tap",
                     "key": e.key,
                     "label": label,
                     "target": target.class_name if target else None,
@@ -110,6 +110,8 @@ def _methods(fm: FrameworkModel, page: PageDef) -> List[dict]:
                     "target_title": target.title if target else None,
                 }
             )
+        if e.collection:  # a list: how many items, one by index, one by the text it shows
+            methods.append({"kind": "items", "key": e.key, "label": label})
     for kind, key in sorted(page.queries):
         label = page.element(key).label or key.replace("_", " ")
         methods.append({"kind": kind, "key": key, "label": label})
@@ -134,11 +136,12 @@ def _render_call(
     el = call.element
     if call.op == "tap":
         target = page.element(el).navigates_to if el else None
+        index = call.value or ""  # a list's item: tap_markets_asset(2)
         if target and target in later_pages and target != page.name:
             target_var = bound[target] = _var(fm.page(target))
-            lines.append(f"{target_var} = {var}.tap_{el}()")
+            lines.append(f"{target_var} = {var}.tap_{el}({index})")
         else:
-            lines.append(f"{var}.tap_{el}()")
+            lines.append(f"{var}.tap_{el}({index})")
     elif call.op == "enter":
         lines.append(f"{var}.enter_{el}({py_value(call.value)})")
     elif call.op == "is_displayed":
@@ -202,6 +205,7 @@ def render_python_pages(fm: FrameworkModel, step_modules: Sequence[str] = ()) ->
     env = _env()
     platform = fm.platform.value
     busy = "//XCUIElementTypeActivityIndicator" if platform == "ios" else "//android.widget.ProgressBar"
+    lists = any(e.collection for p in fm.pages for e in p.elements)
     files: Dict[str, str] = {
         "conftest.py": env.get_template("conftest.py.j2").render(
             platform=platform,
@@ -213,7 +217,7 @@ def render_python_pages(fm: FrameworkModel, step_modules: Sequence[str] = ()) ->
         ),
         "pages/__init__.py": "",
         "pages/base_page.py": env.get_template("base_page.py.j2").render(
-            busy_xpath=busy, platform=platform, app_package=fm.app_package, **_platforms(fm)
+            busy_xpath=busy, platform=platform, app_package=fm.app_package, lists=lists, **_platforms(fm)
         ),
     }
     page_tpl = env.get_template("page.py.j2")

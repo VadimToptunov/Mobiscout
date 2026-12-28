@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Set, Tuple
 
-from framework.codegen.bdd_model import PARAM, BddModel, StepDef, build_bdd_model, render_feature
+from framework.codegen.bdd_model import PARAM, BddModel, StepDef, build_bdd_model, item_number, render_feature
 from framework.codegen.emitters._naming import snake
 from framework.codegen.emitters._python_common import py_str
 from framework.codegen.framework_model import FrameworkModel
@@ -44,7 +44,7 @@ def _fn_name(d: StepDef) -> str:
     el = d.element or ""
     return {
         "arrive": f"on_{page}_screen",
-        "tap": f"tap_{el}",
+        "tap": f"tap_{el}" + (f"_item_{n}" if (n := item_number(d)) else ""),
         "enter": f"enter_{el}",
         "enter_long": f"enter_{len(d.sample or '')}_characters_into_{el}",
         "is_displayed": f"see_{page}_screen",
@@ -67,10 +67,10 @@ def _body(bm: BddModel, d: StepDef, driver: str) -> Tuple[List[str], Set[str]]:
         if not d.path:
             return [f"assert {page.class_name}({driver}).is_displayed()"], {d.page}
         start = fm.page(d.path[0].page)
-        chain = "".join(f".tap_{c.element}()" for c in d.path)
+        chain = "".join(f".tap_{c.element}({c.value or ''})" for c in d.path)
         return [f"assert {start.class_name}({driver}){chain}.is_displayed()"], {start.name}
     call = {
-        "tap": f"{page.class_name}({driver}).tap_{el}()",
+        "tap": f"{page.class_name}({driver}).tap_{el}({d.sample or ''})",
         "enter": f"{page.class_name}({driver}).enter_{el}(value)",
         "enter_long": f"{page.class_name}({driver}).enter_{el}({py_value(d.sample)})",
         "is_displayed": f"assert {page.class_name}({driver}).is_displayed()",

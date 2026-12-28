@@ -4,10 +4,13 @@ Locator self-check: does a generated locator resolve to exactly the element it c
 A pure, device-free matcher that evaluates an IR :class:`Selector` against the elements
 of one recorded screen state, the way the driver would at runtime. It covers the forms
 Mobiscout emits — ID, ACCESSIBILITY_ID, TEXT (Android ``UiSelector().text()``, iOS
-XPath-by-label), CLASS_NAME and the ``//*[@a=.. and|or @b=..]`` XPath family (on iOS also
-scoped to a type inside it: ``//*[@name=..]//XCUIElementTypeSwitch``). Any other
-form (positional XPath, ``contains()``, Flutter finders) is *unchecked*: :func:`resolve`
-returns ``None`` rather than guessing.
+XPath-by-label), CLASS_NAME and the ``//*[@a=.. and|or @b=..]`` XPath family, whose conditions
+may also be ``starts-with(@a, ..)`` (a list's rows: ``markets.asset.AAPL``, ``markets.asset.BTC``),
+also scoped to a type inside a match (``//*[@name=..]//XCUIElementTypeSwitch``, on Android
+``//*[@resource-id=..]//android.widget.TextView``) or to another such XPath inside one
+(``//*[@resource-id="toolbar"]//*[@text="Home"]``). Any other form (positional XPath,
+``contains()``, Flutter finders) is *unchecked*: :func:`resolve` returns ``None`` rather than
+guessing.
 
 Attribute semantics mirror the parsers (``framework.crawler.parse``): on Android
 ``resource-id``/``text``/``content-desc``/``class``/``package``; on iOS the XCUITest
@@ -28,7 +31,7 @@ if TYPE_CHECKING:
 
 _LIT = r"""(?:"[^"]*"|'[^']*')"""
 _VALUE = rf"(?:{_LIT}|concat\(\s*{_LIT}(?:\s*,\s*{_LIT})*\s*\))"
-_COND = re.compile(rf"\s*@([\w-]+)\s*=\s*({_VALUE})\s*")
+_COND = re.compile(rf"\s*(?:@([\w-]+)\s*=\s*({_VALUE})|starts-with\(\s*@([\w-]+)\s*,\s*({_VALUE})\s*\))\s*")
 _JOIN = re.compile(r"(and|or)\b")
 _ANDROID_ATTRS = frozenset({"resource-id", "text", "content-desc", "class", "package"})
 _IOS_ATTRS = frozenset({"name", "label", "value", "type"})
@@ -66,11 +69,15 @@ def _within(outer: CrawlElement, inner: CrawlElement) -> bool:
 
 
 def _xpath_matches(xpath: str, elements: List[CrawlElement], platform: str) -> Optional[List[CrawlElement]]:
-    """Evaluate ``//*[@a=LIT (and|or) @b=LIT ...]`` (one connective throughout), and on iOS
-    that scoped to the elements of one type inside a match (``...]//XCUIElementTypeSwitch``,
-    an unlabelled switch located through its Toggle) — or None for any other XPath shape or
-    an attribute the platform does not expose."""
-    scoped = re.fullmatch(r"(//\*\[.*\])//(XCUIElementType\w+)", xpath) if platform == "ios" else None
+    """Evaluate ``//*[COND (and|or) COND ...]`` (one connective throughout; a COND is
+    ``@a=LIT`` or ``starts-with(@a, LIT)``), and that scoped to the elements of one type inside a
+    match (``...]//XCUIElementTypeSwitch``, an unlabelled switch located through its Toggle; on
+    Android ``...]//android.widget.TextView``, a list's titles inside it) or to the matches of
+    another such XPath inside one (``//*[@resource-id="toolbar"]//*[@text="Home"]``: the title,
+    not the tab of that name) — or None for any other XPath shape or an attribute the platform
+    does not expose."""
+    tag = r"XCUIElementType\w+" if platform == "ios" else r"[A-Za-z_]\w*(?:\.\w+)+"
+    scoped = re.fullmatch(rf"(//\*\[.*\])//({tag})", xpath)
     if scoped is not None:
         outers = _xpath_matches(scoped.group(1), elements, platform)
         if outers is None:
@@ -78,18 +85,26 @@ def _xpath_matches(xpath: str, elements: List[CrawlElement], platform: str) -> O
         return [
             e
             for e in elements
-            if f"XCUIElementType{e.class_name}" == scoped.group(2) and any(_within(o, e) for o in outers)
+            if _attributes(e, platform)["type" if platform == "ios" else "class"] == scoped.group(2)
+            and any(_within(o, e) for o in outers)
         ]
+    for split in (m.start() for m in re.finditer(r"\]//\*\[", xpath)):
+        outers, inners = (_xpath_matches(part, elements, platform) for part in (xpath[: split + 1], xpath[split + 1 :]))
+        if outers is not None and inners is not None:
+            return [e for e in inners if any(_within(o, e) for o in outers)]
     if not (xpath.startswith("//*[") and xpath.endswith("]")):
         return None
     body, pos = xpath[4:-1], 0
-    conds: List[Tuple[str, str]] = []
+    conds: List[Tuple[str, str, bool]] = []  # (attribute, value, a prefix only)
     joins: Set[str] = set()
     while True:
         m = _COND.match(body, pos)
         if m is None:
             return None
-        conds.append((m.group(1), _literal(m.group(2))))
+        if m.group(1) is not None:
+            conds.append((m.group(1), _literal(m.group(2)), False))
+        else:
+            conds.append((m.group(3), _literal(m.group(4)), True))
         pos = m.end()
         if pos == len(body):
             break
@@ -99,10 +114,14 @@ def _xpath_matches(xpath: str, elements: List[CrawlElement], platform: str) -> O
         joins.add(j.group(1))
         pos = j.end()
     known = _IOS_ATTRS if platform == "ios" else _ANDROID_ATTRS
-    if len(joins) > 1 or any(attr not in known for attr, _ in conds):
+    if len(joins) > 1 or any(attr not in known for attr, _, _ in conds):
         return None
     combine = any if joins == {"or"} else all
-    return [e for e in elements if combine(_attributes(e, platform).get(a) == v for a, v in conds)]
+
+    def holds(attrs: Dict[str, str], attr: str, value: str, prefix: bool) -> bool:
+        return attrs[attr].startswith(value) if prefix else attrs[attr] == value
+
+    return [e for e in elements if combine(holds(_attributes(e, platform), *cond) for cond in conds)]
 
 
 def resolve(selector: Selector, elements: List[CrawlElement], platform: str) -> Optional[List[CrawlElement]]:

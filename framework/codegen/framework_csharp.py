@@ -27,7 +27,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
-from framework.codegen.bdd_model import BddModel, StepDef, build_bdd_model, render_feature
+from framework.codegen.bdd_model import BddModel, StepDef, build_bdd_model, item_number, render_feature
 from framework.codegen.emitters._escape import make_escaper
 from framework.codegen.emitters._naming import ios_text_xpath, pascal, snake, ua_escape
 from framework.codegen.framework_java import _lower_first, _methods, platform_context
@@ -129,11 +129,12 @@ def _render_call(fm: FrameworkModel, call: Call, declared: Set[str], later_pages
         lines.append(f"var {var} = new {page.class_name}(Driver);")
     if call.op == "tap":
         target = page.element(call.element or "").navigates_to
+        index = call.value or ""  # a list's item: TapMarketsAsset(2)
         if target and target != page.name and target in later_pages and target not in declared:
             declared.add(target)
-            lines.append(f"var {_var(fm.page(target))} = {var}.Tap{el}();")
+            lines.append(f"var {_var(fm.page(target))} = {var}.Tap{el}({index});")
         else:
-            lines.append(f"{var}.Tap{el}();")
+            lines.append(f"{var}.Tap{el}({index});")
     elif call.op == "enter":
         lines.append(f"{var}.Enter{el}({cs_value(call.value)});")
     elif call.op == "back":
@@ -242,7 +243,7 @@ def _step_method(d: StepDef) -> str:
     page, el = pascal(d.page), pascal(d.element or "")
     return {
         "arrive": f"On{page}Screen",
-        "tap": f"Tap{el}",
+        "tap": f"Tap{el}" + (f"Item{n}" if (n := item_number(d)) else ""),
         "enter": f"Enter{el}",
         "enter_long": f"Enter{len(d.sample or '')}CharactersInto{el}",
         "is_displayed": f"See{page}Screen",
@@ -265,10 +266,10 @@ def _step_body(bm: BddModel, d: StepDef) -> Tuple[str, Set[str]]:
         if not d.path:
             return f"Assert.That({obj}.IsDisplayed(), Is.True)", {page.class_name}
         start = fm.page(d.path[0].page).class_name
-        chain = "".join(f".Tap{pascal(c.element or '')}()" for c in d.path)
+        chain = "".join(f".Tap{pascal(c.element or '')}({c.value or ''})" for c in d.path)
         return f"Assert.That(new {start}(Session.Driver){chain}.IsDisplayed(), Is.True)", {start}
     expression = {
-        "tap": f"{obj}.Tap{el}()",
+        "tap": f"{obj}.Tap{el}({d.sample or ''})",
         "enter": f"{obj}.Enter{el}(Unescape(value))",
         "enter_long": f"{obj}.Enter{el}({cs_value(d.sample)})",
         "back": f"{obj}.GoBack()",

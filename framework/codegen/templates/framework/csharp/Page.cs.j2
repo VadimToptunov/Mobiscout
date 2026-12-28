@@ -73,6 +73,26 @@ public sealed class {{ page.class_name }}({{ driver }} driver) : BasePage(driver
         return this;
     }
 {% endif %}
+{% elif m.kind == "tap_item" %}
+    /// <summary>Tap item <paramref name="index"/> (0 = the first) of {{ m.label | xmldoc }}{% if m.target %} — opens the {{ m.target_title | xmldoc }} screen{% endif %}.</summary>
+    public {{ m.target or page.class_name }} Tap{{ m.pascal }}(int index)
+    {
+        TapItem({{ m.key | cs_str }}, index);
+{% if m.target %}
+        return new {{ m.target }}(Driver);
+{% else %}
+        return this;
+{% endif %}
+    }
+{% elif m.kind == "items" %}
+    /// <summary>How many items of {{ m.label | xmldoc }} are on screen.</summary>
+    public int {{ m.pascal }}Count() => Items({{ m.key | cs_str }}).Count;
+
+    /// <summary>Item <paramref name="index"/> (0 = the first) of {{ m.label | xmldoc }}.</summary>
+    public IWebElement {{ m.pascal }}Item(int index) => Items({{ m.key | cs_str }})[index];
+
+    /// <summary>The first item of {{ m.label | xmldoc }} that shows <paramref name="text"/>.</summary>
+    public IWebElement {{ m.pascal }}ItemWithText(string text) => ItemWithText({{ m.key | cs_str }}, text);
 {% elif m.kind == "enter" %}
     /// <summary>Type <paramref name="value"/> into {{ m.label | xmldoc }}.</summary>
     public {{ page.class_name }} Enter{{ m.pascal }}(string value)

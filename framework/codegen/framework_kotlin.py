@@ -112,11 +112,12 @@ def _render_call(fm: FrameworkModel, call: Call, declared: Set[str], later_pages
     el = call.element or ""
     if call.op == "tap":
         target = page.element(el).navigates_to
+        index = call.value or ""  # a list's item: tapMarketsAsset(2)
         if target and target != page.name and target in later_pages and target not in declared:
             declared.add(target)
-            lines.append(f"val {_var(fm.page(target))} = {var}.tap{pascal(el)}()")
+            lines.append(f"val {_var(fm.page(target))} = {var}.tap{pascal(el)}({index})")
         else:
-            lines.append(f"{var}.tap{pascal(el)}()")
+            lines.append(f"{var}.tap{pascal(el)}({index})")
     elif call.op == "enter":
         lines.append(f"{var}.enter{pascal(el)}({kotlin_value(call.value)})")
     elif call.op == "is_displayed":

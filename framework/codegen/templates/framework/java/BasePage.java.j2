@@ -176,6 +176,37 @@ public abstract class BasePage {
         settle();
     }
 
+{% if lists %}
+    /** Every item a list's locator finds (one locator for all its rows), once the first is on screen. */
+    protected List<WebElement> items(String name) {
+        find(name);
+        for (By by : locators(name)) {
+            List<WebElement> items = driver.findElements(by);
+            if (!items.isEmpty()) {
+                return items;
+            }
+        }
+        return List.of();
+    }
+
+    /** The first item of a list that shows {@code text}, in its own text or an element's inside it. */
+    protected WebElement itemWithText(String name, String text) {
+        for (WebElement item : items(name)) {
+            if (item.getText().contains(text)
+                    || item.findElements(By.xpath(".//*")).stream().anyMatch(inner -> inner.getText().contains(text))) {
+                return item;
+            }
+        }
+        throw new NoSuchElementException(
+                "No item of '" + name + "' shows '" + text + "' on the " + screen() + " screen");
+    }
+
+    protected void tapItem(String name, int index) {
+        items(name).get(index).click();
+        settle();
+    }
+
+{% endif %}
     private void settle() {
         try {
             new WebDriverWait(driver, SETTLE_TIMEOUT, POLL).until(d -> d.findElements(BUSY).isEmpty());

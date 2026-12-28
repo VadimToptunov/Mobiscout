@@ -54,7 +54,9 @@ class StepDef:
     op: str  # "arrive", "stays" (still on the page after a tap on it) or a Call.op
     element: Optional[str] = None
     path: List[Call] = field(default_factory=list)  # arrive: the taps from the app's start
-    sample: Optional[str] = None  # enter_long: the fixed value it types (a long run of one char)
+    sample: Optional[str] = (
+        None  # enter_long: the fixed value it types (a long run of one char); tap: a list item's index
+    )
 
     @property
     def has_param(self) -> bool:
@@ -163,13 +165,18 @@ def _label(page: PageDef, key: str) -> str:
     return _words(e.label) or key.replace("_", " ")
 
 
+def item_number(d: StepDef) -> Optional[int]:
+    """The item (1 = the first) a step taps in a list — ``I tap item 3 of markets asset`` — or None."""
+    return int(d.sample) + 1 if d.op == "tap" and d.sample is not None else None
+
+
 def _phrase(op: str, page: PageDef, key: Optional[str], sample: Optional[str] = None) -> Tuple[str, str]:
     """(keyword, phrase) for a page call."""
     title = _words(page.title) or page.name
     label = _label(page, key) if key else ""
     return {
         "arrive": ("Given", f"I am on the {title} screen"),
-        "tap": ("When", f"I tap {label}"),
+        "tap": ("When", f"I tap item {int(sample) + 1} of {label}" if op == "tap" and sample else f"I tap {label}"),
         "enter": ("When", f"I enter {PARAM} into {label}"),
         "enter_long": ("When", f"I enter {len(sample or '')} characters into {label}"),
         "is_displayed": ("Then", f"I see the {title} screen"),
@@ -289,7 +296,8 @@ def _lines(catalog: _Catalog, start: str, calls: List[Call], with_given: bool) -
             d = catalog.get(call.page, "enter_long", call.element, sample=call.value)
             steps.append(GherkinStep(d.keyword, d))
             continue
-        d = catalog.get(call.page, op, call.element)
+        # A list's item: the step says which (``I tap item 3 of ...``), its value is no parameter.
+        d = catalog.get(call.page, op, call.element, sample=call.value if op == "tap" else None)
         steps.append(GherkinStep(d.keyword, d, step_value(call.value) if d.has_param else None))
     prev = None
     for s in steps:

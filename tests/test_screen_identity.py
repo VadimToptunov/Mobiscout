@@ -408,8 +408,10 @@ def test_one_page_holds_the_locators_of_every_state():
     # on it — the Watchlist's BTC row and the Stocks' MSFT row, the frozen card's badge.
     fm = _framework(_chaosbank_android())
     markets, card = fm.page("Markets"), fm.page("Card")
-    values = {e.selector.value for e in markets.elements}
-    assert {'//*[@resource-id="markets.asset.BTC"]', '//*[@resource-id="markets.asset.MSFT"]'} <= values
+    # The rows are data: one collection holds them all, whichever segment showed them.
+    rows = next(e for e in markets.elements if e.collection)
+    assert rows.selector.value.startswith('//*[starts-with(@resource-id, "markets.asset.")')
+    assert {"markets.asset.BTC", "markets.asset.MSFT"} <= {s.resource_id for s in rows.sources}
     assert any("card.frozenBadge" in e.selector.value for e in card.elements)
 
 
@@ -524,7 +526,12 @@ def test_chaosbank_ios_markets_is_one_page_with_an_identity():
     result, package = _load("ios")
     fm = _framework(result, package)
     markets = [p for p in fm.pages if p.title == "Markets"]
-    assert [(p.name, p.identity) for p in markets] == [("Markets", "markets_root")]
+    assert [(p.name, p.identity) for p in markets] in (
+        [("Markets", "markets_root")],
+        [("Markets", "markets")],  # its title, located apart from the Markets tab by its type
+    )
+    identity = markets[0].element(markets[0].identity).selector.value
+    assert identity in ("markets.root", '//*[@name="Markets" and @type="XCUIElementTypeNavigationBar"]')
 
 
 def test_a_segment_tap_does_not_navigate():

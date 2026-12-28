@@ -8,6 +8,9 @@ import java.util.Map;
 import mobiscout.support.Platform;
 {% endif %}
 import org.openqa.selenium.By;
+{% if page.elements | selectattr("collection") | list %}
+import org.openqa.selenium.WebElement;
+{% endif %}
 
 /**
  * The {{ page.title | javadoc }} screen.
@@ -78,6 +81,31 @@ public class {{ page.class_name }} extends BasePage {
 {% else %}
         return this;
 {% endif %}
+    }
+{% elif m.kind == "tap_item" %}
+    /** Tap item {@code index} (0 = the first) of {{ m.label | javadoc }}{% if m.target %} — opens the {{ m.target_title | javadoc }} screen{% endif %}. */
+    public {{ m.target or page.class_name }} tap{{ m.pascal }}(int index) {
+        tapItem({{ m.key | java_str }}, index);
+{% if m.target %}
+        return new {{ m.target }}(driver);
+{% else %}
+        return this;
+{% endif %}
+    }
+{% elif m.kind == "items" %}
+    /** How many items of {{ m.label | javadoc }} are on screen. */
+    public int {{ m.camel }}Count() {
+        return items({{ m.key | java_str }}).size();
+    }
+
+    /** Item {@code index} (0 = the first) of {{ m.label | javadoc }}. */
+    public WebElement {{ m.camel }}Item(int index) {
+        return items({{ m.key | java_str }}).get(index);
+    }
+
+    /** The first item of {{ m.label | javadoc }} that shows {@code text}. */
+    public WebElement {{ m.camel }}ItemWithText(String text) {
+        return itemWithText({{ m.key | java_str }}, text);
     }
 {% elif m.kind == "enter" %}
     /** Type {@code value} into {{ m.label | javadoc }}. */

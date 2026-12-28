@@ -49,6 +49,29 @@ class {{ page.class_name }}(BasePage):
 {% else %}
         return self
 {% endif %}
+{% elif m.kind == "tap_item" %}
+    def tap_{{ m.key }}(self, index):
+        """Tap item ``index`` (0 = the first) of {{ m.label | doc }}{% if m.target %} — opens the {{ m.target_title | doc }} screen{% endif %}."""
+        self._tap_item("{{ m.key }}", index)
+{% if m.target %}
+        from pages.{{ m.target_module }} import {{ m.target }}
+
+        return {{ m.target }}(self.driver)
+{% else %}
+        return self
+{% endif %}
+{% elif m.kind == "items" %}
+    def {{ m.key }}_count(self):
+        """How many items of {{ m.label | doc }} are on screen."""
+        return len(self._items("{{ m.key }}"))
+
+    def {{ m.key }}_item(self, index):
+        """Item ``index`` (0 = the first) of {{ m.label | doc }}."""
+        return self._items("{{ m.key }}")[index]
+
+    def {{ m.key }}_item_with_text(self, text):
+        """The first item of {{ m.label | doc }} that shows ``text``."""
+        return self._item_with_text("{{ m.key }}", text)
 {% elif m.kind == "enter" %}
     def enter_{{ m.key }}(self, value):
         """Type ``value`` into {{ m.label | doc }}."""

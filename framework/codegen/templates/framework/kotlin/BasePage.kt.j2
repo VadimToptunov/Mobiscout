@@ -124,6 +124,25 @@ abstract class BasePage(protected val driver: AppiumDriver) {
         settle()
     }
 
+{% if lists %}
+    /** Every item a list's locator finds (one locator for all its rows), once the first is on screen. */
+    protected fun items(name: String): List<WebElement> {
+        find(name)
+        return locators.getValue(name).map { driver.findElements(it) }.firstOrNull { it.isNotEmpty() }.orEmpty()
+    }
+
+    /** The first item of a list that shows [text], in its own text or an element's inside it. */
+    protected fun itemWithText(name: String, text: String): WebElement =
+        items(name).firstOrNull { item ->
+            text in item.text || item.findElements(By.xpath(".//*")).any { text in it.text }
+        } ?: throw NoSuchElementException("No item of '$name' shows '$text' on the $screen screen")
+
+    protected fun tapItem(name: String, index: Int) {
+        items(name)[index].click()
+        settle()
+    }
+
+{% endif %}
     private fun settle() {
         try {
             WebDriverWait(driver, SETTLE_TIMEOUT, POLL).until { it.findElements(BUSY).isEmpty() }

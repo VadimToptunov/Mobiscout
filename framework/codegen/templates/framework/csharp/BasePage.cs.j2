@@ -169,6 +169,28 @@ public abstract class BasePage({{ driver }} driver)
         Settle();
     }
 
+{% if lists %}
+    /// <summary>Every item a list's locator finds (one locator for all its rows), once the first is on screen.</summary>
+    protected IReadOnlyList<IWebElement> Items(string name)
+    {
+        Find(name);
+        return Locators[name].Select(by => Driver.FindElements(by)).FirstOrDefault(items => items.Count > 0)
+            ?? (IReadOnlyList<IWebElement>)Array.Empty<IWebElement>();
+    }
+
+    /// <summary>The first item of a list that shows <paramref name="text"/>, in its own text or an element's inside it.</summary>
+    protected IWebElement ItemWithText(string name, string text) =>
+        Items(name).FirstOrDefault(item =>
+            item.Text.Contains(text) || item.FindElements(By.XPath(".//*")).Any(inner => inner.Text.Contains(text)))
+        ?? throw new NoSuchElementException($"No item of '{name}' shows '{text}' on the {Screen} screen");
+
+    protected void TapItem(string name, int index)
+    {
+        Items(name)[index].Click();
+        Settle();
+    }
+
+{% endif %}
     private IWebElement? Locate(string name) =>
         Locators[name].Select(by => Driver.FindElements(by).FirstOrDefault()).FirstOrDefault(e => e is not null);
 
