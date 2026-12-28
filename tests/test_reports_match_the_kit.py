@@ -157,9 +157,10 @@ def test_a_screen_whose_only_tests_are_skipped_is_not_tested(tmp_path):
 
 
 class RenamedAfterRestartDriver(RestartingPadDriver):
-    """ChaosBank iOS: the stuck number pad on Card makes the crawl restart the app, and after the
-    restart every tab button reports its identifier as its name ("Home" becomes "tabBar.home"), so
-    no tab root the crawl recorded before the restart is recognised again."""
+    """The stuck number pad on Card makes the crawl restart the app, and the app comes back with
+    every tab button renamed and relabelled ("Home" becomes "tabBar.home"), so no tab root the crawl
+    recorded before the restart is recognised again. (A name alone switching to the identifier, as
+    ChaosBank iOS does, no longer loses a root: see tests/test_screen_identity.py.)"""
 
     def __init__(self):
         super().__init__()
@@ -173,7 +174,9 @@ class RenamedAfterRestartDriver(RestartingPadDriver):
         source = super().page_source()
         if self.restarted:
             for _type, name, _x in _TABS:
-                source = source.replace(f'name="{name}"', f'name="tabBar.{name.lower()}"')
+                source = source.replace(
+                    f'name="{name}" label="{name}"', f'name="tabBar.{name.lower()}" label="tabBar.{name.lower()}"'
+                )
         return source
 
 

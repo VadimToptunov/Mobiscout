@@ -88,7 +88,8 @@ def test_ios_pages_are_named_by_their_headings_not_the_build_badge():
     names = [p.name for p in fm.pages]
     assert not any("sandbox" in n.lower() for n in names), names
     assert names[0] == "Home"
-    assert [n for n in names if n.startswith("Markets")] == ["Markets", "Markets3", "Markets4"]
+    # Watchlist, Stocks and Crypto are segments of one Markets screen (screen_union): one page.
+    assert [n for n in names if n.startswith("Markets")] == ["Markets"]
     assert {p.title for p in fm.pages} >= {"Home", "Markets", "Notifications", "Exchange"}
 
 

@@ -28,6 +28,7 @@ from framework.codegen.ir import (
 )
 from framework.crawler.app_crawler import CrawlElement, CrawlResult, CrawlScreen
 from framework.crawler.locator_check import resolve, resolves_to
+from framework.crawler.models import is_relative_time
 
 
 def _auth_field_selector(hints: List[str], platform: str) -> Selector:
@@ -501,7 +502,9 @@ _BAR_CLASSES = {"StatusBar", "TabBar", "Keyboard"}
 # ``btn_back``, ``BackButton``, ``toolbarBack``) — never another word with it: ``cashBack``,
 # ``card.chargeBack``, ``feedBack`` and ``btn_feed_back`` are the app's own.
 _BACK_WORDS = {"nav", "navigation", "toolbar", "header", "appbar", "go", "btn", "button", "ic", "icon"}
-_BACK_LABELS = {"back", "navigate up"}
+# "Collapse" is Up on a toolbar showing an action view (androidx's default content-desc for the
+# button that closes a SearchView).
+_BACK_LABELS = {"back", "navigate up", "collapse"}
 _BADGE_ID = re.compile(r"(?:^|[._:/-])(?:build|version|env|environment)[._-]?(?:badge|stamp)$", re.I)
 # A build stamp is made of nothing but build facts: an environment, a version, a build number,
 # a commit, its state — ``sandbox · 1.0 · clean``, ``v2.3.1 (45) debug``. A label with any other
@@ -676,15 +679,16 @@ _VALUE = re.compile(rf"\d:\d\d|\b\d{{1,2}}\s+{_MONTH}\b|\b{_MONTH}\.?\s+\d", re.
 
 def _looks_like_data(text: str) -> bool:
     """Whether a visible text is a value rather than a name — an amount (``€17,379.28``), a
-    count (``3``, ``4 transactions``), a date/time (``8 Jul · 19:40``) or a bare symbol/emoji
-    (``🔔``, ``⇄``). It changes run to run or names nothing, so it never titles a screen or
-    keys a locator. A number inside a name (``Web3``, ``2FA``, ``Step 1 of 3``) is still a name."""
+    count (``3``, ``4 transactions``), a date/time (``8 Jul · 19:40``, ``Updated 11 minutes
+    ago``) or a bare symbol/emoji (``🔔``, ``⇄``). It changes run to run or names nothing, so it
+    never titles a screen or keys a locator. A number inside a name (``Web3``, ``2FA``, ``Step 1
+    of 3``) is still a name."""
     stripped = (text or "").strip()
     if not any(ch.isalpha() for ch in stripped):
         return True
     if any(symbol in stripped for symbol in ("$", "€", "£", "¥")):
         return True
-    return bool(_COUNT.search(stripped) or _VALUE.search(stripped))
+    return bool(_COUNT.search(stripped) or _VALUE.search(stripped)) or is_relative_time(stripped)
 
 
 def _area(e: CrawlElement) -> int:
@@ -873,6 +877,21 @@ def _root_title(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> str:
     return " ".join(words).capitalize()
 
 
+# An id marking a list's empty-state text (``emptyViewTitle``, ``empty_view``, ``txtEmpty``): a hint
+# about what is missing ("Type a query to search", "No episodes"), never the screen's name.
+_EMPTY_STATE_ID = re.compile(r"empty", re.IGNORECASE)
+
+
+def _bar_label(e: CrawlElement, owned: List[CrawlElement], chrome: Chrome) -> bool:
+    """Whether a text is a label of an app-wide bar (a bottom navigation's tab labels): its id is
+    chrome, and it is one of several on the screen carrying that id, or the caption of a control
+    that is chrome — the selected tab's label, the one tab that is no control on its own screen. A
+    heading named like a tab ("Markets") has no chrome id, and still names its screen."""
+    if ("id", e.resource_id) not in chrome:
+        return False
+    return _shares_resource_id(e, owned) or ("control", (e.text or e.content_desc or "").strip()) in chrome
+
+
 def _title_element(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> Optional[CrawlElement]:
     """The static-text element that best names the screen — a short header/title,
     not a paragraph. Picking the *first* text made a screen's description blurb its
@@ -882,12 +901,16 @@ def _title_element(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> O
     wins — headers come first. Only the screen's own text is a candidate (:func:`_own`):
     not the app-bar title every screen shows, nor the header of a screen underneath, nor what
     every screen shows (:func:`_is_universal_chrome`) — a build badge above the heading, on too
-    few of the crawl's screens to count as its chrome, still names none of them."""
+    few of the crawl's screens to count as its chrome, still names none of them. Nor a bar's
+    label (:func:`_bar_label`), nor a list's empty-state hint (``_EMPTY_STATE_ID``), which says what the list lacks, not what the
+    screen is."""
     from framework.crawler.classify import classify
 
     own = _own(owned, chrome)
     for e in owned:
-        if classify(e)[0] != "text" or _is_universal_chrome(e):
+        if classify(e)[0] != "text" or _is_universal_chrome(e) or _EMPTY_STATE_ID.search(e.resource_id or ""):
+            continue
+        if _bar_label(e, owned, chrome):
             continue
         text = (e.text or "").strip()
         if (
@@ -919,7 +942,10 @@ def _screen_title(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> st
     root_title = _root_title(owned, chrome)
     if root_title:
         return root_title
-    shared = _title_element(owned, frozenset(key for key in chrome if key[0] in ("root", _SCREEN_ROOT)))
+    # A heading most screens share, but never a bar's label (:func:`_bar_label` reads ids and controls).
+    shared = _title_element(
+        owned, frozenset(key for key in chrome if key[0] in ("root", _SCREEN_ROOT, "id", "control"))
+    )
     if shared is not None:
         return shared.text.strip()
     own = _own(owned, chrome)

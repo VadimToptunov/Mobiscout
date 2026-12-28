@@ -8,6 +8,7 @@ without pulling in the crawler engine.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, Optional, Protocol, Tuple
 
@@ -137,6 +138,19 @@ def is_generic_error(text: str) -> bool:
     """Whether ``text`` is a generic app failure message (see GENERIC_ERROR_TEXTS)."""
     lowered = (text or "").lower()
     return any(k in lowered for k in GENERIC_ERROR_TEXTS)
+
+
+# A time stated relative to now: "Updated Just Now", "Updated 11 minutes ago", "an hour ago". The
+# same screen reads differently a minute later, so such a text is the clock, not the screen.
+RELATIVE_TIME = re.compile(
+    r"\b(?:just now|moments? ago|(?:an?|one|\d+)\s+(?:sec(?:ond)?|min(?:ute)?|h(?:ou)?r|day|week|month|year)s?\s+ago)\b",
+    re.IGNORECASE,
+)
+
+
+def is_relative_time(text: str) -> bool:
+    """Whether ``text`` states a time relative to now (see RELATIVE_TIME)."""
+    return bool(RELATIVE_TIME.search(text or ""))
 
 
 # Every value CrawlResult.stop_reason takes: the crawl ran out of things to try with nothing

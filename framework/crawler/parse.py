@@ -11,9 +11,9 @@ import hashlib
 import re
 import xml.etree.ElementTree as ET
 from collections import Counter
-from typing import Dict, List, Optional, Tuple
+from typing import AbstractSet, Dict, List, Optional, Tuple
 
-from framework.crawler.models import CrawlElement, CrawlScreen
+from framework.crawler.models import RELATIVE_TIME, CrawlElement, CrawlScreen
 
 _BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 
@@ -251,17 +251,46 @@ def _parse_ios(root: ET.Element) -> Tuple[List[CrawlElement], List[CrawlElement]
     return elements, hidden
 
 
-def _fp_token(e: CrawlElement) -> str:
-    # content-desc often carries volatile per-row data ("Post by Alice, 3 likes")
-    # that makes identical feed rows look like distinct screens and defeats dedup —
-    # an endless feed then reads as endless screens. So use content-desc only when
-    # there's no resource-id to key on (Compose / iOS), and blank digits either way
-    # so counts/prices ("3 likes", "$4.99") don't fork one screen into many.
-    desc = re.sub(r"\d+", "", e.content_desc) if not e.resource_id else ""
+def _stable_text(text: str) -> str:
+    """``text`` without what changes while the screen stays the same: digits (counts, prices,
+    "3 likes") and a time relative to now ("Updated Just Now" / "Updated 11 minutes ago")."""
+    return re.sub(r"\d+", "", RELATIVE_TIME.sub("<time>", text))
+
+
+def _ios_key(e: CrawlElement, shared_ids: AbstractSet[str]) -> str:
+    """What names an iOS element in the fingerprint: its label, unless the label is a value.
+
+    XCUITest's ``name`` (``resource_id``) is the accessibility identifier when it reports one, else
+    a copy of the label, and which of the two it reports is not stable: a SwiftUI tab item reads
+    ``Home`` until the app is relaunched and ``tabBar.home`` after, and keying on it made every root
+    a new screen after a restart. The label reads the same either way. An identifier still keys a
+    value (the bell labelled by its badge's "3", a balance) and a list row (one identifier on every
+    element of the row): their labels are data."""
+    label, ident = e.content_desc.strip(), e.resource_id.strip()
+    if ident and ident != label and (ident in shared_ids or not _names(label)):
+        return ident
+    return _stable_text(label or ident)
+
+
+def _names(label: str) -> bool:
+    """Whether a label is a name (``Home``, ``Filter Read Feeds``), not a value: it has a letter
+    and no currency (``€4,820.55``, ``+€69.52 · +0.40% today``, ``3``)."""
+    return any(ch.isalpha() for ch in label) and not any(symbol in label for symbol in "$€£¥")
+
+
+def _fp_token(e: CrawlElement, ios: bool = False, shared_ids: AbstractSet[str] = frozenset()) -> str:
+    # iOS: see _ios_key. Android: content-desc often carries volatile per-row data ("Post by
+    # Alice, 3 likes") that makes identical feed rows look like distinct screens and defeats
+    # dedup — an endless feed then reads as endless screens. So use content-desc only when
+    # there's no resource-id to key on (Compose), and blank digits and relative times so
+    # counts/prices ("3 likes", "$4.99") and the clock don't fork one screen into many.
+    if ios:
+        return f"{e.class_name}:{_ios_key(e, shared_ids)}:{int(e.clickable)}"
+    desc = _stable_text(e.content_desc) if not e.resource_id else ""
     return f"{e.class_name}:{e.resource_id}:{desc}:{int(e.clickable)}"
 
 
-def _fingerprint(elements: List[CrawlElement]) -> str:
+def _fingerprint(elements: List[CrawlElement], ios: bool = False) -> str:
     # Structural signature, ignoring volatile text so the same screen with
     # different data matches.
     #
@@ -274,7 +303,9 @@ def _fingerprint(elements: List[CrawlElement]) -> str:
     # login and a 2-button OTP screen are told apart only by that count — so a lone
     # control stays distinct while any repeated run collapses. Growth-to-load is
     # detected separately via _content_count, so clamping here doesn't blind that.
-    counts = Counter(_fp_token(e) for e in elements)
+    ids = Counter(e.resource_id for e in elements if e.resource_id)
+    shared = {rid for rid, n in ids.items() if n > 1}
+    counts = Counter(_fp_token(e, ios, shared) for e in elements)
     sig = "|".join(f"{tok}#{min(n, 2)}" for tok, n in sorted(counts.items()))
     return hashlib.md5(sig.encode()).hexdigest() if elements else ""
 
@@ -306,7 +337,7 @@ def parse_screen(xml: str) -> CrawlScreen:
         toolkit = "native"
 
     return CrawlScreen(
-        fingerprint=_fingerprint(elements),
+        fingerprint=_fingerprint(elements, ios=is_ios),
         elements=elements,
         platform="ios" if is_ios else "android",
         toolkit=toolkit,
