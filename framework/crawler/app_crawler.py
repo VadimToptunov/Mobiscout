@@ -195,7 +195,14 @@ def _id_words(resource_id: str) -> str:
 
 
 def _control_name(element: CrawlElement) -> str:
-    """How the "not reached" ledger names a control: what it shows, else its id as words."""
+    """How the "not reached" ledger and the crawl's notes name a control: what it shows, else its
+    id as words. An iOS control is named as its page object and the graph name it
+    (``framework_model._label``): by its accessibility label or identifier, never by its XCUI value
+    (the selected tab's "1", the bell's badge "3")."""
+    if element.class_name.startswith("XCUIElementType"):
+        from framework.codegen.framework_model import _label  # lazy: framework_model <- to_codegen <- crawler
+
+        return _label(element, "ios") or "an unlabelled control"
     return element.label.strip() or _id_words(element.resource_id) or "an unlabelled control"
 
 

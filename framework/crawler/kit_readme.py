@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from framework.codegen.launch_args import non_extra_args
-from framework.crawler.coverage_report import NOT_REACHED_HEADING, describe_stop_reason
+from framework.crawler.coverage_report import NOT_REACHED_HEADING, describe_stop_reason, skipped_text
 
 # A target's rendered files: target id -> {kit-relative path under the target: content}.
 Rendered = Dict[str, Dict[str, str]]
@@ -319,13 +319,15 @@ def write_kit_docs(
     launch_args: Sequence[str] = (),
     cases: Optional[int] = None,
     skips: Optional[Mapping[str, Sequence[Any]]] = None,
+    refused: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[Dict[str, Optional[str]]], Optional[str]]:
     """Write ``defects.json`` and ``README.md`` into the kit at ``out``; returns the defect
     records (kit-relative) and the kit-relative path of the test to open first. Call it last:
     the README lists the reports already in ``out``. ``udid``: the device the crawl ran on;
     ``launch_args``: the launch arguments it started the app with; ``cases``: the test cases a
     flat target was written from (default ``coverage.cases``); ``skips``: the scenarios a target
-    alone skips (:func:`~framework.crawler.page_kit.target_skips`)."""
+    alone skips (:func:`~framework.crawler.page_kit.target_skips`); ``refused``: the targets not
+    generated for this app by design, each with why."""
     from framework.crawler.graph import defect_reports, mermaid_block
 
     defects = defect_records(defect_reports(result, package, graph), fm, rendered)
@@ -342,6 +344,7 @@ def write_kit_docs(
         defect_tests=defect_tests(rendered, fm),
         not_generated=len(fm.skipped) if fm is not None else 0,
         errors=errors,
+        refused=refused,
         out=out,
         scaffold_readme=scaffold_readme,
         tests_elsewhere=tests_elsewhere,
@@ -394,27 +397,32 @@ def kit_readme(
     launch_args: Sequence[str] = (),
     tests: Optional[Dict[str, int]] = None,
     transitions: Optional[int] = None,
+    refused: Optional[Dict[str, str]] = None,
 ) -> str:
     """The kit's ``README.md`` for a single-platform crawl. ``defect_tests``: how many defect
     tests each target holds (see :func:`defect_tests`); ``udid``: the device the crawl ran on;
     ``credentials``: the sign-in variables each target reads (see :func:`kit_credentials`);
     ``launch_args``: the launch arguments the crawl started the app with; ``tests``: how many
     tests each target holds (see :func:`tests_per_target`; default: ``coverage.cases`` each);
-    ``transitions``: the transitions the graph holds, each once (default: the crawl's records)."""
+    ``transitions``: the transitions the graph holds, each once (default: the crawl's records);
+    ``refused``: the targets not generated for this app by design, each with why."""
     stop = getattr(result, "stop_reason", None)
     found = []
+    # Screens as coverage.md and the graph count them: one per logical screen (page), however many
+    # states the crawl recorded of it.
     if stop:
-        found.append(describe_stop_reason(stop, len(result.screens)))
+        found.append(describe_stop_reason(stop, coverage.screens_total))
+    states = len(result.screens)
     if getattr(result, "ended_early", None):
-        found.append(f"Ended early: {result.ended_early}.")
-    for note in getattr(result, "restarts", []):
-        found.append(f"The crawl {note}.")
+        found.append(f"Ended early: {ended_early_text(result.ended_early, coverage.screens_total, states)}.")
+    found += _restart_lines(getattr(result, "restarts", []))
     for note in getattr(result, "system_alerts", []):
         found.append(f"A system alert came up over the app and the crawl answered it: {note}.")
     mapped = len(result.transitions) if transitions is None else transitions
-    found.append(f"**{len(result.screens)}** screen(s) and **{mapped}** transition(s) mapped.")
+    recorded = f" ({states} recorded states)" if states != coverage.screens_total else ""
+    found.append(f"**{coverage.screens_total}** screen(s){recorded} and **{mapped}** transition(s) mapped.")
     if not tests_elsewhere:  # this platform's cases are merged with the other's: the top README counts them
-        found.append(_tests_line(coverage.cases, targets, tests))
+        found.append(_tests_line(coverage.cases, targets, tests, coverage.skipped_tests, refused))
     found.append(_defects_line(len(defects)))
 
     lines = [
@@ -451,9 +459,13 @@ def kit_readme(
             credentials,
             {platform: list(launch_args)},
             {platform: package},
+            refused,
         )
     lines += _not_covered_section(coverage, not_generated)
-    lines += ["## Interaction graph", "", mermaid, ""]
+    lines += ["## Interaction graph", ""]
+    if states != coverage.screens_total:
+        lines += ["One node per screen: the states the crawl recorded of a screen share its node.", ""]
+    lines += [mermaid, ""]
     lines += _files_section(out)
     return "\n".join(lines)
 
@@ -470,11 +482,13 @@ def cross_platform_readme(
     out: Path,
     credentials: Optional[Dict[str, List[str]]] = None,
     launch_args: Optional[Dict[str, List[str]]] = None,
+    refused: Optional[Dict[str, str]] = None,
 ) -> str:
     """The ``README.md`` of a cross-platform kit: one suite for both platforms, each
     platform's reports (and its own README, with its graph) under ``platforms/<platform>/``.
     ``credentials``: the sign-in variables each target reads (see :func:`kit_credentials`);
-    ``launch_args``: per platform, the launch arguments its crawl started the app with."""
+    ``launch_args``: per platform, the launch arguments its crawl started the app with;
+    ``refused``: the targets not generated for these apps by design, each with why."""
     packages = " + ".join(f"`{s['package']}`" for s in platforms.values())
     found = []
     for platform, summary in platforms.items():
@@ -483,7 +497,7 @@ def cross_platform_readme(
             f"{_platform_label(platform)}: **{summary['screens']}** screens. {why} "
             f"See [`platforms/{platform}/README.md`](platforms/{platform}/README.md).".replace("  ", " ")
         )
-    found.append(_tests_line(cases, targets))
+    found.append(_tests_line(cases, targets, refused=refused))
     found.append(_defects_line(len(defects)))
     lines = [
         f"# Test kit — {packages}",
@@ -512,6 +526,7 @@ def cross_platform_readme(
         credentials=credentials,
         launch_args=launch_args,
         packages={p: s["package"] for p, s in platforms.items()},
+        refused=refused,
     )
     if not_generated:
         lines += [
@@ -530,15 +545,67 @@ def _platform_label(platform: str) -> str:
     return {"android": "Android", "ios": "iOS"}.get(platform, platform)
 
 
-def _tests_line(cases: int, targets: Sequence[str], tests: Optional[Dict[str, int]] = None) -> str:
+def _tests_line(
+    cases: int,
+    targets: Sequence[str],
+    tests: Optional[Dict[str, int]] = None,
+    skipped_tests: Optional[Dict[str, int]] = None,
+    refused: Optional[Dict[str, str]] = None,
+) -> str:
     """The headline count of tests and where they are: the number each target holds (``tests``,
-    default ``cases`` each), once when they all hold the same, else per target."""
+    default ``cases`` each), once when they all hold the same, else per target — with the skipped
+    tests each target holds besides (``skipped_tests``), so the count adds up to what each runner
+    reports. A kit whose every requested target was not generated, by design (``refused``), holds
+    no test, and says so."""
     if not targets:
+        if refused:
+            return (
+                "**No** tests: " + ", ".join(f"`{t}`" for t in refused) + " not generated, by design "
+                "(see *Run the tests*)."
+            )
         return f"**{cases}** test cases."
     counts = {t: (tests or {}).get(t, cases) for t in targets}
     if len(set(counts.values())) == 1:
-        return f"**{counts[targets[0]]}** test cases, in " + ", ".join(f"[`{t}/`]({t}/)" for t in targets) + "."
-    return "Test cases: " + ", ".join(f"**{n}** in [`{t}/`]({t}/)" for t, n in counts.items()) + "."
+        line = f"**{counts[targets[0]]}** test cases, in " + ", ".join(f"[`{t}/`]({t}/)" for t in targets)
+    else:
+        line = "Test cases: " + ", ".join(f"**{n}** in [`{t}/`]({t}/)" for t, n in counts.items())
+    skipped = skipped_text(targets, skipped_tests or {}, lambda t: f"`{t}/`", "skipped test(s)")
+    if skipped:
+        line += f", plus {skipped} for what could not be generated (see [`generation-report.md`](generation-report.md))"
+    return line + "."
+
+
+def ended_early_text(ended_early: str, screens: int, states: int) -> str:
+    """Why the crawl ended early (``CrawlResult.ended_early``), with its count of screens as every
+    report gives it: the crawler counts the screen states it recorded ("after 14 screen(s)"), the
+    reports logical screens (pages), so "after 12 screen(s) (14 recorded states)"."""
+    if screens == states:
+        return ended_early
+    return ended_early.replace(f"after {states} screen(s)", f"after {screens} screen(s) ({states} recorded states)")
+
+
+# A restart note (CrawlResult.restarts) with the step it was made at: "restarted the app at step 40 ...".
+_RESTART_AT_STEP = re.compile(r"^restarted the app at step (\d+)(.*)$", re.DOTALL)
+
+
+def _restart_lines(restarts: Sequence[str]) -> List[str]:
+    """The crawl's restarts of the app, each reason once: the same restart made several times is one
+    line with the steps it was made at ("restarted the app 3 times, at steps 4, 9 and 30, ...")."""
+    steps: Dict[str, List[str]] = {}
+    for note in restarts:
+        found = _RESTART_AT_STEP.match(note)
+        steps.setdefault(found.group(2) if found else note, []).append(found.group(1) if found else "")
+    lines = []
+    for rest, at in steps.items():
+        numbers = [n for n in at if n]
+        if len(at) == 1:
+            lines.append(f"The crawl {f'restarted the app at step {numbers[0]}{rest}' if numbers else rest}.")
+        elif numbers:
+            listed = " and ".join(", ".join(numbers).rsplit(", ", 1))
+            lines.append(f"The crawl restarted the app {len(at)} times, at steps {listed}{rest}.")
+        else:
+            lines.append(f"The crawl {rest} ({len(at)} times).")
+    return lines
 
 
 def _defects_line(count: int) -> str:
@@ -588,13 +655,18 @@ def _run_section(
     credentials: Optional[Dict[str, List[str]]] = None,
     launch_args: Optional[Dict[str, List[str]]] = None,
     packages: Optional[Dict[str, str]] = None,
+    refused: Optional[Dict[str, str]] = None,
 ) -> List[str]:
     """Prerequisites, then the exact commands for each written target. ``udid``: the device the
     crawl ran on, if known; ``credentials``: the sign-in variables each target reads;
     ``launch_args``: per platform, the launch arguments the crawl started the app with;
-    ``packages``: per platform, the app's package / bundle id."""
+    ``packages``: per platform, the app's package / bundle id; ``refused``: the targets not
+    generated for this app by design, each with why."""
     credentials = credentials or {}
+    refused = refused or {}
     if not targets and not errors:
+        if refused:
+            return [line for target, why in refused.items() for line in _refused_lines(target, why)]
         return ["No tests were generated: the crawl found no screen with a locatable element (see `inventory.md`).", ""]
     lines = ["### Before you run", ""]
     if "android" in platforms:
@@ -616,6 +688,8 @@ def _run_section(
         lines += _target_commands(
             target, target in framework_targets, defect_tests.get(target, 0), credentials.get(target, [])
         )
+    for target, why in refused.items():
+        lines += _refused_lines(target, why)
     for target, error in errors.items():
         lines += [f"### `{target}/`", "", f"Not generated ({error}): see `{target}/GENERATION_ERROR.md`.", ""]
     if scaffold_readme:
@@ -627,6 +701,11 @@ def _run_section(
         ]
         lines.append("")
     return lines
+
+
+def _refused_lines(target: str, why: str) -> List[str]:
+    """A target not generated for this app by design: why, and where the kit says so."""
+    return [f"### `{target}/`", "", f"Not generated, by design: {why} See `{target}/NOT_GENERATED.md`.", ""]
 
 
 def _appium_lines(platforms: Sequence[str], targets: Sequence[str], framework_targets: Sequence[str]) -> List[str]:

@@ -102,6 +102,16 @@ def generation_error_note(target: str, error: str) -> str:
     )
 
 
+def refused_note(target: str, reason: str) -> str:
+    """``<kit>/<target>/NOT_GENERATED.md`` — why a target the kit does not render for this app by
+    design (:class:`~framework.codegen.ir.TargetRefused`) has no tests, in its own folder."""
+    return (
+        f"# {target}: not generated, by design\n\n"
+        "This kit does not render this app, by design. It is no error, and the rest of the kit is unaffected.\n\n"
+        f"{reason}\n"
+    )
+
+
 # Scenarios a written Page-Object target skips beyond the model's own (FrameworkModel.skipped),
 # each with why: target -> [(scenario, reason)].
 TargetSkips = Dict[str, List[Tuple[Scenario, str]]]
@@ -117,24 +127,45 @@ def target_skips(fm: Optional[FrameworkModel], toolkit: str, framework_targets: 
     return {"kotlin_espresso": skips} if skips else {}
 
 
-def run_by_every_target(fm: Optional[FrameworkModel], skips: TargetSkips) -> Optional[FrameworkModel]:
-    """``fm`` with only the scenarios every written target runs (none of ``skips``): what the
-    coverage report may count as tested — a screen only the Espresso kit's skipped tests reach is
-    not tested by that kit."""
-    if fm is None or not skips:
+def run_by_some_target(
+    fm: Optional[FrameworkModel], skips: TargetSkips, targets: Collection[str]
+) -> Optional[FrameworkModel]:
+    """``fm`` with only the scenarios at least one written Page-Object target (``targets``) runs —
+    what the coverage report counts as tested: a scenario every one of them skips (the Espresso kit,
+    written alone) tests nothing."""
+    if fm is None or not targets:
         return fm
-    dropped = {sc.name for target_skipped in skips.values() for sc, _ in target_skipped}
-    return replace(fm, scenarios=[sc for sc in fm.scenarios if sc.name not in dropped])
+    dropped = set.intersection(*({sc.name for sc, _ in skips.get(t, ())} for t in targets))
+    return replace(fm, scenarios=[sc for sc in fm.scenarios if sc.name not in dropped]) if dropped else fm
 
 
-def generation_report(fm: Optional[FrameworkModel], errors: Dict[str, str], skips: Optional[TargetSkips] = None) -> str:
+def run_by_target(fm: Optional[FrameworkModel], skips: TargetSkips) -> Dict[str, FrameworkModel]:
+    """Per target that skips some of ``fm``'s scenarios (``skips``), ``fm`` with only those it runs:
+    the coverage report names each screen only that target's skipped tests reach as untested there,
+    while the other targets' tests still test it."""
+    if fm is None:
+        return {}
+    return {
+        target: replace(fm, scenarios=[sc for sc in fm.scenarios if sc.name not in {s.name for s, _ in skipped}])
+        for target, skipped in skips.items()
+    }
+
+
+def generation_report(
+    fm: Optional[FrameworkModel],
+    errors: Dict[str, str],
+    skips: Optional[TargetSkips] = None,
+    refused: Optional[Dict[str, str]] = None,
+) -> str:
     """``generation-report.md``: every scenario that could not be built (and why), every scenario
-    one target skips although the others run it (``skips``, :func:`target_skips`), and every
-    target whose generation failed — nothing the kit leaves out is left out silently."""
+    one target skips although the others run it (``skips``, :func:`target_skips`), every target the
+    kit does not render for this app by design (``refused``), and every target whose generation
+    failed — nothing the kit leaves out is left out silently."""
     out = ["# Generation report", ""]
     skipped = fm.skipped if fm is not None else []
     skips = skips or {}
-    if not skipped and not errors and not skips:
+    refused = refused or {}
+    if not skipped and not errors and not skips and not refused:
         out.append("Everything the crawl found was generated.")
         return "\n".join(out) + "\n"
     titles = {p.name: p.title for p in fm.pages} if fm is not None else {}
@@ -151,6 +182,10 @@ def generation_report(fm: Optional[FrameworkModel], errors: Dict[str, str], skip
         out.append("")
         for sc, why in target_skipped:
             out.append(f"- **{titles.get(sc.group, sc.group)}** — {sc.title}: {why}")
+        out.append("")
+    if refused:
+        out += ["## Targets not generated, by design", ""]
+        out += [f"- **{target}** — {why} (see `{target}/NOT_GENERATED.md`)" for target, why in refused.items()]
         out.append("")
     if errors:
         out += ["## Targets that failed", ""]
