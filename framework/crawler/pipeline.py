@@ -674,6 +674,7 @@ def _crawl(config: Dict[str, Any], driver: Any = None, cancel: Optional[threadin
             max_depth=int(config.get("max_depth", 8)),
             waypoints=waypoints,
             max_seconds=float(config.get("max_seconds", 0) or 0),
+            max_novelty_gap=int(config.get("max_novelty_gap", 25)),
             # Sandbox mode (throwaway test app): the CLI's --allow-destructive. Dropping it
             # here made it a silent no-op for every daemon/MCP caller, who then got a crawl
             # that still skipped the controls they explicitly opted into.

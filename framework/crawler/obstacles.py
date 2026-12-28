@@ -113,7 +113,9 @@ _CONSENT_ACCEPT = ("accept all", "accept", "agree", "allow all", "i agree", "got
 # skip token: it is ambiguous (a form/date-picker/keyboard "Done"), so on a real
 # content screen that merely mentions "welcome" ("Welcome back") it would tap Done
 # and submit/dismiss the actual flow. The remaining tokens are unambiguous skips.
-_ONBOARD_WORDS = ("welcome", "get started", "tutorial", "walkthrough", "tour", "swipe", "onboarding", "take a tour")
+# No skip token is a signal word too: a screen that only says "get started" (Now in
+# Android's feed: "Follow some things to get started.") is no onboarding by that alone.
+_ONBOARD_WORDS = ("welcome", "tutorial", "walkthrough", "tour", "swipe", "onboarding", "take a tour")
 _ONBOARD_SKIP = ("skip", "get started", "let's go", "lets go", "start now")
 
 # Rate-us / promo / "enable notifications" nags — a dismiss control that keeps us
@@ -214,13 +216,16 @@ def _find(
     """The on-screen control whose visible label matches a needle, preferring the
     shortest label — a control reads "Retry" / "Reject all" / "Skip", while the
     same word buried in a sentence ("...please try again.") is body text we must
-    not tap. Shortest-match picks the button, not the prose. A control the crawler's
+    not tap. Shortest-match picks the button, not the prose. Only a control the app
+    takes taps on (clickable) is a candidate: a sentence that holds the word and
+    nothing shorter does is still prose (Now in Android's "Follow some things to get
+    started." was tapped five times on every read). A control the crawler's
     blocklist forbids is never a candidate: "Pay later" contains the nag's "later"."""
     needles = tuple(needles)
     best: Optional[CrawlElement] = None
     best_len = 0
     for e in screen.elements:
-        if not e.bounds or (blocked is not None and blocked(e)):
+        if not e.bounds or not e.clickable or (blocked is not None and blocked(e)):
             continue
         label = (e.text or e.content_desc or "").strip().lower()
         if label and any(n in label for n in needles):

@@ -648,6 +648,13 @@ _LEDGER_TEXT = {
         "To cover it, crawl again with destructive actions allowed (`allow_destructive`), on a "
         "throwaway test account only.",
     ),
+    "app_setting": (
+        "**{what}**{on} was not tapped: it changes a setting the app keeps for every screen (its language, "
+        "theme, region or account), which would change the app for the rest of the crawl and for every test "
+        "run after it.",
+        "Check it by hand, or crawl with destructive actions allowed (`allow_destructive`) on a throwaway "
+        "install and reset the app afterwards.",
+    ),
     "blocklisted": (
         "**{what}**{on} was not tapped: it matches the crawl's blocklist.",
         "Take it off the blocklist to cover it.",
@@ -739,8 +746,16 @@ _LEDGER_TEXT = {
         "Crawl again with a longer time budget (max_seconds).",
     ),
     "novelty_plateau": (
-        "{count} control(s){on} were never tapped: the crawl stopped after many steps found no new screen.",
-        "Crawl again with a larger step budget (max_steps) if you expect more screens behind them.",
+        "{count} control(s){on} were never tapped: the crawl stopped after many steps in a row found no new "
+        "screen, with nothing left untried on its start screen or tabs that looked like it leads somewhere.",
+        "Crawl again with a longer novelty window (max_novelty_gap, 25 steps by default) if you expect more "
+        "screens behind them.",
+    ),
+    "moved_on": (
+        "{count} control(s){on} were never tapped: the crawl left that part of the app to spend its budget on "
+        "the rest (many steps there found no new screen, or its tab had used its share of the step budget).",
+        "Crawl again with a larger step budget (max_steps) or novelty window (max_novelty_gap), or cover them "
+        "by hand.",
     ),
     "device_error": (
         "The rest of the app: the crawl lost the device or the app, so it ended early.",
