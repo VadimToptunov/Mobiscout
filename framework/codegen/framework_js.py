@@ -123,12 +123,14 @@ def _methods(fm: FrameworkModel, page: PageDef) -> List[dict]:
             methods.append(
                 {
                     **base,
-                    "kind": "tap",
+                    "kind": "tap_item" if e.collection else "tap",
                     "target": target.class_name if target else None,
                     "target_var": _var(target) if target else None,
                     "target_title": target.title if target else None,
                 }
             )
+        if e.collection:  # a list: how many items, one by index, one by the text it shows
+            methods.append({**base, "kind": "items"})
     for kind, key in sorted(page.queries):
         e = page.element(key)
         methods.append(
@@ -155,7 +157,7 @@ def _render_call(fm: FrameworkModel, call: Call) -> str:
     page = fm.page(call.page)
     var, el = _var(page), call.element or ""
     if call.op == "tap":
-        return f"await {var}.tap{pascal(el)}();"
+        return f"await {var}.tap{pascal(el)}({call.value or ''});"  # a list's item: tapMarketsAsset(2)
     if call.op == "enter":
         return f"await {var}.enter{pascal(el)}({js_value(call.value)});"
     if call.op == "is_displayed":

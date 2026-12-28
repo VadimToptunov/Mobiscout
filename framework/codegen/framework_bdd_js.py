@@ -46,11 +46,11 @@ def _statements(bm: BddModel, d: StepDef) -> Tuple[List[str], Set[str]]:
     var, el = _var(page), d.element or ""
     if d.op == "arrive":
         # Taps return the next page, but pages are singletons: name each one directly.
-        taps = [f"await {_var(fm.page(c.page))}.tap{pascal(c.element or '')}();" for c in d.path]
+        taps = [f"await {_var(fm.page(c.page))}.tap{pascal(c.element or '')}({c.value or ''});" for c in d.path]
         used = {c.page for c in d.path} | {d.page}
         return [*taps, f"expect(await {var}.isDisplayed()).toBe(true);"], used
     statement = {
-        "tap": f"await {var}.tap{pascal(el)}();",
+        "tap": f"await {var}.tap{pascal(el)}({d.sample or ''});",
         "enter": f"await {var}.enter{pascal(el)}(text(value));",
         "enter_long": f"await {var}.enter{pascal(el)}({js_value(d.sample)});",
         "is_displayed": f"expect(await {var}.isDisplayed()).toBe(true);",

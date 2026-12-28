@@ -128,11 +128,13 @@ def _methods(fm: FrameworkModel, page: PageDef) -> List[dict]:
             methods.append(
                 {
                     **base,
-                    "kind": "tap",
+                    "kind": "tap_item" if e.collection else "tap",
                     "target": target.class_name if target else None,
                     "target_title": target.title if target else None,
                 }
             )
+        if e.collection:  # a list: how many items, one by index, one by the text it shows
+            methods.append({**base, "kind": "items"})
     for kind, key in sorted(page.queries):
         e = page.element(key)
         methods.append(
@@ -167,16 +169,17 @@ def _render_call(
     el = call.element or ""
     if call.op == "tap":
         target = page.element(el).navigates_to
+        index = call.value or ""  # a list's item: tapMarketsAsset(2)
         if target and target in later_pages and target != page.name:
             tpage = fm.page(target)
             used_pages.add(target)
             if target in declared:
-                lines.append(f"{declared[target]} = {var}.tap{pascal(el)}();")
+                lines.append(f"{declared[target]} = {var}.tap{pascal(el)}({index});")
             else:
                 declared[target] = _var(tpage)
-                lines.append(f"{tpage.class_name} {declared[target]} = {var}.tap{pascal(el)}();")
+                lines.append(f"{tpage.class_name} {declared[target]} = {var}.tap{pascal(el)}({index});")
         else:
-            lines.append(f"{var}.tap{pascal(el)}();")
+            lines.append(f"{var}.tap{pascal(el)}({index});")
     elif call.op == "enter":
         lines.append(f"{var}.enter{pascal(el)}({java_value(call.value)});")
     elif call.op == "is_displayed":
@@ -255,8 +258,10 @@ def _render_test_class(fm: FrameworkModel, page: PageDef, scenarios: List[Scenar
 
 
 def platform_context(fm: FrameworkModel) -> dict:
-    """Template context for a cross-platform kit (``multi``: pick the platform at run time)."""
-    return {"multi": bool(fm.apps), "apps": fm.apps, "platforms": list(fm.apps)}
+    """Template context for a cross-platform kit (``multi``: pick the platform at run time), and
+    whether any page has a list (``lists``: the base page grows its list helpers)."""
+    lists = any(e.collection for p in fm.pages for e in p.elements)
+    return {"multi": bool(fm.apps), "apps": fm.apps, "platforms": list(fm.apps), "lists": lists}
 
 
 def render_java_pages(fm: FrameworkModel) -> Dict[str, str]:

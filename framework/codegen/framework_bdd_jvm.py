@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Set, Tuple
 
-from framework.codegen.bdd_model import BddModel, StepDef, build_bdd_model, render_feature
+from framework.codegen.bdd_model import BddModel, StepDef, build_bdd_model, item_number, render_feature
 from framework.codegen.emitters._java_common import java_str
 from framework.codegen.emitters._kotlin_common import kotlin_str
 from framework.codegen.emitters._naming import camel, pascal, snake
@@ -46,7 +46,7 @@ def _method(d: StepDef) -> str:
     page, el = pascal(d.page), pascal(d.element or "")
     return {
         "arrive": f"on{page}Screen",
-        "tap": f"tap{el}",
+        "tap": f"tap{el}" + (f"Item{n}" if (n := item_number(d)) else ""),
         "enter": f"enter{el}",
         "enter_long": f"enter{len(d.sample or '')}CharactersInto{el}",
         "is_displayed": f"see{page}Screen",
@@ -71,10 +71,10 @@ def _call(bm: BddModel, d: StepDef, new: str, driver: str) -> Tuple[str, Set[str
         if not d.path:
             return f"assertTrue({obj}.isDisplayed())", {cls}
         start = fm.page(d.path[0].page).class_name
-        chain = "".join(f".tap{pascal(c.element or '')}()" for c in d.path)
+        chain = "".join(f".tap{pascal(c.element or '')}({c.value or ''})" for c in d.path)
         return f"assertTrue({new}{start}({driver}){chain}.isDisplayed())", {start}
     statement = {
-        "tap": f"{obj}.tap{pascal(el)}()",
+        "tap": f"{obj}.tap{pascal(el)}({d.sample or ''})",
         "enter": f"{obj}.enter{pascal(el)}(text(value))",
         "enter_long": f"{obj}.enter{pascal(el)}({java_value(d.sample) if new else kotlin_value(d.sample)})",
         "is_displayed": f"assertTrue({obj}.isDisplayed())",

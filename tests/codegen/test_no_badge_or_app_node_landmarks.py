@@ -90,7 +90,12 @@ def test_ios_pages_are_named_by_their_headings_not_the_build_badge():
     assert names[0] == "Home"
     # Watchlist, Stocks and Crypto are segments of one Markets screen (screen_union): one page.
     assert [n for n in names if n.startswith("Markets")] == ["Markets"]
-    assert {p.title for p in fm.pages} >= {"Home", "Markets", "Notifications", "Exchange"}
+    # The detail each ticker row opens is headed by its ticker (the record): one Asset page, named
+    # by its root id (asset.root), whichever row opened it — and recognised by that root.
+    assert not {"AAPL", "NVDA", "BTC"} & set(names), names
+    assert [n for n in names if n.startswith("Asset")] == ["Asset"]
+    assert fm.page("Asset").identity == "asset_root"
+    assert {p.title for p in fm.pages} >= {"Home", "Markets", "Asset", "Notifications", "Exchange"}
 
 
 def test_ios_kit_neither_checks_nor_taps_the_badge_or_the_app_node():
@@ -130,8 +135,7 @@ def test_android_home_checks_its_real_controls_not_the_badge():
     checked = {fm.page(c.page).element(c.element).label for c in state.calls if c.op == "has"}
     assert {
         "home.notificationsBell",
-        "home.account.EUR",
-        "home.account.USD",
+        "home.account",  # the accounts: one list, not EUR and USD apart
         "home.quickAction.transfer",
         "home.quickAction.exchange",
     } <= checked, checked
@@ -140,8 +144,7 @@ def test_android_home_checks_its_real_controls_not_the_badge():
 
 def test_android_badge_gets_no_tap_method_no_step_and_no_check():
     result, app, model, fm = _models("android")
-    badge = next(e for e in fm.pages[0].elements if "sandbox" in e.label)
-    assert badge.role == "text" and not badge.assertable and badge.navigates_to is None
+    assert not any("sandbox" in e.label for p in fm.pages for e in p.elements)  # build metadata, no locator
     for target in _POM_TARGETS:
         files, _ = target_files(target, result, model, app, True)
         squashed = re.sub(r"[^a-z0-9]", "", "\n".join(files.values()).lower())
@@ -201,12 +204,12 @@ def test_a_badge_on_two_screens_names_neither(opens):
     model = build_test_model(result, _APP)
     fm = build_framework_model(result, model, _APP)
     assert [p.name for p in fm.pages][:2] == ["Home", "Settings"]
-    badge = fm.pages[0].element("sandbox_1_0_clean")
-    assert not badge.assertable
     files, _ = target_files("python_pytest", result, model, _APP, True)
-    home_page = files["pages/home_page.py"]
-    # A badge whose tap opens a page (a debug menu) is a control there; otherwise it is decoration.
-    assert ("def tap_sandbox_1_0_clean" in home_page) is opens
+    # Build metadata, never a locator nor a tap — not even when a tap on it opened a debug menu
+    # (the debug menu's own test is skipped, saying why).
+    pages = "\n".join(text for path, text in files.items() if path.startswith("pages/"))
+    assert "sandbox" not in pages and "build.badge" not in pages
+    assert "tap_sandbox" not in "\n".join(files.values())
 
 
 def test_a_tap_that_stays_on_its_screen_never_checks_the_app_node():

@@ -137,6 +137,39 @@ export default class BasePage {
         await this._settle();
     }
 
+{% if lists %}
+    /** Every item a list's selector finds (one selector for all its rows), once the first is on screen. */
+    async _items(name) {
+        await this._find(name);
+        for (const selector of this.locators[name]) {
+            const items = await $$(selector);
+            if (items.length > 0) {
+                return items;
+            }
+        }
+        return [];
+    }
+
+    /** The first item of a list that shows `text`, in its own text or an element's inside it. */
+    async _itemWithText(name, text) {
+        for (const item of await this._items(name)) {
+            const texts = [await item.getText()];
+            for (const inner of await item.$$('.//*')) {
+                texts.push(await inner.getText());
+            }
+            if (texts.some((shown) => (shown ?? '').includes(text))) {
+                return item;
+            }
+        }
+        throw new Error(`No item of '${name}' shows '${text}' on the ${this.screen} screen`);
+    }
+
+    async _tapItem(name, index) {
+        await (await this._items(name))[index].click();
+        await this._settle();
+    }
+
+{% endif %}
     async _settle() {
         try {
             await driver.waitUntil(async () => !(await (await $(BUSY)).isExisting()), {

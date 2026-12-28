@@ -87,7 +87,9 @@ def _exercised(fm: Any) -> Tuple[Dict[str, Set[int]], Dict[str, Set[int]], Set[s
 
     Each element is counted on the page the call is made on, through the crawled elements its
     page element stands for (``ElementDef.sources``): a tab tapped on Home covers Home's tab,
-    not the same tab on every other screen."""
+    not the same tab on every other screen. A list (a collection) covers only the item a call is
+    on — the one tapped (``tap_x(2)``: the third), the first for a check that the list shows
+    items — never every row it stands for."""
     pages = {p.name: p for p in fm.pages}
     used: Dict[str, Set[int]] = {}
     acted: Dict[str, Set[int]] = {}
@@ -101,11 +103,20 @@ def _exercised(fm: Any) -> Tuple[Dict[str, Set[int]], Dict[str, Set[int]], Set[s
             key = page.identity if call.op == "is_displayed" else call.element
             if key is None or call.op not in _CHECK_OPS + _ACT_OPS:
                 continue
-            ids = {id(e) for e in page.element(key).sources}
+            ids = _exercised_sources(page.element(key), call)
             used.setdefault(page.fingerprint, set()).update(ids)
             if call.op in _ACT_OPS:
                 acted.setdefault(page.fingerprint, set()).update(ids)
     return used, acted, tested
+
+
+def _exercised_sources(el: Any, call: Any) -> Set[int]:
+    """The ``id()`` of the crawled elements a call on page element ``el`` exercises: all it stands
+    for, but of a list only the item the call is on (:func:`_exercised`)."""
+    if not getattr(el, "collection", False):
+        return {id(e) for e in el.sources}
+    index = int(call.value) if call.op == "tap" and call.value is not None else 0
+    return {id(e) for e in el.sources if el.indexes.get(id(e)) == index}
 
 
 def _element_targetable(el: CrawlElement) -> bool:

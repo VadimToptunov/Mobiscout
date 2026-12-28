@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence
 
 from framework.codegen.ir import (
     ActionType,
@@ -427,11 +427,14 @@ def _exact_among_siblings(
     element in the recorded state: the label tier first (when that label is unique and
     assertable — it is the one Maestro/Espresso can render), then id + label (Android
     ``//*[@resource-id=.. and @text=..]``, iOS ``//*[@name=.. and @label=..]``). The bare
-    shared id is dropped — as a fallback it would self-heal onto the first sibling.
+    shared id is dropped — as a fallback it would self-heal onto the first sibling. When
+    neither tells it apart (the iOS "Home" tab, whose identifier and label are also the
+    navigation bar's and its title's), its type does: ``//*[@name="Home" and
+    @type="XCUIElementTypeButton"]``, then with the label too.
 
     Data text (an amount, a count) marks a list row rather than a static control: pinning a
     row to this run's data would break on the next, so it keeps today's locator, as does an
-    element nothing but the id can tell apart."""
+    element that neither its label nor its type tells apart."""
     rid = element.resource_id.strip()
     if platform == "ios":
         attr, label = ("label", element.content_desc) if element.content_desc.strip() else ("value", element.text)
@@ -440,18 +443,26 @@ def _exact_among_siblings(
         attr, label = ("text", element.text) if element.text.strip() else ("content-desc", element.content_desc)
         id_attr = "resource-id"
     label = label.strip()
-    if not label or _has_data_digits(label):
+    if _has_data_digits(label):
         return own
     id_score = max(s.score for s in [own, *own.fallbacks] if s.value in (rid, _resource_id_xpath(rid)))
-    combined = Selector(
-        SelectorStrategy.XPATH,
-        f"//*[@{id_attr}={_xpath_literal(rid)} and @{attr}={_xpath_literal(label)}]",
-        score=id_score,
-        description=own.description,
+    type_attr, kind = (
+        ("type", f"XCUIElementType{element.class_name}") if platform == "ios" else ("class", element.class_name)
     )
-    exact = [
-        replace(s, fallbacks=[]) for s in [own, *own.fallbacks, combined] if resolves_to(s, element, siblings, platform)
+    by_id = f"@{id_attr}={_xpath_literal(rid)}"
+    by_label = f"{by_id} and @{attr}={_xpath_literal(label)}"
+    combined = Selector(SelectorStrategy.XPATH, f"//*[{by_label}]", score=id_score, description=own.description)
+    typed = [
+        Selector(SelectorStrategy.XPATH, f"//*[{c} and @{type_attr}={_xpath_literal(kind)}]", score=id_score)
+        for c in ([by_id, by_label] if label else [by_id])
     ]
+    exact = [
+        replace(s, fallbacks=[])
+        for s in ([own, *own.fallbacks, combined] if label else [])
+        if resolves_to(s, element, siblings, platform)
+    ]
+    if not exact:
+        exact = [replace(s, description=own.description) for s in typed if resolves_to(s, element, siblings, platform)]
     if not exact:
         return own
     # A label too short to trust ("5" on a keypad) scores below the assert bar; callers that
@@ -505,6 +516,28 @@ _BACK_WORDS = {"nav", "navigation", "toolbar", "header", "appbar", "go", "btn", 
 # "Collapse" is Up on a toolbar showing an action view (androidx's default content-desc for the
 # button that closes a SearchView).
 _BACK_LABELS = {"back", "navigate up", "collapse"}
+# A control that leaves the screen or opens a menu over it: it says nothing about the screen.
+_LEAVES_SCREEN = re.compile(r"(back|close|cancel|dismiss|navigate up|(open|show|toggle)\b.*\bmenu|menu)\b", re.I)
+# Controls a user sets a value on — a slider, a carousel's pager (Flutter draws a PageView's position as
+# a SeekBar), a picker wheel: their label is the value they are set to.
+_ADJUSTABLE_CLASSES = {"SeekBar", "Slider", "PageIndicator", "PickerWheel", "RatingBar"}
+_POSITION = re.compile(r"\b\d+ of \d+\b")
+
+
+def shows_adjusted_value(e: CrawlElement, owned: Sequence[CrawlElement]) -> bool:
+    """Whether ``e``'s label is the value an adjustable control on its screen is set to: the control
+    itself (a carousel's "the Great Wall"), a label quoting that value ("Explore details about The
+    Great Wall.") or stating the position it is at ("wonder 1 of 8."). Swiped once, each reads
+    otherwise: it names no screen, and a check on it proves nothing."""
+    values = [
+        " ".join((o.content_desc or o.text).split()).lower()
+        for o in owned
+        if o.class_name.split(".")[-1].removeprefix("XCUIElementType") in _ADJUSTABLE_CLASSES
+    ]
+    label = " ".join((e.content_desc or e.text).split()).lower()
+    return bool(label) and any(values) and (any(v and v in label for v in values) or bool(_POSITION.search(label)))
+
+
 _BADGE_ID = re.compile(r"(?:^|[._:/-])(?:build|version|env|environment)[._-]?(?:badge|stamp)$", re.I)
 # A build stamp is made of nothing but build facts: an environment, a version, a build number,
 # a commit, its state — ``sandbox · 1.0 · clean``, ``v2.3.1 (45) debug``. A label with any other
@@ -674,19 +707,24 @@ _MONTH = (
     r"|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
 )
 _COUNT = re.compile(r"^(?:[+\-−]\d|\d[\d.,]*\s+[a-z]+$)")
+# One count of a metadata line that joins several (``0 episodes • 0 minutes left``).
+_COUNT_PART = re.compile(r"\d[\d.,]*\s+[a-z]+(?:\s+[a-z]+)?")
 _VALUE = re.compile(rf"\d:\d\d|\b\d{{1,2}}\s+{_MONTH}\b|\b{_MONTH}\.?\s+\d", re.IGNORECASE)
 
 
 def _looks_like_data(text: str) -> bool:
     """Whether a visible text is a value rather than a name — an amount (``€17,379.28``), a
-    count (``3``, ``4 transactions``), a date/time (``8 Jul · 19:40``, ``Updated 11 minutes
-    ago``) or a bare symbol/emoji (``🔔``, ``⇄``). It changes run to run or names nothing, so it
-    never titles a screen or keys a locator. A number inside a name (``Web3``, ``2FA``, ``Step 1
-    of 3``) is still a name."""
+    count (``3``, ``4 transactions``, ``0 episodes • 0 minutes left``), a date/time (``8 Jul ·
+    19:40``, ``Updated 11 minutes ago``) or a bare symbol/emoji (``🔔``, ``⇄``). It changes run
+    to run or names nothing, so it never titles a screen or keys a locator. A number inside a
+    name (``Web3``, ``2FA``, ``Step 1 of 3``) is still a name."""
     stripped = (text or "").strip()
     if not any(ch.isalpha() for ch in stripped):
         return True
     if any(symbol in stripped for symbol in ("$", "€", "£", "¥")):
+        return True
+    parts = [p.strip() for p in re.split(r"[•·|]", stripped) if p.strip()]
+    if len(parts) > 1 and all(_COUNT_PART.fullmatch(p) for p in parts):
         return True
     return bool(_COUNT.search(stripped) or _VALUE.search(stripped)) or is_relative_time(stripped)
 
@@ -941,9 +979,11 @@ def _screen_title(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> st
     Prefer a title-like static text (a header, not a blurb), then the screen's root
     container id; failing both — a login or other control-only screen has no static
     text — name it after its most salient control (a button/input label), which still
-    describes the screen. ``chrome`` most screens share (:func:`_chrome`) only names a
-    screen with no heading of its own — a shared heading (a wizard's steps) still beats
-    a control."""
+    describes the screen — but never a way off it ("Open main menu", "back to wonder selection"),
+    nor one labelled by the value a carousel shows (:func:`shows_adjusted_value`: "Explore details
+    about The Great Wall." reads otherwise once the carousel moves). ``chrome`` most screens share
+    (:func:`_chrome`) only names a screen with no heading of its own — a shared heading (a wizard's
+    steps) still beats a control."""
     from framework.crawler.classify import classify
 
     title = _title_element(owned, chrome)
@@ -967,6 +1007,8 @@ def _screen_title(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> st
             and not _looks_verbose(label)
             and own(e)
             and not _is_universal_chrome(e)
+            and not _LEAVES_SCREEN.match(label)
+            and not shows_adjusted_value(e, owned)
         ):
             return label
     return ""
@@ -1182,6 +1224,8 @@ def _navigation_cases(result: CrawlResult, app_package: str) -> List[TestCase]:
         from_fp, element, to_fp = t
         if from_fp != start_fp or to_fp == start_fp:
             continue  # only depth-1, real navigations (path reconstruction is future work)
+        if _is_build_badge(element):
+            continue  # build metadata, no control of the app's: a debug menu behind it is no journey
         tap = selector_for(element, from_elements, from_platform)
         if tap is None or tap.value in seen_taps:
             continue
@@ -1207,7 +1251,7 @@ def _navigation_cases(result: CrawlResult, app_package: str) -> List[TestCase]:
         )
         steps = [
             Step(ActionType.LAUNCH, description="Open app"),
-            Step(ActionType.TAP, selector=tap, description=f"Tap {tapped}"),
+            Step(ActionType.TAP, selector=tap, description=f"Tap {tapped}", element=element),
             Step(
                 ActionType.ASSERT,
                 selector=landmark,

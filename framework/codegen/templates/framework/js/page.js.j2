@@ -46,6 +46,27 @@ class {{ page.class_name }} extends BasePage {
         await this._tap({{ m.key | js_str }});
         return {{ m.target_var or "this" }};
     }
+{% elif m.kind == "tap_item" %}
+    /** Tap item `index` (0 = the first) of {{ m.label | jsdoc }}{% if m.target %} — opens the {{ m.target_title | jsdoc }} screen{% endif %}. */
+    async tap{{ m.pascal }}(index) {
+        await this._tapItem({{ m.key | js_str }}, index);
+        return {{ m.target_var or "this" }};
+    }
+{% elif m.kind == "items" %}
+    /** How many items of {{ m.label | jsdoc }} are on screen. */
+    async {{ m.camel }}Count() {
+        return (await this._items({{ m.key | js_str }})).length;
+    }
+
+    /** Item `index` (0 = the first) of {{ m.label | jsdoc }}. */
+    async {{ m.camel }}Item(index) {
+        return (await this._items({{ m.key | js_str }}))[index];
+    }
+
+    /** The first item of {{ m.label | jsdoc }} that shows `text`. */
+    async {{ m.camel }}ItemWithText(text) {
+        return this._itemWithText({{ m.key | js_str }}, text);
+    }
 {% elif m.kind == "enter" %}
     /** Type `value` into {{ m.label | jsdoc }}. */
     async enter{{ m.pascal }}(value) {

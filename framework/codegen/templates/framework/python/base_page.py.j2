@@ -160,6 +160,35 @@ class BasePage:
         self._on_element(name, replace)
         self._settle()
 
+{% if lists %}
+    # --- lists ----------------------------------------------------------------------
+    def _items(self, name):
+        """Every item a list's locator finds (one locator for all its rows), once the first is
+        on screen — in screen order."""
+        self._find(name)
+{% if multi %}
+        for by, value in self.LOCATORS[name].get(PLATFORM, []):
+{% else %}
+        for by, value in self.LOCATORS[name]:
+{% endif %}
+            items = self.driver.find_elements(by, value)
+            if items:
+                return items
+        return []
+
+    def _item_with_text(self, name, text):
+        """The first item of a list that shows ``text``, in its own text or an element's inside it."""
+        for item in self._items(name):
+            inside = item.find_elements(AppiumBy.XPATH, ".//*")
+            if text in (item.text or "") or any(text in (inner.text or "") for inner in inside):
+                return item
+        raise NoSuchElementException(f"no item of {name!r} shows {text!r} on the {self.SCREEN} screen")
+
+    def _tap_item(self, name, index):
+        self._items(name)[index].click()
+        self._settle()
+
+{% endif %}
     def _settle(self):
         """After an action: wait out a loading spinner (instant when there is none) and
         dismiss the soft keyboard, which can cover or drop the next control."""

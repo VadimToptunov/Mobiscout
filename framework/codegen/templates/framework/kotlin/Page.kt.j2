@@ -5,6 +5,9 @@ import io.appium.java_client.AppiumDriver
 {% if multi %}
 import mobiscout.support.Platform
 {% endif %}
+{% if page.elements | selectattr("collection") | list %}
+import org.openqa.selenium.WebElement
+{% endif %}
 
 /**
  * The {{ page.title | kdoc }} screen.
@@ -54,6 +57,26 @@ class {{ page.class_name }}(driver: AppiumDriver) : BasePage(driver) {
     /** Tap {{ m.label | kdoc }}. */
     fun tap{{ m.pascal }}(): {{ page.class_name }} = apply { tap({{ m.key | kotlin_str }}) }
 {% endif %}
+{% elif m.kind == "tap_item" %}
+{% if m.target %}
+    /** Tap item [index] (0 = the first) of {{ m.label | kdoc }} — opens the {{ m.target_title | kdoc }} screen. */
+    fun tap{{ m.pascal }}(index: Int): {{ m.target }} {
+        tapItem({{ m.key | kotlin_str }}, index)
+        return {{ m.target }}(driver)
+    }
+{% else %}
+    /** Tap item [index] (0 = the first) of {{ m.label | kdoc }}. */
+    fun tap{{ m.pascal }}(index: Int): {{ page.class_name }} = apply { tapItem({{ m.key | kotlin_str }}, index) }
+{% endif %}
+{% elif m.kind == "items" %}
+    /** How many items of {{ m.label | kdoc }} are on screen. */
+    fun {{ m.camel }}Count(): Int = items({{ m.key | kotlin_str }}).size
+
+    /** Item [index] (0 = the first) of {{ m.label | kdoc }}. */
+    fun {{ m.camel }}Item(index: Int): WebElement = items({{ m.key | kotlin_str }})[index]
+
+    /** The first item of {{ m.label | kdoc }} that shows [text]. */
+    fun {{ m.camel }}ItemWithText(text: String): WebElement = itemWithText({{ m.key | kotlin_str }}, text)
 {% elif m.kind == "enter" %}
     /** Type [value] into {{ m.label | kdoc }}. */
     fun enter{{ m.pascal }}(value: String): {{ page.class_name }} = apply { type({{ m.key | kotlin_str }}, value) }
