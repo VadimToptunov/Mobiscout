@@ -21,12 +21,12 @@ from __future__ import annotations
 
 import keyword
 import re
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field, replace
-from typing import AbstractSet, Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Any, Callable, Dict, FrozenSet, Iterator, List, Optional, Sequence, Set, Tuple
 
 from framework.codegen.emitters._naming import TAB_BAR_ID as _TAB_BAR_ID
-from framework.codegen.emitters._naming import id_words, pascal, snake
+from framework.codegen.emitters._naming import id_words, pascal, screen_name, snake
 from framework.codegen.ir import (
     ActionType,
     AssertionType,
@@ -38,7 +38,14 @@ from framework.codegen.ir import (
     TestModel,
 )
 from framework.crawler.locator_check import resolve, resolves_to
-from framework.crawler.models import CrawlElement, CrawlResult, CrawlScreen, is_generic_error, is_relative_time
+from framework.crawler.models import (
+    GESTURE_KINDS,
+    CrawlElement,
+    CrawlResult,
+    CrawlScreen,
+    is_generic_error,
+    is_relative_time,
+)
 from framework.crawler.parse import _fingerprint, is_busy
 from framework.crawler.screen_union import ScreenAnalysis, analyze
 from framework.crawler.to_codegen import (
@@ -126,6 +133,11 @@ class ElementDef:
     # "Recent searches" heading, there only once something was searched) is checked only by a
     # test that put the page in such a state itself (see :func:`_assert_call`). Never rendered.
     states: Set[str] = field(default_factory=set, repr=False, compare=False)
+    # True when the crawl saw a tap on it keep the app on this page (a segment picked, a toggle
+    # flipped, a form refused), or it is the tab of this very page: ``tap_x()`` returns the page
+    # itself. A control with no target and no such record returns no page — where it leads is not
+    # known, and returning this page would claim the tap stays here (see :func:`_wire_navigation`).
+    stays: bool = False
 
 
 @dataclass
@@ -188,9 +200,12 @@ class Call:
     """One step of a scenario, as a call on a page."""
 
     page: str  # PageDef.name
-    op: str  # tap | enter | back | is_displayed | has | lacks | text_is | is_enabled | app_running
+    op: str  # tap | enter | back | swipe | is_displayed | has | lacks | text_is | is_enabled | app_running
     element: Optional[str] = None
-    value: Optional[str] = None  # what ``enter`` types, what ``text_is`` expects; a collection tap's item index
+    # what ``enter`` types, what ``text_is`` expects; a collection tap's item index; a swipe's finger direction
+    value: Optional[str] = None
+    # a swipe's: the screen state the crawl's swipe landed in (the coverage report counts it as reached)
+    reaches: Optional[str] = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -244,10 +259,18 @@ class FrameworkModel:
     # Cross-platform kit: the app on each platform ("android"/"ios"), in run order. Empty in a
     # single-platform model (``platform``/``app_package``/... describe its one app).
     apps: Dict[str, "PlatformApp"] = field(default_factory=dict)
+    # Per platform: the XPath of what shows the app is busy — the platform's spinner class and every
+    # loading indicator the crawl recorded (:func:`busy_xpath`). A kit waits it out after a launch and
+    # after each action.
+    busy: Dict[str, str] = field(default_factory=dict)
 
     def page(self, name: str) -> PageDef:
         """The page with this name."""
         return next(p for p in self.pages if p.name == name)
+
+    def busy_for(self, platform: str) -> str:
+        """The XPath of what shows the app is busy on ``platform`` (see ``busy``)."""
+        return self.busy.get(platform) or _SPINNERS[platform]
 
     @property
     def app_name(self) -> str:
@@ -263,6 +286,57 @@ def repeated(value: Optional[str]) -> Optional[Tuple[str, int]]:
     if value and len(value) >= 40 and len(set(value)) == 1:
         return value[0], len(value)
     return None
+
+
+# What shows an app of each platform is busy whatever the app: the platform's spinner.
+_SPINNERS = {"android": "//android.widget.ProgressBar", "ios": "//XCUIElementTypeActivityIndicator"}
+
+
+def busy_xpath(result: CrawlResult, platform: str) -> str:
+    """The XPath of what shows the app is busy on ``platform``: the platform's spinner, and each
+    loading indicator the crawl recorded (:func:`is_busy`) that no spinner class finds — Now in
+    Android's Compose wheel is a ``View`` tagged ``loadingWheel`` and described "Loading for you…" —
+    by its id, else its label, else its text. A kit waits it out after a launch and after each action."""
+    parts = [_SPINNERS[platform]]
+    for screen in result.screens.values():
+        if screen.platform != platform:
+            continue
+        for e in [*screen.elements, *(el for state in screen.extra_states for el in state.elements)]:
+            part = _busy_locator(e, platform) if is_busy(e) else ""
+            if part and part not in parts:
+                parts.append(part)
+    return " | ".join(parts)
+
+
+def _busy_locator(e: CrawlElement, platform: str) -> str:
+    """The XPath that finds a recorded loading indicator again — '' for a spinner its platform's
+    class already finds (see :data:`_SPINNERS`)."""
+    if e.class_name in ("android.widget.ProgressBar", "ActivityIndicator"):
+        return ""
+    attrs = ("name", "label", "value") if platform == "ios" else ("resource-id", "content-desc", "text")
+    for attr, value in zip(attrs, (e.resource_id, e.content_desc, e.text)):
+        if value.strip():
+            return f"//*[@{attr}={_xpath_literal(value.strip())}]"
+    return ""
+
+
+def kit_xpaths(fm: "FrameworkModel") -> Tuple[Dict[str, str], Dict[str, str]]:
+    """(per platform of the kit, the XPath of what shows its app is busy; and of anything of its app
+    on screen — see :func:`busy_xpath`, :func:`ready_xpath`)."""
+    ids = {p: app.app_id for p, app in fm.apps.items()} or {fm.platform.value: fm.app_package}
+    return {p: fm.busy_for(p) for p in ids}, {p: ready_xpath(p, app_id) for p, app_id in ids.items()}
+
+
+def ready_xpath(platform: str, app_id: str) -> str:
+    """The XPath of anything of the app on screen — a control to tap, a text to read — which a cold
+    start shows only once the app has drawn its first frame: before that, Android's tree holds the
+    app's bare window (or no root at all), and iOS's no element of the app's windows."""
+    if platform == "ios":
+        return "//XCUIElementTypeWindow//*[string-length(@label) > 0 or string-length(@value) > 0]"
+    return (
+        f"//*[@package={_xpath_literal(app_id)} and "
+        '(@clickable="true" or string-length(@text) > 0 or string-length(@content-desc) > 0)]'
+    )
 
 
 def _sentence(text: str) -> str:
@@ -1117,6 +1191,24 @@ def _unique_key(base: str, taken: Set[str]) -> str:
     return key
 
 
+# What a user calls a control a library drew, by its layout id: Material's scrim behind a sheet.
+_ID_PHRASES = {"touch_outside": "outside the sheet"}
+
+
+def _gist(text: str) -> str:
+    """A whole record's text — a feed row's "Unread, Manton Reece, , For a minor update, iOS 27.3
+    ended up breaking ..." — cut to its lead parts ("Unread, Manton Reece"), as many as stay a
+    label: prose names the row, never reads it out. Text with no part that short stays whole."""
+    parts = [p.strip() for p in re.split(r"[,;:]\s|\s[—–-]\s", text) if p.strip()]
+    gist = ""
+    for part in parts:
+        longer = f"{gist}, {part}" if gist else part
+        if len(longer) > 40 or len(longer.split()) > 6:  # past what a label runs to (_looks_verbose)
+            break
+        gist = longer
+    return gist or text
+
+
 def readable_label(el: ElementDef) -> str:
     """How prose — a Gherkin step, a scenario's title — names an element: by what it shows, and
     an element the crawl knew only by its id (``home.notificationsBell``, ``searchTextField``) or a
@@ -1126,8 +1218,13 @@ def readable_label(el: ElementDef) -> str:
     soon as the data changes) — but by its id ("info bar")."""
     ids = [s.resource_id.strip() for s in el.sources if s.resource_id.strip()]
     label = el.label.strip()
+    entry = label.split("/")[-1]
+    if entry in _ID_PHRASES and any(i.split("/")[-1] == entry for i in ids):
+        return _ID_PHRASES[entry]
     if ids and (_looks_like_data(label) if el.role == "input" else _data_text(label)):
         label = ids[0]
+    if _looks_verbose(label):
+        label = _gist(label)
     # An iOS element's name echoes its label when the app gave it no identifier: "Home" is no id.
     shown = {t.strip() for s in el.sources for t in (s.text, s.content_desc)}
     if not el.collection and (label not in ids or label in shown):
@@ -1186,6 +1283,14 @@ def _in_bottom_bar(e: CrawlElement, owned: Sequence[CrawlElement]) -> bool:
     return len(columns) >= 2
 
 
+def _in_bottom_row(e: CrawlElement, owned: Sequence[CrawlElement]) -> bool:
+    """Whether ``e`` is in a bottom navigation bar's row (:func:`_in_bottom_bar`) — the selected
+    tab too, which the bar often makes not clickable: an item beside the bar's tabs."""
+    return _in_bottom_bar(e, owned) or (
+        e.parent >= 0 and any(o is not e and o.parent == e.parent and _in_bottom_bar(o, owned) for o in owned)
+    )
+
+
 def _tab_name(el: ElementDef) -> str:
     """What a tab shows ("card"), however its locator finds it on each page (``Card`` by its
     accessibility id on Markets, by name and type beside a "Card" quick action on Home): its
@@ -1225,6 +1330,92 @@ def _located_by_data(e: CrawlElement, sel: Selector, shown: AbstractSet[str] = f
         return True
     # On iOS a heading's name is its text too (the navigation bar "AAPL").
     return any(t and t in shown and t in sel.value for t in (e.text.strip(), e.content_desc.strip(), e.resource_id))
+
+
+# The layout ids Android and its libraries give the frame around an app's content — a dialog's
+# panels (AlertDialog), a bottom sheet's frame (Material), a search view's parts (AppCompat). The app
+# drew none of them, a user sees none of them as a thing, and no test checks one.
+_FRAMEWORK_LAYOUT_IDS = frozenset(
+    {
+        "parentPanel",
+        "topPanel",
+        "title_template",
+        "contentPanel",
+        "customPanel",
+        "buttonPanel",
+        "scrollIndicatorUp",
+        "scrollIndicatorDown",
+        "coordinator",
+        "container",
+        "design_bottom_sheet",
+        "search_bar",
+        "search_edit_frame",
+        "search_mag_icon",
+        "search_plate",
+        "submit_area",
+    }
+)
+
+
+# An Android row's on/off control, by its widget class, and the word prose names it by.
+_ROW_TOGGLES = {
+    "CheckBox": "checkbox",
+    "Switch": "switch",
+    "SwitchCompat": "switch",
+    "SwitchMaterial": "switch",
+    "RadioButton": "radio button",
+    "ToggleButton": "toggle",
+}
+# The ids that name only the widget a toggle is (``android:id/checkbox``, a preference's
+# ``switch_widget``), lower-cased with "_" dropped: they say nothing of what it turns on.
+_WIDGET_IDS = {"checkbox", "check", "switch", "switchwidget", "toggle", "radio", "radiobutton", "togglebutton"}
+
+
+def _row_toggle_label(e: CrawlElement, owned: Sequence[CrawlElement], elements: Sequence[CrawlElement]) -> str:
+    """How prose names an unlabelled Android on/off control whose id names only its widget
+    (``checkbox``): after the row it sits in — "Lock queue checkbox" for the checkbox of the "Lock
+    queue" menu item. The row is the nearest element around it holding one label (its own text or
+    content-desc, no value); a row with several, or none, leaves it unnamed (empty)."""
+    word = _ROW_TOGGLES.get(e.class_name.split(".")[-1])
+    rid = e.resource_id.split("/")[-1].replace("_", "").lower()
+    if word is None or (e.text or e.content_desc).strip() or rid not in _WIDGET_IDS:
+        return ""
+    i, steps = e.parent, 0
+    while 0 <= i < len(elements) and steps < 4:
+        labels = {
+            label
+            for o in owned
+            if _inside(elements[i], o, elements)
+            for label in [(o.content_desc or o.text).strip()]
+            if label and not _data_text(label)
+        }
+        if labels:
+            return f"{labels.pop()} {word}" if len(labels) == 1 else ""
+        i, steps = elements[i].parent, steps + 1
+    return ""
+
+
+def _named(
+    e: CrawlElement, platform: str, owned: Sequence[CrawlElement], elements: Sequence[CrawlElement]
+) -> Tuple[str, str]:
+    """(key stem, label) of a page element: as :func:`_element_key` and :func:`_label` name it, but
+    an unlabelled Android row toggle after its row (:func:`_row_toggle_label`): "Lock queue
+    checkbox", ``lock_queue_checkbox`` — never just its widget's id, "checkbox"."""
+    base, label = _element_key(e, platform, owned), _label(e, platform, owned)
+    row = _row_toggle_label(e, owned, elements) if platform != "ios" else ""
+    if row:
+        return _words_upto(re.sub(r"[^0-9a-z_]", "", snake(row)), 30) or base, row
+    return base, label
+
+
+def _framework_layout(e: CrawlElement) -> bool:
+    """Whether ``e`` is a frame Android or a library drew around the app's content
+    (:data:`_FRAMEWORK_LAYOUT_IDS`) — no control, no text: never a locator of the page."""
+    return (
+        not e.clickable
+        and not (e.text or e.content_desc).strip()
+        and e.resource_id.split("/")[-1] in _FRAMEWORK_LAYOUT_IDS
+    )
 
 
 def _redundant(e: CrawlElement, owned: Owned, elements: Sequence[CrawlElement], chrome: Chrome) -> bool:
@@ -1409,7 +1600,12 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
                 _index_items(coll, c, owned, screen.platform, items, row_items)
             for e in owned:
                 # A build badge is build metadata, not part of any page: never a locator, never tapped.
-                if id(e) in listed or _is_build_badge(e) or _redundant(e, owned, screen.elements, chrome):
+                if (
+                    id(e) in listed
+                    or _is_build_badge(e)
+                    or _redundant(e, owned, screen.elements, chrome)
+                    or _framework_layout(e)
+                ):
                     continue
                 crawled = selector_for(e, owned, screen.platform)
                 if (
@@ -1446,7 +1642,7 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
                 # Two elements sharing a label (a header and the button under it) must BOTH stay
                 # drivable — dropping one silently deletes every step that targets it. Unique in
                 # the PascalCase the JVM/JS/C# methods use too: "tier_2" and "tier2" are both Tier2.
-                base, label = _element_key(e, screen.platform, owned), _label(e, screen.platform, owned)
+                base, label = _named(e, screen.platform, owned, screen.elements)
                 if _sel_key(crawled) in varying and e.resource_id.strip():
                     # It shows each record's own ("Apple Inc.", "NVIDIA Corp."): named, and found, by its id.
                     base = label = _ident(e.resource_id.strip().split("/")[-1])
@@ -1455,7 +1651,7 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
                 if scope is not None:  # located through its Toggle (an inner switch): named after it too
                     base = f"{_element_key(scope, 'ios', owned)}_{snake(e.class_name)}"
                     label = f"{_label(scope, 'ios', owned)} {e.class_name.lower()}"
-                if pascal(base) in taken and _in_tab_bar(e, owned):
+                if pascal(base) in taken and (_in_tab_bar(e, owned) or _in_bottom_row(e, owned)):
                     base = f"{base}_tab"  # the Card tab beside a "Card" quick action: tap_card_tab, not tap_card_3
                 key = _unique_key(base, taken)
                 elements.append(
@@ -1748,6 +1944,45 @@ def _defect_screens(result: CrawlResult) -> Set[str]:
     return {dst for _, _, dst in defect_edges} - entered - {entry}
 
 
+def _ios_tab_locators(pages: List[PageDef], result: CrawlResult) -> None:
+    """Locate an iOS tab bar's items by their label inside the tab bar: a SwiftUI tab button is named
+    by its label for the first moments after a launch ("Card") and by its identifier from then on
+    (``tabBar.card``) while its label stays "Card" — so a locator on either name finds it only in the
+    state the crawl happened to read it in. The label locator must find exactly that tab on every
+    state of the page the crawl recorded; the locators the crawl read stay behind it, with every
+    name the same tab was read by on another page, and still resolve a crawl step on it."""
+    names: Dict[str, Set[str]] = {}  # tab -> every identifier the crawl read it by
+    for page in pages:
+        for el in page.elements:
+            if el.tab:
+                names.setdefault(_tab_name(el), set()).update(s.resource_id.strip() for s in el.sources)
+    for page in pages:
+        states = [result.screens[fp] for fp in page.states]
+        if not states or any(screen.platform != "ios" for screen in states):
+            continue
+        for el in page.elements:
+            label = next((s.content_desc.strip() for s in el.sources if s.content_desc.strip()), "")
+            if not el.tab or el.key == page.identity or not label:
+                continue
+            kind = el.sources[0].class_name.removeprefix("XCUIElementType")
+            xpath = (
+                '//*[@type="XCUIElementTypeTabBar"]'
+                f'//*[@label={_xpath_literal(label)} and @type="XCUIElementType{kind}"]'
+            )
+            by_label = Selector(SelectorStrategy.XPATH, xpath, score=0.9, description=el.selector.description)
+            hits = [resolve(by_label, _recorded_sources(screen), "ios") for screen in states]
+            if any(found is None or len(found) != 1 for found in hits):
+                continue
+            tiers = [replace(el.selector, fallbacks=[]), *el.selector.fallbacks]
+            tiers += [
+                Selector(SelectorStrategy.ACCESSIBILITY_ID, name, score=0.9, description=el.selector.description)
+                for name in sorted(names[_tab_name(el)] - {t.value for t in tiers})
+                if name
+            ]
+            page.aliases.setdefault(_sel_key(el.selector), (el.key, None))
+            el.selector = replace(by_label, fallbacks=tiers)
+
+
 def _wire_navigation(result: CrawlResult, app_package: str, by_fp: Dict[str, PageDef]) -> None:
     """Record, per tappable element, the page its tap opens — so ``tap_x()`` can return the
     next page object, the way a hand-written POM chains pages. Only real taps: a ``probe``
@@ -1780,6 +2015,9 @@ def _wire_navigation(result: CrawlResult, app_package: str, by_fp: Dict[str, Pag
         for el in page.elements:
             if el.collection and len(set(el.targets.values())) == 1:
                 el.navigates_to = next(iter(el.targets.values()))
+            # Every tap the crawl made on it kept the app on this page: a segment, a toggle, a
+            # refused form. One it never made (or that left) is no evidence of staying.
+            el.stays = el.navigates_to is None and not el.targets and bool(el.enters) and el.enters <= set(page.states)
     _wire_tabs(pages)
 
 
@@ -1789,7 +2027,8 @@ def _wire_tabs(pages: List[PageDef]) -> None:
     there — never the page it is tapped on, whose methods a chained call would then run on another
     screen. A tab is the same tab by what it shows (:func:`_tab_name`), whatever locator tells it
     apart on each page. A tab the crawl never tapped opens the one page titled as the tab
-    ("Home"). With no such page, or several, ``tap_x()`` still returns its own page."""
+    ("Home"). The tab of the very page it is on keeps that page (``stays``). With no such page, or
+    several, where the tab leads is not known, and ``tap_x()`` returns no page."""
     opens: Dict[str, Set[str]] = {}
     for page in pages:
         for el in page.elements:
@@ -1806,6 +2045,29 @@ def _wire_tabs(pages: List[PageDef]) -> None:
             known = opens.get(_tab_name(el)) or titled.get(_tab_name(el), set())
             if len(known) == 1 and page.name not in known:
                 el.navigates_to = next(iter(known))
+            elif known == {page.name}:
+                el.stays = True  # this very page's tab: tapping it keeps the page
+    _alias_tabs(pages)
+
+
+def _alias_tabs(pages: List[PageDef]) -> None:
+    """A crawl step on a tab finds that tab on whichever page shows it: the locator the crawl tapped
+    it by on one page (``tabBar.markets``) is an alias of the same tab on every other page — the
+    Markets tab Home located as "Markets" — so a step tapping it from Home is a step on Home, never
+    on the Markets page it was recorded on elsewhere."""
+    keys: Dict[str, Set[Tuple[str, str]]] = {}
+    for page in pages:
+        for el in page.elements:
+            if el.tab:
+                own = {k for k, (key, _index) in page.aliases.items() if key == el.key}
+                keys.setdefault(_tab_name(el), set()).update({_sel_key(el.selector), *own})
+    for page in pages:
+        names = Counter(_tab_name(el) for el in page.elements if el.tab)
+        for el in page.elements:
+            if el.tab and names[_tab_name(el)] == 1:
+                for key in sorted(keys[_tab_name(el)]):
+                    if page.locate(key) is None:
+                        page.aliases[key] = (el.key, None)
 
 
 def _tapped(
@@ -1892,6 +2154,66 @@ def _navigation_scenarios(pages: List[PageDef], skipped: List[Scenario], launch:
     return out
 
 
+# The way a finger moves to make each recorded gesture (Transition.kind): a pager's next page
+# comes in from the right (the finger moves left); a scroll that opened a screen brought what is
+# below up into view (the finger moves up).
+_FINGER = {"swipe": "left", "scroll": "up"}
+
+
+def _swipe_scenarios(
+    result: CrawlResult,
+    app_package: str,
+    pages: List[PageDef],
+    by_fp: Dict[str, PageDef],
+    reached: AbstractSet[str],
+    skipped: List[Scenario],
+) -> List[Scenario]:
+    """The pages behind a swipe: an onboarding pager the app opens on ("Swipe left to continue"),
+    a scroll that opened another screen. The test cases walk taps only, so a page the crawl reached
+    only through a gesture gets no test from them. Each page no other scenario reaches (``reached``)
+    and that the crawl's record reaches from the launch screen through a swipe gets its shortest
+    recorded way there — every swipe and tap of it, as the crawl made them — and then its identity
+    check. A page with no identity goes to ``skipped`` with the reason."""
+    if not pages:
+        return []
+    entry = pages[0]
+    defects = _defect_edges(result)
+    ways: Dict[str, Tuple[List[Call], bool]] = {entry.fingerprint: ([], False)}  # state -> (calls, swiped)
+    queue = deque([entry.fingerprint])
+    while queue:
+        fp = queue.popleft()
+        calls, swiped = ways[fp]
+        for t in result.transitions:
+            kind = getattr(t, "kind", "tap")
+            if t[0] != fp or t[2] in ways or t[2] not in by_fp or tuple(t) in defects:
+                continue
+            if kind in GESTURE_KINDS:
+                call = Call(by_fp[fp].name, "swipe", value=_FINGER[kind], reaches=t[2])
+            elif kind == "tap" and (located := _tap_located(result, app_package, by_fp, t)) is not None:
+                call = Call(located[0].name, "tap", located[1].key, None if located[2] is None else str(located[2]))
+            else:
+                continue
+            ways[t[2]] = ([*calls, call], swiped or kind in GESTURE_KINDS)
+            queue.append(t[2])
+    out: List[Scenario] = []
+    for page in pages:
+        swiped_ways = [ways[fp][0] for fp in page.states if fp in ways and ways[fp][1]]
+        if page.name in reached or not swiped_ways:
+            continue
+        sc = Scenario(
+            name=f"swiping_reaches_{snake(page.name)}",
+            description=f"Swiping as the crawl did from the start reaches {page.title}.",
+            calls=[*min(swiped_ways, key=len), Call(page.name, "is_displayed")],
+            group=page.name,
+        )
+        if page.identity is None:
+            sc.calls, sc.skip = [], _unprovable(page, entry)
+            skipped.append(sc)
+            continue
+        out.append(sc)
+    return out
+
+
 def _taps_to_pages(el: ElementDef, state: str) -> List[Tuple[Optional[int], str]]:
     """The taps on ``el`` that open another page, as (item index — None for no collection —, page):
     a list's first item that opened each page, tapped on the page's ``state`` the test starts on
@@ -1913,12 +2235,12 @@ def _unprovable(page: PageDef, entry: PageDef) -> str:
     own_root = page.root_id if page.root_id != entry.root_id else ""
     if own_root:
         return (
-            f"The {page.title} screen already has its own root id `{own_root}`, but Mobiscout found nothing "
+            f"The {screen_name(page.title)} already has its own root id `{own_root}`, but Mobiscout found nothing "
             "on it that tells it apart from the other screens it mapped, so it cannot prove the tap arrived "
             "there. This is a Mobiscout limitation, not a missing id in the app."
         )
     return (
-        f"Nothing on the {page.title} screen is distinctive enough to prove the tap arrived there; "
+        f"Nothing on the {screen_name(page.title)} is distinctive enough to prove the tap arrived there; "
         "give the screen an accessibility id or a unique title."
     )
 
@@ -1948,14 +2270,24 @@ def _ends_unchecked(calls: List[Call], unchecked: str) -> bool:
     return bool(unchecked) and len(_through_last_check(calls)) < len(calls)
 
 
-def _prove_end(calls: List[Call], unchecked: str, current: PageDef) -> bool:
+def _prove_end(calls: List[Call], unchecked: str, current: Optional[PageDef]) -> bool:
     """Prove where a case's last steps lead when the check it makes after them could not be made
-    (:func:`_ends_unchecked`) but the page they lead to has an identity: its identity check is
-    appended to ``calls``. Whether it was."""
-    if not _ends_unchecked(calls, unchecked) or current.identity is None:
+    (:func:`_ends_unchecked`) but the page they lead to is known (``current``; None after a tap the
+    crawl never saw lead anywhere — no check may claim it stayed) and has an identity: its identity
+    check is appended to ``calls``. Whether it was."""
+    if current is None or not _ends_unchecked(calls, unchecked) or current.identity is None:
         return False
     calls.append(Call(current.name, "is_displayed"))
     return True
+
+
+def _back_elsewhere(backed: PageDef, checked: PageDef) -> str:
+    """Why a case checking ``checked`` after Back was not built: on the way the test gets there,
+    Back returns to ``backed`` — the screen it came from — so the check would fail on a working app."""
+    return (
+        f"After Back it checks the {screen_name(checked.title)}, but on the way this test gets there Back returns to "
+        f"{backed.title}, the screen it came from; the crawl saw Back reach {checked.title} only from elsewhere."
+    )
 
 
 def _unchecked_end(check: str) -> str:
@@ -1984,13 +2316,119 @@ def _tap_call(
     index: Optional[int],
     by_name: Dict[str, PageDef],
     defect_taps: Dict[Tuple[str, str], str],
-) -> Tuple[Call, PageDef]:
+) -> Tuple[Call, Optional[PageDef]]:
     """A crawled tap as a page call — on item ``index`` of a list, when it is one — and the page
     it leaves on screen: where the crawl saw that item, or the element, lead, a defect's error
-    page (:func:`_defect_taps`), else the same page."""
+    page (:func:`_defect_taps`), the same page where the crawl saw the tap keep it there
+    (``ElementDef.stays``), else None: where it leads is not known."""
     target = el.targets.get(index, "") if index is not None else ""
-    after = by_name.get(target or el.navigates_to or defect_taps.get((page.name, el.key), ""), page)
+    dest = target or el.navigates_to or defect_taps.get((page.name, el.key), "")
+    after = by_name.get(dest, page) if dest else (page if el.stays else None)
     return Call(page.name, "tap", el.key, None if index is None else str(index)), after
+
+
+@dataclass
+class _Walk:
+    """The screen states the crawl's taps lead through, to spot a detour (:func:`_flow_scenarios`):
+    ``taps`` — (state, element key, item index) -> the state the tap led to; ``page_of`` — each
+    state's page; ``controls`` — what each state offers to tap, as the crawl read it."""
+
+    taps: Dict[Tuple[str, str, Optional[int]], str]
+    page_of: Dict[str, str]
+    controls: Dict[str, FrozenSet[Tuple[str, str, str, str]]]
+
+    def start(self, calls: List[Call], marks: List[Tuple[Optional[str], int]], state: str) -> Optional[int]:
+        """Where a detour that ended in ``state`` began: the earliest call after which only taps were
+        made, from a state offering just what ``state`` offers — a filter turned on and off again
+        leaves the screen as it was — or None when there is none."""
+        for k in range(len(calls)):
+            began = marks[k][0]
+            if (
+                began is not None
+                and began != state
+                and all(c.op == "tap" for c in calls[k:])
+                and self.controls.get(began) == self.controls.get(state)
+            ):
+                return k
+        return None
+
+    def landing(self, state: str, page: PageDef, step: Step) -> Optional[str]:
+        """The state the crawl saw ``step``'s tap lead to from ``state`` (a state of ``page``), or None."""
+        found = page.locate(_sel_key(step.selector)) if step.selector is not None else None
+        if found is None:
+            return None
+        el, index = found
+        return self.taps.get((state, el.key, _item_index(page, el, index, step)))
+
+
+@dataclass
+class _Route:
+    """The screen states a case's taps lead through, as the crawl's record has them (``walk``; None:
+    a journey, whose every tap is what it is about), so a detour back to a state can be dropped."""
+
+    walk: Optional[_Walk]
+    state: Optional[str]  # the state on screen now; None once the record no longer says
+    marks: List[Tuple[Optional[str], int]] = field(default_factory=list)  # per call: (state, history depth)
+    before: Tuple[Optional[str], int] = (None, 0)
+    landed: Optional[str] = None  # where the next tap leads, when a detour before it was dropped
+    backed: Optional[PageDef] = None  # the page Back returned to, until the test acts again
+
+    def mark(self, calls: List[Call], history: List[PageDef]) -> None:
+        """Note, for the calls the last step made, where they began; then where the next one begins."""
+        self.marks.extend([self.before] * (len(calls) - len(self.marks)))
+        self.before = (self.state, len(history))
+
+    def shortcut(
+        self, calls: List[Call], history: List[PageDef], page: PageDef, step: Step, by_name: Dict[str, PageDef]
+    ) -> Tuple[PageDef, bool]:
+        """(the page ``step`` acts on, whether a detour was dropped): before a tap, the detour that led
+        back to a screen as it was (:meth:`_Walk.start`) goes from ``calls`` and ``history``, and the
+        tap is made on the page the detour began on; otherwise ``page``."""
+        self.landed = None
+        if step.action is not ActionType.TAP or self.walk is None or self.state is None or step.selector is None:
+            return page, False
+        k = self.walk.start(calls, self.marks, self.state)
+        began = by_name.get(self.walk.page_of.get(self.marks[k][0] or "", "")) if k is not None else None
+        if k is None or began is None or began.locate(_sel_key(step.selector)) is None:
+            return page, False
+        self.landed = self.walk.landing(self.state, page, step)
+        self.state, depth = self.marks[k]
+        del calls[k:], self.marks[k:], history[depth:]
+        self.before = (self.state, depth)
+        return began, True
+
+    def misplaced(self, step: Step, page: PageDef) -> str:
+        """Why ``step`` cannot be built (:func:`_back_elsewhere`): a check after Back on another page
+        than the one Back returns to on this way — else ''. An action ends what Back said."""
+        if step.action in (ActionType.TAP, ActionType.TYPE):
+            self.backed = None
+        if step.action is ActionType.ASSERT and self.backed is not None and page is not self.backed:
+            return _back_elsewhere(self.backed, page)
+        return ""
+
+    def tapped(self, el: ElementDef, index: Optional[int], after: PageDef, by_name: Dict[str, PageDef]) -> PageDef:
+        """Follow a tap on ``el``: the state it leads to, and the page on screen after it — ``after``,
+        unless the tap is the one a dropped detour led to, which leads where the crawl saw it lead."""
+        if self.walk is None:
+            return after
+        self.state = self.landed or self.walk.taps.get((self.state or "", el.key, index))
+        return by_name.get(self.walk.page_of.get(self.landed or "", ""), after)
+
+
+def _walk(result: CrawlResult, app_package: str, by_fp: Dict[str, PageDef]) -> _Walk:
+    """The crawl's taps between screen states, and what each state offers (see :class:`_Walk`)."""
+    taps: Dict[Tuple[str, str, Optional[int]], str] = {}
+    for transition in result.transitions:
+        if getattr(transition, "kind", "tap") != "tap":
+            continue
+        located = _tap_located(result, app_package, by_fp, transition)
+        if located is not None:
+            taps.setdefault((transition[0], located[1].key, located[2]), transition[2])
+    controls = {
+        fp: frozenset((e.class_name, e.resource_id, e.text, e.content_desc) for e in screen.elements if e.clickable)
+        for fp, screen in result.screens.items()
+    }
+    return _Walk(taps, {fp: page.name for fp, page in by_fp.items()}, controls)
 
 
 def _flow_scenarios(
@@ -1998,6 +2436,7 @@ def _flow_scenarios(
     pages: List[PageDef],
     skipped: Optional[List[Scenario]] = None,
     defect_taps: Optional[Dict[Tuple[str, str], str]] = None,
+    walk: Optional["_Walk"] = None,
 ) -> List[Scenario]:
     """The IR's behavioural cases (screen state, journeys, form filling, negative input)
     as page calls. The current page is tracked through the steps, so an element that
@@ -2012,7 +2451,11 @@ def _flow_scenarios(
     page is that page's identity (:func:`_build_pages`), added when the case checks something
     else there, and a case that must check a page with no identity is skipped. Actions after the
     last check are dropped — nothing verifies them. A tap in ``defect_taps`` (see
-    :func:`_defect_taps`) moves the test to the defect's error page."""
+    :func:`_defect_taps`) moves the test to the defect's error page.
+
+    Nor does a case take a detour (``walk``: the screen states its taps lead through): taps that
+    lead away and back to a screen state already showing the control the case taps next — a filter
+    turned on and off again — are dropped. A journey keeps its every tap: they are what it is about."""
     if not pages:
         return []
     entry = pages[0]
@@ -2031,13 +2474,19 @@ def _flow_scenarios(
         ok, asserted = True, False
         missing, unproven, unsure = "", None, ""
         unchecked = ""  # a check of the case no page call could make since the last one made
+        misplaced = ""  # why a check after Back is about another page than the one Back returns to
+        route = _Route(None if case.name.startswith("journey") else walk, entry.fingerprint)
+        lost = False  # the last action was a tap the crawl never saw lead anywhere: where it is, is not known
         for step in case.steps:
+            route.mark(calls, history)
             if step.action is ActionType.LAUNCH:
-                current, history, proven, produced = entry, [], entry, None
+                current, history, proven, produced, lost = entry, [], entry, None, False
+                route.state, route.backed = entry.fingerprint, None
                 continue
             if step.action is ActionType.BACK:
                 calls.append(Call(current.name, "back"))
-                current, proven, produced = (history.pop() if history else entry), None, None
+                current, proven, produced, lost = (history.pop() if history else entry), None, None, False
+                route.state, route.backed = None, current
                 continue
             if step.assertion is AssertionType.APP_RUNNING:
                 # About the screen that was acted on (a form that got too-long input), not
@@ -2054,19 +2503,25 @@ def _flow_scenarios(
                     break
                 unchecked = step.selector.description or step.selector.value
                 continue
-            page = current if current in candidates else candidates[0]
+            page, cut = route.shortcut(
+                calls, history, current if current in candidates else candidates[0], step, by_name
+            )
+            proven, produced = (None, None) if cut else (proven, produced)  # tapped where a dropped detour began
+            misplaced = route.misplaced(step, page)
             found = page.locate(_sel_key(step.selector))
             assert found is not None  # every candidate page locates it
             el, index = found
             index = _item_index(page, el, index, step)
             missing, unsure = _no_item_call(el, index, step)
-            if missing or unsure:
+            if missing or unsure or misplaced:
                 ok = False
                 break
             if step.action in (ActionType.TAP, ActionType.TYPE):
                 acted = page
             if step.action is ActionType.TAP:
-                tap, current = _tap_call(page, el, index, by_name, defect_taps or {})
+                tap, after = _tap_call(page, el, index, by_name, defect_taps or {})
+                current = route.tapped(el, index, after or page, by_name)
+                lost = after is None and current is page  # neither the element nor the walk says where
                 calls.append(tap)
                 produced = page if current is page else None
                 if current is not page:
@@ -2075,6 +2530,8 @@ def _flow_scenarios(
             elif step.action is ActionType.TYPE:
                 calls.append(Call(page.name, "enter", el.key, step.text or ""))
                 current = produced = page
+                lost = False
+                route.state = None  # typed into: no longer a state the crawl's record walks from
             elif step.action is ActionType.ASSERT:
                 call = _assert_call(page, el, step, produced is page)
                 if call is None:
@@ -2084,17 +2541,19 @@ def _flow_scenarios(
                 if checks is None:
                     ok, unproven = False, page
                     break
-                asserted, unchecked = True, ""
+                asserted, unchecked, lost = True, "", False
                 current = last_asserted = proven = page
                 calls.extend(checks)
         if ok and not asserted and current.identity is None:
             unproven = current  # its one check was data (no locator): what could prove the page
-        proved_end = ok and _prove_end(calls, unchecked, current)
+        proved_end = ok and _prove_end(calls, unchecked, None if lost else current)
         asserted, last_asserted = asserted or proved_end, current if proved_end else last_asserted
         ends_unchecked = ok and asserted and _ends_unchecked(calls, unchecked)
         if not ok or not asserted or ends_unchecked:
             if skipped is not None:
-                reason = _unchecked_end(unchecked) if ends_unchecked else _unbuilt(missing, unproven, entry, unsure)
+                reason = misplaced or (
+                    _unchecked_end(unchecked) if ends_unchecked else _unbuilt(missing, unproven, entry, unsure)
+                )
                 group = (unproven or current).name
                 skipped.append(
                     Scenario(snake(case.name) or "scenario", _sentence(case.description or case.name), [], group)
@@ -2125,7 +2584,7 @@ def _named_for_page(name: str, description: str, page: PageDef) -> Tuple[str, st
     """A screen's state case named after the page it checks — ``asset_screen_shows_expected_controls``
     on the Asset page, not after the record the crawl saw it show (``aapl_...``, the IR's name from
     the screen's heading). A page with no title of its own ("Screen 3") keeps the IR's name."""
-    slug = _slug(page.title)
+    slug = _slug(page.title).removesuffix("_screen")  # "Configure home screen": one "screen", not two
     if not name.endswith(_STATE_CASE) or re.fullmatch(r"Screen \d+", page.title) or not slug:
         return name, description
     if name == f"{slug}{_STATE_CASE}":
@@ -2216,12 +2675,12 @@ def _assert_call(page: PageDef, el: ElementDef, step: Step, produced: bool = Fal
     return Call(page.name, "has", el.key)
 
 
-_ACTIONS = {"tap", "enter", "back"}
+_ACTIONS = {"tap", "enter", "back", "swipe"}
 
 
 def _through_last_check(calls: List[Call]) -> List[Call]:
-    """``calls`` up to the last check: an action after it is never verified."""
-    last = max((i for i, c in enumerate(calls) if c.op not in _ACTIONS), default=len(calls) - 1)
+    """``calls`` up to the last check: an action after it is never verified (nor is any, with none)."""
+    last = max((i for i, c in enumerate(calls) if c.op not in _ACTIONS), default=-1)
     return calls[: last + 1]
 
 
@@ -2260,6 +2719,7 @@ def _still_here(calls: List[Call], by_name: Dict[str, PageDef]) -> List[Call]:
 def build_framework_model(result: CrawlResult, model: TestModel, app_package: str) -> FrameworkModel:
     """A crawl + its test model -> the language-agnostic Page-Object framework model."""
     pages, by_fp = _build_pages(result, app_package)
+    _ios_tab_locators(pages, result)
     _wire_navigation(result, app_package, by_fp)
     defect_taps = _defect_taps(result, app_package, by_fp)
 
@@ -2269,7 +2729,11 @@ def build_framework_model(result: CrawlResult, model: TestModel, app_package: st
 
     # The app must survive too-long input and special characters (whatever it does with them).
     skipped: List[Scenario] = []
-    robustness = _flow_scenarios(robustness_form_cases(result, app_package), pages, skipped, defect_taps)
+    walk = _walk(result, app_package, by_fp)
+    robustness = [
+        _no_record_after_input(sc, pages)
+        for sc in _flow_scenarios(robustness_form_cases(result, app_package), pages, skipped, defect_taps, walk)
+    ]
     defects: List[Scenario] = []
     for case, evidence in defect_cases(result, app_package):
         for sc in _flow_scenarios([case], pages, skipped, defect_taps):
@@ -2279,7 +2743,10 @@ def build_framework_model(result: CrawlResult, model: TestModel, app_package: st
     navigation = _navigation_scenarios(pages, skipped, launch)
     # Only a defect test may visit a defect's error screen: any other test there asserts the bug.
     defect_pages = {by_fp[fp].name for fp in _defect_screens(result) if fp in by_fp}
-    for sc in navigation + _flow_scenarios(model.cases, pages, skipped, defect_taps) + robustness + defects:
+    flows = navigation + _flow_scenarios(model.cases, pages, skipped, defect_taps, walk) + robustness + defects
+    reached = {c.page for sc in flows for c in sc.calls}
+    flows += _swipe_scenarios(result, app_package, pages, by_fp, reached, skipped)
+    for sc in flows:
         if sc.defect is None and any(c.page in defect_pages for c in sc.calls):
             sc.calls, sc.skip = [], (
                 "It visits the error screen of a recorded defect, so it would pass only while the bug is there; "
@@ -2324,7 +2791,26 @@ def build_framework_model(result: CrawlResult, model: TestModel, app_package: st
         pages=pages,
         scenarios=scenarios,
         skipped=_unique_names(skipped, used_names),
+        busy={model.platform.value: busy_xpath(result, model.platform.value)},
     )
+
+
+def _no_record_after_input(sc: Scenario, pages: List[PageDef]) -> Scenario:
+    """A robustness scenario without its taps on a record after it typed: the input filters the
+    records the crawl saw (300 x's into a search leave no "Manton Reece" row to tap), so such a tap
+    would fail the test on an app that survived. What it checks is that the app is still running."""
+    by_name = {p.name: p for p in pages}
+    typed: Set[str] = set()
+    kept: List[Call] = []
+    for call in sc.calls:
+        el = by_name[call.page].element(call.element) if call.op == "tap" and call.element else None
+        if el is not None and call.page in typed and (el.collection or _looks_verbose(el.label)):
+            continue
+        if call.op == "enter":
+            typed.add(call.page)
+        kept.append(call)
+    sc.calls = kept
+    return sc
 
 
 def _unique_names(skipped: List[Scenario], taken: Set[str]) -> List[Scenario]:

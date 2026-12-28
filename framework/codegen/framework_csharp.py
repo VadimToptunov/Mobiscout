@@ -29,7 +29,7 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from framework.codegen.bdd_model import BddModel, StepDef, build_bdd_model, item_number, render_feature
 from framework.codegen.emitters._escape import make_escaper
-from framework.codegen.emitters._naming import ios_text_xpath, pascal, snake, ua_escape
+from framework.codegen.emitters._naming import ios_text_xpath, pascal, screen_name, snake, ua_escape
 from framework.codegen.framework_java import _lower_first, _methods, platform_context
 from framework.codegen.framework_model import Call, FrameworkModel, PageDef, Scenario, repeated
 from framework.codegen.launch_args import intent_extras
@@ -107,6 +107,7 @@ def _env() -> Environment:
         cs_opt_str=lambda v: "null" if v is None else cs_str(v),
         cs_str_list=lambda vs: ", ".join(cs_str(v) for v in vs),
         xmldoc=_xmldoc,
+        screen=screen_name,
         by_items=_by_items,
         intent_extras=intent_extras,
     )
@@ -139,6 +140,8 @@ def _render_call(fm: FrameworkModel, call: Call, declared: Set[str], later_pages
         lines.append(f"{var}.Enter{el}({cs_value(call.value)});")
     elif call.op == "back":
         lines.append(f"{var}.GoBack();")
+    elif call.op == "swipe":
+        lines.append(f"{var}.Swipe({cs_str(call.value or '')});")
     elif call.op == "text_is":
         lines.append(f"Assert.That({var}.{el}Text(), Is.EqualTo({cs_str(call.value or '')}));")
     else:
@@ -176,7 +179,7 @@ def _render_test_class(fm: FrameworkModel, page: PageDef, scenarios: List[Scenar
     return (
         "using MobileTests.Pages;\nusing MobileTests.Support;\nusing NUnit.Framework;\n\n"
         "namespace MobileTests.Tests;\n\n"
-        f"/// <summary>Tests for the {_xmldoc(page.title)} screen.</summary>\n"
+        f"/// <summary>Tests for the {_xmldoc(screen_name(page.title))}.</summary>\n"
         f"/// <remarks>{_HEADER}</remarks>\n"
         f"public sealed class {page.name}Tests : BaseTest\n{{\n" + "\n".join(blocks) + "}\n"
     )
@@ -190,7 +193,6 @@ def _base(fm: FrameworkModel, reqnroll: bool) -> Dict[str, str]:
     ctx = platform_context(fm)
     # One suite for both platforms drives either, so it holds the common driver type.
     driver = "AppiumDriver" if fm.apps else ("IOSDriver" if ios else "AndroidDriver")
-    busy = "//XCUIElementTypeActivityIndicator" if ios else "//android.widget.ProgressBar"
     files: Dict[str, str] = {
         "MobileTests.csproj": env.get_template("MobileTests.csproj.j2").render(versions=VERSIONS, reqnroll=reqnroll),
         "Support/Session.cs": env.get_template("Session.cs.j2").render(
@@ -202,7 +204,7 @@ def _base(fm: FrameworkModel, reqnroll: bool) -> Dict[str, str]:
             **ctx,
         ),
         "Pages/BasePage.cs": env.get_template("BasePage.cs.j2").render(
-            ios=ios, driver=driver, busy=busy, app_package=fm.app_package, **ctx
+            ios=ios, driver=driver, app_package=fm.app_package, **ctx
         ),
     }
     if fm.apps:
@@ -254,6 +256,7 @@ def _step_method(d: StepDef) -> str:
         "is_enabled": f"{el}IsEnabled",
         "app_running": "AppIsRunning",
         "back": "GoBack",
+        "swipe": f"Swipe{pascal(d.sample or '')}",
     }[d.op]
 
 
@@ -273,6 +276,7 @@ def _step_body(bm: BddModel, d: StepDef) -> Tuple[str, Set[str]]:
         "enter": f"{obj}.Enter{el}(Unescape(value))",
         "enter_long": f"{obj}.Enter{el}({cs_value(d.sample)})",
         "back": f"{obj}.GoBack()",
+        "swipe": f"{obj}.Swipe({cs_value(d.sample)})",
         "text_is": f"Assert.That({obj}.{el}Text(), Is.EqualTo(Unescape(value)))",
         "is_displayed": f"Assert.That({obj}.IsDisplayed(), Is.True)",
         "stays": f"Assert.That({obj}.IsDisplayed(), Is.True)",
@@ -312,7 +316,7 @@ def _steps_class(bm: BddModel, page_name: str) -> str:
     return (
         "using MobileTests.Pages;\nusing MobileTests.Support;\nusing NUnit.Framework;\nusing Reqnroll;\n\n"
         "namespace MobileTests.StepDefinitions;\n\n"
-        f"/// <summary>Steps on the {_xmldoc(title)} screen — each one a call on a page object.</summary>\n"
+        f"/// <summary>Steps on the {_xmldoc(screen_name(title))} — each one a call on a page object.</summary>\n"
         f"/// <remarks>{_HEADER}</remarks>\n"
         f"[Binding]\npublic sealed class {pascal(page_name)}Steps\n{{\n"
         + "\n".join(blocks)

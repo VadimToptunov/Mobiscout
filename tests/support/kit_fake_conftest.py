@@ -33,6 +33,16 @@ Model JSON: {"start": int, "screens": [[[by, value], ...], ...],
                                   # each relaunch (of a stopped app) is `script` with `params`;
                                   # activate_app is a relaunch without them. Every relaunch is
                                   # logged to $MOBISCOUT_FAKE_APP.launch.log as {"how", "ok"}
+             "startup": {"seconds": float, "busy": [by, value], "transient": float},
+                                  # an app slow to start: for `seconds` after each start only
+                                  # `busy` (its loading indicator) is on screen. For the first
+                                  # `transient` seconds every lookup fails as UiAutomator2 does
+                                  # while the accessibility tree is not up ("root
+                                  # AccessibilityNodeInfo"). A kit's "anything of the app"
+                                  # XPath (its launch wait) finds whatever screen is up.
+             "swipes": [[screen_idx, direction, screen_idx], ...],  # a swipe (mobile: swipeGesture
+                                  # or mobile: swipe) with the finger moving `direction` there
+                                  # leads to that screen (a pager's next page)
              "asks_permission": bool}  # the app asks for a runtime permission each time it starts
                                   # (Android 13+ POST_NOTIFICATIONS) and, unless it was granted
                                   # before that start, the system's dialog covers it: nothing of the
@@ -48,6 +58,7 @@ Model JSON: {"start": int, "screens": [[[by, value], ...], ...],
 
 import json
 import os
+import re
 import sys
 import time
 import types
@@ -61,6 +72,10 @@ def _monotonic():
 
 
 time.monotonic = _monotonic
+
+
+# The XPath a kit waits on after a (re)launch for anything of its app on screen: the app's first frame.
+_READY = re.compile(r"//\*\[@package=|//XCUIElementTypeWindow//\*\[string-length")
 
 
 # --- exceptions -------------------------------------------------------------
@@ -164,6 +179,9 @@ class _Driver:
         if self._launch:
             if any(given.get(k.replace("appium:", "", 1)) != v for k, v in self._launch["caps"].items()):
                 self.current = self._gate
+        self._startup = model.get("startup") or {}
+        self._ready_at = self._shaky_until = 0.0  # virtual time the app is up / answers lookups
+        self._swipes = {(w[0], w[1]): w[2] for w in model.get("swipes", [])}
         self._asks = model.get("asks_permission", False)
         self._dialog = False  # the system's permission dialog is over the app
         # noReset off: the driver clears the app's data first, and grants only with autoGrantPermissions.
@@ -175,9 +193,17 @@ class _Driver:
 
     def _started(self):
         """The app has just started: it asks for its permission, and unless that was granted
-        before, the system's dialog comes up over it."""
+        before, the system's dialog comes up over it. A slow one ("startup") loads first."""
         if self._asks and not self._granted:
             self._dialog = True
+        self._ready_at = _monotonic() + self._startup.get("seconds", 0)
+        self._shaky_until = _monotonic() + self._startup.get("transient", 0)
+
+    def _lookup(self):
+        """A lookup while the app's accessibility tree is not up fails as UiAutomator2's does."""
+        self._check()
+        if self._running and _monotonic() < self._shaky_until:
+            raise WebDriverException("Timed out after 10000ms waiting for the root AccessibilityNodeInfo")
 
     def _relaunch(self, how, ok):
         """Start the stopped app: where it opens depends on whether it got its launch arguments."""
@@ -234,6 +260,10 @@ class _Driver:
     def _present(self, by, value):
         if not self._running or self._dialog:
             return False
+        if _monotonic() < self._ready_at:  # still loading: its indicator is all there is
+            return [by, value] == self._startup.get("busy")
+        if by == "xpath" and _READY.match(str(value)):  # a kit's "anything of the app on screen"
+            return bool(self._screens[self.current])
         if (by, value) in self._screens[self.current]:
             return True
         return (self.current, by, value) in self._revealed
@@ -262,7 +292,7 @@ class _Driver:
         self._typed.clear()
 
     def find_element(self, by, value):
-        self._check()
+        self._lookup()
         if self._present(by, value):
             return _Element(self, by, value)
         if self._dialog:
@@ -270,7 +300,7 @@ class _Driver:
         raise NoSuchElementException(f"{by}={value} not on screen {self.current}")
 
     def find_elements(self, by, value):
-        self._check()
+        self._lookup()
         return [_Element(self, by, value)] if self._present(by, value) else []
 
     def execute_script(self, name, *args):
@@ -297,6 +327,12 @@ class _Driver:
             if not self._running:  # a running app ignores launch arguments: it comes to the front
                 wanted = self._launch["params"] if name == self._launch["script"] else None
                 self._relaunch(name, wanted is not None and all(params.get(k) == v for k, v in wanted.items()))
+            return None
+        if name in ("mobile: swipeGesture", "mobile: swipe"):
+            nxt = self._swipes.get((self.current, (args[0] if args else {}).get("direction")))
+            if nxt is not None:
+                self._history.append(self.current)
+                self.current = nxt
             return None
         # A scroll reveals this screen's below-the-fold elements.
         if "scroll" in str(name).lower():

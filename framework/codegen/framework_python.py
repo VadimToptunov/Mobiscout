@@ -23,9 +23,17 @@ from typing import Dict, List, Optional, Sequence, Set
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
-from framework.codegen.emitters._naming import snake
+from framework.codegen.emitters._naming import screen_name, snake
 from framework.codegen.emitters._python_common import locator_chain, py_str
-from framework.codegen.framework_model import Call, FrameworkModel, PageDef, Scenario, doc_label, repeated
+from framework.codegen.framework_model import (
+    Call,
+    FrameworkModel,
+    PageDef,
+    Scenario,
+    doc_label,
+    kit_xpaths,
+    repeated,
+)
 from framework.codegen.launch_args import intent_extras
 
 _TEMPLATES = os.path.join(os.path.dirname(__file__), "templates", "framework", "python")
@@ -64,6 +72,7 @@ def _env() -> Environment:
         py_opt_str=_py_opt_str,
         py_list=_py_list,
         doc=_doc,
+        screen=screen_name,
         locator_chain=locator_chain,
         intent_extras=intent_extras,
     )
@@ -108,6 +117,7 @@ def _methods(fm: FrameworkModel, page: PageDef) -> List[dict]:
                     "target": target.class_name if target else None,
                     "target_module": page_module(target) if target else None,
                     "target_title": target.title if target else None,
+                    "stays": e.stays,
                 }
             )
         if e.collection:  # a list: how many items, one by index, one by the text it shows
@@ -158,6 +168,8 @@ def _render_call(
         lines.append(f"assert {var}.is_app_running()")
     elif call.op == "back":
         lines.append(f"{var}.go_back()")
+    elif call.op == "swipe":
+        lines.append(f"{var}.swipe({py_str(call.value or '')})")
     return lines
 
 
@@ -190,7 +202,10 @@ def _render_test_module(fm: FrameworkModel, page: PageDef, scenarios: List[Scena
     if any(sc.defect or sc.skip or sc.platforms for sc in scenarios):
         imports = "import pytest\n\n" + imports
     return (
-        f'"""\nTests for the {_doc(page.title)} screen.\n\n{_HEADER}\n"""\n\n' + imports + "\n\n" + "\n\n".join(bodies)
+        f'"""\nTests for the {_doc(screen_name(page.title))}.\n\n{_HEADER}\n"""\n\n'
+        + imports
+        + "\n\n"
+        + "\n\n".join(bodies)
     )
 
 
@@ -204,7 +219,7 @@ def render_python_pages(fm: FrameworkModel, step_modules: Sequence[str] = ()) ->
     registering ``step_modules`` as plugins for a pytest-bdd suite) and the page objects."""
     env = _env()
     platform = fm.platform.value
-    busy = "//XCUIElementTypeActivityIndicator" if platform == "ios" else "//android.widget.ProgressBar"
+    busy, ready = kit_xpaths(fm)
     lists = any(e.collection for p in fm.pages for e in p.elements)
     files: Dict[str, str] = {
         "conftest.py": env.get_template("conftest.py.j2").render(
@@ -217,7 +232,14 @@ def render_python_pages(fm: FrameworkModel, step_modules: Sequence[str] = ()) ->
         ),
         "pages/__init__.py": "",
         "pages/base_page.py": env.get_template("base_page.py.j2").render(
-            busy_xpath=busy, platform=platform, app_package=fm.app_package, lists=lists, **_platforms(fm)
+            busy_xpath=busy[platform],
+            ready_xpath=ready[platform],
+            busy=busy,
+            ready=ready,
+            platform=platform,
+            app_package=fm.app_package,
+            lists=lists,
+            **_platforms(fm),
         ),
     }
     page_tpl = env.get_template("page.py.j2")

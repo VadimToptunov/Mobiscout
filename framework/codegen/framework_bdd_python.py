@@ -23,7 +23,7 @@ from __future__ import annotations
 from typing import Dict, List, Set, Tuple
 
 from framework.codegen.bdd_model import PARAM, BddModel, StepDef, build_bdd_model, item_number, render_feature
-from framework.codegen.emitters._naming import snake
+from framework.codegen.emitters._naming import screen_name, snake
 from framework.codegen.emitters._python_common import py_str
 from framework.codegen.framework_model import FrameworkModel
 from framework.codegen.framework_python import (
@@ -55,6 +55,7 @@ def _fn_name(d: StepDef) -> str:
         "is_enabled": f"{el}_is_enabled",
         "app_running": "app_is_running",
         "back": "go_back",
+        "swipe": f"swipe_{d.sample}",
     }[d.op]
 
 
@@ -81,6 +82,7 @@ def _body(bm: BddModel, d: StepDef, driver: str) -> Tuple[List[str], Set[str]]:
         "is_enabled": f"assert {page.class_name}({driver}).{el}_is_enabled()",
         "app_running": f"assert {page.class_name}({driver}).is_app_running()",
         "back": f"{page.class_name}({driver}).go_back()",
+        "swipe": f"{page.class_name}({driver}).swipe({py_value(d.sample)})",
     }[d.op]
     return [call], {d.page}
 
@@ -149,7 +151,7 @@ def _step_module(bm: BddModel, page_name: str, flavour: str) -> str:
         imports = "import re\n\n" + imports
         text_type = "\n\n" + _TEXT_TYPE + ("\n\nregister_type(Text=text)\n" if behave else "")
     return (
-        f'"""\nSteps on the {_doc(title)} screen — each one a call on a page object.\n\n{_HEADER}\n"""\n\n'
+        f'"""\nSteps on the {_doc(screen_name(title))} — each one a call on a page object.\n\n{_HEADER}\n"""\n\n'
         f"{imports}\n{pages}{text_type}\n\n" + "\n\n".join(blocks)
     )
 

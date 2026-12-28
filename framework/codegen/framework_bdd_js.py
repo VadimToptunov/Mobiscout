@@ -21,7 +21,7 @@ from typing import Dict, List, Set, Tuple
 
 from framework.codegen.bdd_model import BddModel, StepDef, build_bdd_model, render_feature
 from framework.codegen.emitters._js_common import js_str
-from framework.codegen.emitters._naming import camel, pascal, snake
+from framework.codegen.emitters._naming import camel, pascal, screen_name, snake
 from framework.codegen.framework_js import (
     _jsdoc,
     _kebab,
@@ -61,6 +61,7 @@ def _statements(bm: BddModel, d: StepDef) -> Tuple[List[str], Set[str]]:
         "is_enabled": f"expect(await {var}.{camel(el)}IsEnabled()).toBe(true);",
         "app_running": f"expect(await {var}.isAppRunning()).toBe(true);",
         "back": f"await {var}.goBack();",
+        "swipe": f"await {var}.swipe({js_value(d.sample)});",
     }[d.op]
     return [statement], {d.page}
 
@@ -91,7 +92,8 @@ def _step_file(bm: BddModel, page_name: str) -> str:
     )
     title = bm.fm.page(page_name).title
     return (
-        f"/**\n * Steps on the {_jsdoc(title)} screen — each one a call on a page object.\n *\n * {_HEADER}\n */\n\n"
+        f"/**\n * Steps on the {_jsdoc(screen_name(title))} — each one a call on a page object.\n"
+        f" *\n * {_HEADER}\n */\n\n"
         f"import {{ {', '.join(keywords)} }} from '@wdio/cucumber-framework';\n\n"
         + pages
         + (_JS_TEXT if any(d.has_param for d in defs) else "")

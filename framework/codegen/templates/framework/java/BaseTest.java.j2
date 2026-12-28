@@ -96,6 +96,7 @@ public abstract class BaseTest {
             // the app was not running
         }
         {{ launch.relaunch("driver", "APP", "apps().activateApp(APP);", None, None, None, None, apps) | indent(8) }}
+        mobiscout.pages.BasePage.waitUntilReady(driver); // its first screen drawn and loaded
     }
 
     @AfterSuite(alwaysRun = true)
@@ -225,6 +226,7 @@ public abstract class BaseTest {
             // the app was not running
         }
         {{ launch.relaunch("driver", "APP", "driver.activateApp(APP);", "ios" if ios else "android", app_package, app_activity, launch_args, {}) | indent(8) }}
+        mobiscout.pages.BasePage.waitUntilReady(driver); // its first screen drawn and loaded
     }
 
     @AfterSuite(alwaysRun = true)

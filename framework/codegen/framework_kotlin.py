@@ -30,7 +30,7 @@ from typing import Dict, List, Optional, Set
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from framework.codegen.emitters._kotlin_common import by_expr, kotlin_str
-from framework.codegen.emitters._naming import camel, pascal
+from framework.codegen.emitters._naming import camel, pascal, screen_name
 from framework.codegen.framework_java import _methods, _var, platform_context
 from framework.codegen.framework_model import Call, FrameworkModel, PageDef, Scenario, repeated
 from framework.codegen.launch_args import intent_extras
@@ -87,6 +87,7 @@ def _env() -> Environment:
         kotlin_opt_str=_kotlin_opt_str,
         kotlin_str_list=_kotlin_str_list,
         kdoc=_kdoc,
+        screen=screen_name,
         by_items=_by_items,
         intent_extras=intent_extras,
     )
@@ -134,6 +135,8 @@ def _render_call(fm: FrameworkModel, call: Call, declared: Set[str], later_pages
         lines.append(f"assertTrue({var}.isAppRunning())")
     elif call.op == "back":
         lines.append(f"{var}.goBack()")
+    elif call.op == "swipe":
+        lines.append(f"{var}.swipe({kotlin_str(call.value or '')})")
     return lines
 
 
@@ -142,9 +145,9 @@ def _render_test_class(fm: FrameworkModel, page: PageDef, scenarios: List[Scenar
     names: Set[str] = set()
     bodies: List[str] = []
     for sc in scenarios:
-        name = _test_name(sc)
-        if name in names:  # the same sentence twice would not compile
-            name = f"{name} ({sc.name.replace('_', ' ')})"
+        name, n = _test_name(sc), 2
+        while name in names:  # the same sentence twice would not compile: numbered, never its id echoed
+            name, n = f"{_test_name(sc)} ({n})", n + 1
         names.add(name)
         if sc.skip:  # could not be built: say so where the test would be, never drop it
             bodies.append(f"    @Test\n    @Disabled({kotlin_str(sc.skip)})\n    fun `{name}`() {{\n    }}\n")
@@ -173,7 +176,7 @@ def _render_test_class(fm: FrameworkModel, page: PageDef, scenarios: List[Scenar
     return (
         "package mobiscout.tests\n\n"
         + "".join(f"import {i}\n" for i in sorted(imports))
-        + f"\n/**\n * Tests for the {_kdoc(page.title)} screen.\n *\n * {_HEADER}\n */\n"
+        + f"\n/**\n * Tests for the {_kdoc(screen_name(page.title))}.\n *\n * {_HEADER}\n */\n"
         + f"class {page.name}Test : BaseTest() {{\n\n"
         + source
         + "}\n"
@@ -188,7 +191,6 @@ def render_kotlin(fm: FrameworkModel) -> Dict[str, str]:
     platform = fm.platform.value
     ios = platform == "ios"
     ctx = platform_context(fm)
-    busy = "//XCUIElementTypeActivityIndicator" if ios else "//android.widget.ProgressBar"
     files: Dict[str, str] = {
         "build.gradle.kts": env.get_template("build.gradle.kts.j2").render(
             appium_version=APPIUM_JAVA_CLIENT_VERSION, selenium_version=SELENIUM_VERSION
@@ -201,7 +203,7 @@ def render_kotlin(fm: FrameworkModel) -> Dict[str, str]:
             ios=ios, app_package=fm.app_package, app_activity=fm.app_activity, launch_args=fm.launch_args, **ctx
         ),
         f"{_SRC}/pages/BasePage.kt": env.get_template("BasePage.kt.j2").render(
-            ios=ios, busy=busy, app_package=fm.app_package, **ctx
+            ios=ios, app_package=fm.app_package, **ctx
         ),
     }
     if fm.apps:

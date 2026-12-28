@@ -91,10 +91,11 @@ def _exercised(fm: Any) -> Tuple[Dict[str, Set[int]], Dict[str, Set[int]], Set[s
     A state is tested only where a test checks something on its page (``_CHECK_OPS``): a test that
     only passes through a screen — taps a control there on its way to another — proves nothing
     about it, and when it fails before it gets there it has not even been on it. The check is on
-    the state the test's last tap drove the app into, when the crawl recorded that tap landing on
-    a state of this page (``ElementDef.enters``: the Stocks segment, the freeze toggle, the row
-    that opened it), else on the page's first state. A state no test taps its way into and checks
-    stays untested, so the report never counts a page as tested in a state no test shows.
+    the state the test's last tap or swipe drove the app into, when the crawl recorded it landing
+    on a state of this page (``ElementDef.enters``: the Stocks segment, the freeze toggle, the row
+    that opened it; ``Call.reaches``: a pager's next page), else on the page's first state. A state
+    no test taps or swipes its way into and checks stays untested, so the report never counts a
+    page as tested in a state no test shows.
 
     Each element is counted on the page the call is made on, through the crawled elements its
     page element stands for (``ElementDef.sources``): a tab tapped on Home covers Home's tab,
@@ -106,13 +107,15 @@ def _exercised(fm: Any) -> Tuple[Dict[str, Set[int]], Dict[str, Set[int]], Set[s
     acted: Dict[str, Set[int]] = {}
     tested: Set[str] = set()
     for scenario in fm.scenarios:
-        entered: Set[str] = set()  # the states the scenario's last recorded tap landed on
+        entered: Set[str] = set()  # the states the scenario's last recorded tap or swipe landed on
         for call in scenario.calls:
             page = pages.get(call.page)
             if page is None:
                 continue
             if call.op in _CHECK_OPS:
                 tested.update((entered & set(page.states)) or {page.fingerprint})
+            if call.op == "swipe" and getattr(call, "reaches", None):
+                entered = {call.reaches}
             key = page.identity if call.op == "is_displayed" else call.element
             if key is None or call.op not in _CHECK_OPS + _ACT_OPS:
                 continue
@@ -387,9 +390,9 @@ class CoverageReport:
 
     @property
     def swipe_only_path(self) -> List[ScreenCoverage]:
-        """Screens the crawl's record reaches from the entry only through a swipe: no generated
-        test makes one yet, so none reaches them either."""
-        return [s for s in self.screens if not s.has_path and s.by_swipe]
+        """Screens the crawl's record reaches from the entry only through a swipe, and that the kit's
+        tests do not swipe their way into and check in every state (``tested``)."""
+        return [s for s in self.screens if not s.has_path and s.by_swipe and not s.tested]
 
     @property
     def dead_ends(self) -> List[ScreenCoverage]:
@@ -559,10 +562,13 @@ class CoverageReport:
             out += (
                 f"\n## {BY_SWIPE_HEADING} ({len(self.swipe_only_path)})\n\n"
                 "The crawl reached them by swiping (a pager's next page, or a scroll that opened another "
-                "screen), and its map records that way. The generated tests only tap, so none goes there yet: "
-                "cover them by hand, or by adding the swipe to a test:\n\n"
+                "screen), and its map records that way, but no runnable test swipes its way there and checks "
+                "every state of them: a swiping test is generated only for a screen with an element distinctive "
+                "enough to prove it arrived (see `generation-report.md` for why each was skipped). Cover them by "
+                "hand:\n\n"
                 + "".join(
-                    f"- {s.label} `{s.fingerprint[:16]}` ({s.interactive} interactive)\n" for s in self.swipe_only_path
+                    f"- {s.label} `{s.fingerprint[:16]}` ({s.interactive} interactive{_untested_states_note(s, '; ')})\n"
+                    for s in self.swipe_only_path
                 )
             )
         if self.gated:

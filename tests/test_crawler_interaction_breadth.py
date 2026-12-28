@@ -840,10 +840,14 @@ def test_f4_f7_a_swipe_through_onboarding_kit(tmp_path):
     # One page for the onboarding's three, beside home and its menu — never named by its gesture hint.
     assert len(pages) == 3 and not [p for p in pages if p.startswith("swipe_left")], pages
     tests = "".join(p.read_text(encoding="utf-8") for p in (tmp_path / "python_pytest" / "tests").glob("test_*.py"))
-    assert "tap_enter_the_app" not in tests  # on page 3 only: not on screen when a test starts
+    # On page 3 only: a test taps it after swiping there, as the crawl did (WND-12), never at the start.
+    bodies = [b for b in tests.split("\ndef test_") if "tap_enter_the_app" in b]
+    assert bodies and all(b.index('swipe("left")\n') < b.index("tap_enter_the_app") for b in bodies), tests
+    assert all(b.count('swipe("left")') == 2 for b in bodies), tests
     md = (tmp_path / "coverage.md").read_text(encoding="utf-8")
-    assert "## Reached only by a swipe" in md and "## No recorded path" not in md
-    assert "does not swipe" not in md
+    # What the tests reach by swiping is tested, not "reached only by a swipe, which no test makes".
+    assert "## No recorded path" not in md and "does not swipe" not in md
+    assert "## Reached only by a swipe" not in md, md
     inventory = json.loads((tmp_path / "inventory.json").read_text(encoding="utf-8"))
     assert {"from": 1, "swipe": "page 1 of 3.", "to": 2} in inventory["flows"]
     assert not [f for f in inventory["flows"] if "swipe" in f.get("tap", "")]

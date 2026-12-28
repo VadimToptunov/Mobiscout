@@ -26,7 +26,7 @@ from typing import Dict, List, Optional, Set
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from framework.codegen.emitters._js_common import js_str, selector_array
-from framework.codegen.emitters._naming import camel, pascal
+from framework.codegen.emitters._naming import camel, pascal, screen_name
 from framework.codegen.framework_java import platform_context
 from framework.codegen.framework_model import Call, FrameworkModel, PageDef, Scenario, doc_label, repeated
 from framework.codegen.launch_args import intent_extras
@@ -72,6 +72,7 @@ def _env() -> Environment:
         js_opt_str=_js_opt_str,
         js_list=_js_list,
         jsdoc=_jsdoc,
+        screen=screen_name,
         selector_array=selector_array,
         intent_extras=intent_extras,
     )
@@ -127,6 +128,7 @@ def _methods(fm: FrameworkModel, page: PageDef) -> List[dict]:
                     "target": target.class_name if target else None,
                     "target_var": _var(target) if target else None,
                     "target_title": target.title if target else None,
+                    "stays": e.stays,
                 }
             )
         if e.collection:  # a list: how many items, one by index, one by the text it shows
@@ -172,6 +174,8 @@ def _render_call(fm: FrameworkModel, call: Call) -> str:
         return f"expect(await {var}.isAppRunning()).toBe(true);"
     if call.op == "back":
         return f"await {var}.goBack();"
+    if call.op == "swipe":
+        return f"await {var}.swipe({js_str(call.value or '')});"
     return f"expect(await {var}.{camel(el)}IsEnabled()).toBe(true);"  # is_enabled
 
 
@@ -198,9 +202,9 @@ def _render_spec(fm: FrameworkModel, page: PageDef, scenarios: List[Scenario]) -
     if any(sc.platforms for sc in scenarios):
         imports = "import { PLATFORM } from '../pageobjects/base.page.js';\n" + imports
     return (
-        f"/**\n * Specs for the {_jsdoc(page.title)} screen.\n *\n * {_HEADER}\n */\n\n"
+        f"/**\n * Specs for the {_jsdoc(screen_name(page.title))}.\n *\n * {_HEADER}\n */\n\n"
         + imports
-        + f"\ndescribe({js_str(page.title + ' screen')}, () => {{\n"
+        + f"\ndescribe({js_str(screen_name(page.title))}, () => {{\n"
         + "\n".join(blocks)
         + "});\n"
     )
@@ -258,12 +262,11 @@ def render_js(fm: FrameworkModel) -> Dict[str, str]:
     env = _env()
     platform = fm.platform.value
     ios = platform == "ios"
-    busy = "//XCUIElementTypeActivityIndicator" if ios else "//android.widget.ProgressBar"
     files: Dict[str, str] = {
         "package.json": package_json(suite_platforms(fm)),
         "wdio.conf.js": render_wdio_conf(fm, cucumber=False),
         f"{_PAGES}/base.page.js": env.get_template("base.page.js.j2").render(
-            ios=ios, busy=busy, app_package=fm.app_package, **platform_context(fm)
+            ios=ios, app_package=fm.app_package, **platform_context(fm)
         ),
     }
     page_tpl = env.get_template("page.js.j2")

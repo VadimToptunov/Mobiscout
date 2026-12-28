@@ -122,6 +122,12 @@ TAB_BAR_ID = re.compile(r"tab[._-]?bar|bottom[._-]?nav", re.IGNORECASE)
 _ANDROID_ID_PREFIX = re.compile(r"^[\w.]+:id/")
 
 
+def screen_name(title: str) -> str:
+    """A screen's title as prose names the screen: "Queue screen", and "Configure home screen" —
+    never "Configure home screen screen"."""
+    return title if title.lower().endswith(" screen") else f"{title} screen"
+
+
 def id_words(ident: str) -> str:
     """An id (a resource id, a testTag, a list's id prefix) as the words in it: its namespace (the
     screen it is on) dropped, the rest read last part first, camelCase and underscores split —

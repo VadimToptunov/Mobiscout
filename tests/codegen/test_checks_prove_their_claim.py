@@ -263,7 +263,12 @@ def test_ios_tab_named_headings_carry_no_check():
         page = fm.page(title)
         assert not [e for e in page.elements if e.selector.value == title], title
         tab = page.element(f"{title.lower()}_tab")
-        assert tab.selector.value == f'//*[@name="{title}" and @type="XCUIElementTypeButton"]' and not tab.assertable
+        # By its label inside the tab bar (IOS-TAB-TRANSIENT-LOCATOR), the name the crawl read behind it.
+        assert tab.selector.value == (
+            f'//*[@type="XCUIElementTypeTabBar"]//*[@label="{title}" and @type="XCUIElementTypeButton"]'
+        )
+        assert f'//*[@name="{title}" and @type="XCUIElementTypeButton"]' in [f.value for f in tab.selector.fallbacks]
+        assert not tab.assertable
         assert page.identity is not None and page.element(page.identity).selector.value in (
             f"{title.lower()}.root",
             f'//*[@name="{title}" and @type="XCUIElementTypeNavigationBar"]',
