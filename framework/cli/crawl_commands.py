@@ -142,6 +142,12 @@ def _installed_namespace(platform: str, device: Optional[str], package: str, tar
 @click.option("--max-steps", default=40, show_default=True, help="Crawl step budget")
 @click.option("--max-depth", default=8, show_default=True, help="Crawl depth budget")
 @click.option(
+    "--max-novelty-gap",
+    default=25,
+    show_default=True,
+    help="Steps in a row without a new screen before the crawl stops (0 turns it off)",
+)
+@click.option(
     "--allow-destructive",
     is_flag=True,
     help="Let the crawler tap destructive/financial actions (Pay/Buy/Transfer/Send/Delete/Confirm) to reach "
@@ -284,6 +290,7 @@ def crawl(
     scaffold: bool,
     max_steps: int,
     max_depth: int,
+    max_novelty_gap: int,
     allow_destructive: bool,
     login_user: Optional[str],
     login_password: Optional[str],
@@ -393,6 +400,7 @@ def crawl(
                 package,
                 max_steps=max_steps,
                 max_depth=max_depth,
+                max_novelty_gap=max_novelty_gap,
                 allow_destructive=allow_destructive,
                 waypoints=_gate_waypoints(login_user, login_password, login_submit, otp_secret, otp_submit),
                 relaunch_on_start=True,  # a cold start, so the entry is the same each run

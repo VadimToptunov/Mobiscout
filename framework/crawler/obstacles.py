@@ -210,22 +210,35 @@ def _blob(screen: CrawlScreen) -> str:
     return " ".join(f"{e.text} {e.content_desc}" for e in screen.elements).lower()
 
 
+def _takes_taps(screen: CrawlScreen, element: CrawlElement) -> bool:
+    """Whether a tap on ``element`` reaches a control of the app: it is clickable itself, or it is
+    the caption inside one — a clickable container that keeps the tap because it has an id of its
+    own (a React Native touchable's testID, a LinearLayout button with an id), so the caption on
+    its child TextView stays clickable="false" (see parse._labelled_descendant)."""
+    node = element
+    while not node.clickable:
+        if not 0 <= node.parent < len(screen.elements):
+            return False
+        node = screen.elements[node.parent]  # a parent precedes its children: the walk ends
+    return True
+
+
 def _find(
     screen: CrawlScreen, needles: Iterable[str], blocked: Optional[Callable[[CrawlElement], bool]] = None
 ) -> Optional[CrawlElement]:
     """The on-screen control whose visible label matches a needle, preferring the
     shortest label — a control reads "Retry" / "Reject all" / "Skip", while the
     same word buried in a sentence ("...please try again.") is body text we must
-    not tap. Shortest-match picks the button, not the prose. Only a control the app
-    takes taps on (clickable) is a candidate: a sentence that holds the word and
-    nothing shorter does is still prose (Now in Android's "Follow some things to get
-    started." was tapped five times on every read). A control the crawler's
+    not tap. Shortest-match picks the button, not the prose. Only a label the app
+    takes taps on is a candidate (see :func:`_takes_taps`): a sentence that holds the
+    word and nothing shorter does is still prose (Now in Android's "Follow some things
+    to get started." was tapped five times on every read). A control the crawler's
     blocklist forbids is never a candidate: "Pay later" contains the nag's "later"."""
     needles = tuple(needles)
     best: Optional[CrawlElement] = None
     best_len = 0
     for e in screen.elements:
-        if not e.bounds or not e.clickable or (blocked is not None and blocked(e)):
+        if not e.bounds or not _takes_taps(screen, e) or (blocked is not None and blocked(e)):
             continue
         label = (e.text or e.content_desc or "").strip().lower()
         if label and any(n in label for n in needles):

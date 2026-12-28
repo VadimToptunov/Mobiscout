@@ -325,6 +325,11 @@ class _Frame:
     pages: int = 0
 
 
+# One walk of a tab crawl (see AppCrawler._walk_sections): the tab that gets back to its section's
+# root (None for a start screen no tab opens), that root screen, and the walk's depth-first stack.
+_Walk = Tuple[Optional[CrawlElement], CrawlScreen, List[_Frame]]
+
+
 class AppCrawler:
     """Depth-first autonomous crawler over an app's screens."""
 
@@ -1583,7 +1588,8 @@ class AppCrawler:
         and tapped (a ``via`` swipe is made again); every tap must open the frame's own screen. A
         control no longer on screen (it sat below the fold), a form's submit (see
         :meth:`_is_form_submit`) or a tap that opens something else ends the replay: the caller
-        then gives the frame up as before."""
+        then gives the frame up as before. So does a budget that runs out on the way: each tap is
+        one of its steps, and a walk cut short deep in a chain replays the whole chain."""
         here = self._current_fp()
         start = next((i for i in range(len(stack) - 1, -1, -1) if stack[i].fingerprint == here), None)
         if start is None:
@@ -1591,6 +1597,8 @@ class AppCrawler:
                 return False
             start = 0
         for frame in stack[start + 1 :]:
+            if not self._within_budget(result):
+                return False
             if isinstance(frame.via, _Gesture):
                 self._scroll(frame.via.direction)  # a swipe opened this screen: swipe again
             else:
@@ -1825,19 +1833,19 @@ class AppCrawler:
         unspent goes to the next): a section that sinks every step it is given into toggles and
         state variants can't starve the tabs after it (AntennaPod never got to Subscriptions or
         More). The second round goes on with every walk cut short, from where it was cut (see
-        :meth:`_dfs`)."""
-        walks = [
+        :meth:`_dfs`). Whatever a cut walk still had to try when the crawl ends goes in the ledger
+        (see :meth:`_note_cut_walks`)."""
+        walks: List[_Walk] = [
             (tab, section, [self._root_frame(section, self._own_interactive(section, exclude_nav=True))])
             for tab, section in roots
         ]
         self._root_frames = [stack[0] for _tab, _section, stack in walks]
         for shared in (True, False):
-            cut: List[Tuple[Optional[CrawlElement], CrawlScreen, List[_Frame]]] = []
+            cut: List[_Walk] = []
             for index, (section_tab, section, stack) in enumerate(walks):
                 if not self._within_budget(result):
-                    for _tab, _section, untried in walks[index:]:
-                        for frame in untried:
-                            self._note_untried(result, frame.fingerprint, frame.todo, frame.money)
+                    # The walks this round already cut short, and the ones it never got to.
+                    self._note_cut_walks(result, cut + walks[index:])
                     return
                 if not self._back_to_root(result, section.fingerprint, section_tab):
                     # Can't get back to this section: its root is mapped, what it still had to try is not.
@@ -1860,9 +1868,21 @@ class AppCrawler:
                 share = max(1, (self.max_steps - result.steps) // (len(walks) - index)) if shared else 0
                 if self._dfs(result, stack, exclude_nav=True, root_tab=section_tab, allowance=share):
                     cut.append((section_tab, section, stack))
-            if not cut:
-                return
             walks = cut
+        # A walk the second round still cut short ended for another walk's root (see _walk_cut):
+        # its own root's toggles and fields were left untried.
+        self._note_cut_walks(result, walks)
+
+    def _note_cut_walks(self, result: CrawlResult, walks: List[_Walk]) -> None:
+        """Put what the frames of ``walks`` still had to try in the "not reached" ledger: under the
+        budget's name when a budget ended the crawl (see :meth:`_note_untried`), else as
+        ``moved_on`` (the crawl left them to spend its steps on the rest of the app)."""
+        for _tab, _section, stack in walks:
+            for frame in stack:
+                if result.stop_reason is None:
+                    self._note_moved_on(result, frame)
+                else:
+                    self._note_untried(result, frame.fingerprint, frame.todo, frame.money)
 
     @staticmethod
     def _element_key(element: CrawlElement) -> Tuple[str, str, str, str]:
@@ -2570,11 +2590,12 @@ class AppCrawler:
         """Leave the branch above the walk's root for the root: what its screens still had to try
         goes in the ledger (``moved_on``), and the crawl goes back the way it goes back from any
         screen it is done with (see :meth:`_leave_frame`). A step that does not land where it
-        should leaves the root to be stood on again (see :meth:`_resync`)."""
+        should leaves the root to be stood on again (see :meth:`_resync`). Each step back is one
+        of the budget's: an exhausted budget stops the way back (the walk ends there anyway)."""
         for frame in stack[1:]:
             self._note_moved_on(result, frame)
             frame.todo.clear()
-        while len(stack) > 1:
+        while len(stack) > 1 and self._within_budget(result):
             if not stack[-1].synced:
                 del stack[1:]
                 stack[0].synced = False
@@ -2597,10 +2618,11 @@ class AppCrawler:
 
         The novelty plateau ends a branch, not the crawl, while a root still holds a control that
         looks like it leads somewhere (see :meth:`_owes_navigation`): ChaosBank's Exchange churned
-        through currency states for 25 steps while Home's Transfer, Add money and See all were
-        never tapped. The walk then leaves the branch for its root, or — when its root owes nothing
-        and another walk's does — ends for that one. ``allowance`` (0: none) is the most steps the
-        walk may take, its share of the budget (see :meth:`_explore_tabs`).
+        through currency states for 25 steps while Home's Add money and See all were never tapped
+        (its Transfer stays held back as moving money). The walk then leaves the branch for its
+        root, or — when its root owes nothing and another walk's does — ends for that one.
+        ``allowance`` (0: none) is the most steps the walk may take, its share of the budget (see
+        :meth:`_explore_tabs`).
 
         Returns whether the walk was cut short: its allowance spent (``stack`` keeps every frame
         it was on, for a later walk to go on from), or it ended for another walk's root (``stack``
@@ -2772,7 +2794,8 @@ class AppCrawler:
         or one a budget ended, puts what it still owed in the ledger (see :meth:`_note_left_behind`).
         A cut one keeps its frames, with the work parked for them put back, and goes back down to
         its root the way the crawl leaves any screen it is done with, so the next walk starts from a
-        screen that shows the tab bar."""
+        screen that shows the tab bar — while the budget lasts: max_steps is a cap, and a crawl out
+        of budget walks nothing after it."""
         if not cut:
             self._note_left_behind(result, stack, pending)
             return False
@@ -2781,7 +2804,7 @@ class AppCrawler:
         for fingerprint, parked in pending.items():
             self._note_moved_on(result, _Frame(fingerprint, parked, set()))
         path = list(stack)
-        while len(path) > 1 and path[-1].synced:
+        while len(path) > 1 and path[-1].synced and self._within_budget(result):
             self._leave_frame(result, path)
         return True
 

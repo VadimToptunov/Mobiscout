@@ -3,8 +3,8 @@
 Each defect on a minimal synthetic model of the gate app's shape:
 
 - ChaosBank iOS PLATEAU-STARVES-COVERAGE: the novelty plateau ended the crawl at step 42 of 80 while
-  Home still had Transfer, Add money and See all untried; the 25-step gap went on Exchange's
-  currency states.
+  Home still had Add money and See all untried (and Markets its asset rows); the 25-step gap went on
+  Exchange's currency states. Home's Transfer stays held back as moving money.
 - ChaosBank iOS LEDGER-PLATEAU-MAXSTEPS-ADVICE: the ledger told a plateau-stopped crawl to raise
   max_steps, which it never reached; the novelty window was not a run_kit setting.
 - AntennaPod AP-6: Home and Queue spent the 80 steps (search, menus, a sort sheet) while
@@ -32,7 +32,7 @@ from framework.crawler.app_crawler import AppCrawler, _Frame
 from framework.crawler.coverage_report import _LEDGER_TEXT
 from framework.crawler.graph import multi_step_cases
 from framework.crawler.models import NOT_EXPLORED_REASONS, CrawlResult, Transition
-from framework.crawler.obstacles import clear_obstacle
+from framework.crawler.obstacles import clear_obstacle, error_retry
 from framework.crawler.parse import parse_screen
 from tests.test_crawler_nav_return import APP, UP, App, Phone, _crawl_app
 
@@ -130,6 +130,69 @@ def test_a_root_with_a_button_left_keeps_the_crawl_going_past_the_plateau():
     assert result.stop_reason is None
 
 
+# ChaosBank iOS itself is a tab app, so the plateau is met inside a section's walk (see
+# AppCrawler._walk_sections), not the single-root walk above. Home's bell leads into the same
+# Exchange churn; Home also has See all and Add money, Markets its asset rows.
+TAB_CHURN = App(
+    content={
+        "home": [("bell", "Notifications"), ("see_all", "See all"), ("add_money", "Add money")],
+        "notifications": [("fx_alert", "FX rate alert"), ("mark_read", "Mark all read"), ("filter", "Filter")],
+        "exchange": [("from", "EUR"), ("flip", "Flip"), ("sort", "Sort")],
+        "picker": [("usd", "USD"), ("gbp", "GBP"), ("chf", "CHF")],
+        "transactions": [("row", "Coffee")],
+        "addmoney": [("card_topup", "From card")],
+        "markets": [("btc", "BTC"), ("stocks", "Stocks")],
+        "asset": [("chart", "Chart")],
+        "card": [("freeze", "Freeze")],
+    },
+    opens={
+        ("home", "bell"): "notifications",
+        ("home", "see_all"): "transactions",
+        ("home", "add_money"): "addmoney",
+        ("notifications", "fx_alert"): "exchange",
+        ("exchange", "from"): "picker",
+        **{("picker", c): UP for c in ("usd", "gbp", "chf")},
+        ("markets", "btc"): "asset",
+    },
+    entry="home",
+    tabs=("home", "markets", "card"),
+)
+
+
+def test_in_a_tab_the_plateau_sends_the_walk_back_to_its_section_root():
+    phone = Phone(TAB_CHURN)
+    result = _crawl_app(phone, max_novelty_gap=4)
+    taps = phone.taps()
+    # Home's walk left the stale Exchange branch for Home, and went on with See all and Add money.
+    assert ("home", "see_all") in taps and ("home", "add_money") in taps
+    assert taps.index(("home", "see_all")) > taps.index(("exchange", "from"))
+    assert {TAB_CHURN.fp("transactions"), TAB_CHURN.fp("addmoney"), TAB_CHURN.fp("asset")} <= set(result.screens)
+    moved_on = {where for g in result.not_explored if g.reason == "moved_on" for where in g.where}
+    assert moved_on & {TAB_CHURN.fp("notifications"), TAB_CHURN.fp("exchange"), TAB_CHURN.fp("picker")}
+    assert result.stop_reason != "novelty_plateau"
+
+
+# Home's only way on is the bell: once its branch goes stale, Home owes nothing that leads anywhere,
+# while Markets has not been walked yet.
+STALE_HOME = App(
+    content={**TAB_CHURN.content, "home": [("bell", "Notifications")]},
+    opens=TAB_CHURN.opens,
+    entry="home",
+    tabs=("home", "markets", "card"),
+)
+
+
+def test_in_a_tab_the_plateau_hands_the_crawl_to_the_next_section_whose_root_owes_navigation():
+    phone = Phone(STALE_HOME)
+    result = _crawl_app(phone, max_novelty_gap=4)
+    taps = phone.taps()
+    assert ("markets", "btc") in taps and STALE_HOME.fp("asset") in result.screens
+    # The stale branch was left, not walked to its end: what it still had is in the ledger.
+    assert ("notifications", "filter") not in taps
+    moved_on = {where for g in result.not_explored if g.reason == "moved_on" for where in g.where}
+    assert STALE_HOME.fp("notifications") in moved_on
+
+
 # --- LEDGER-PLATEAU-MAXSTEPS-ADVICE ------------------------------------------------------------
 
 
@@ -152,6 +215,47 @@ def test_run_kit_passes_the_novelty_window_to_the_crawler(monkeypatch):
 
     monkeypatch.setattr(pipeline, "AppCrawler", Spy)
     pipeline._crawl({"package": APP, "max_steps": 5, "max_novelty_gap": 60}, Phone(CHURN))
+    assert seen["gap"] == 60
+
+
+def test_the_mcp_crawl_tool_passes_the_novelty_window_on(monkeypatch):
+    from framework.mcp.server import TOOLS, handle_message
+
+    seen: Dict[str, int] = {}
+    monkeypatch.setattr("framework.crawler.pipeline.run_kit", lambda config: seen.update(config) or {"ok": True})
+    call = {"name": "crawl_app", "arguments": {"package": APP, "max_novelty_gap": 60}}
+    handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call})
+    assert seen["max_novelty_gap"] == 60
+    crawl_app = next(t for t in TOOLS if t["name"] == "crawl_app")
+    assert "max_novelty_gap" in crawl_app["inputSchema"]["properties"]
+
+
+def test_the_crawl_command_has_a_novelty_window_option(monkeypatch, tmp_path):
+    from click.testing import CliRunner
+
+    from framework.cli.crawl_commands import crawl
+    from framework.cli.crawl_service import ForegroundCheck, KitReport
+
+    seen: Dict[str, int] = {}
+
+    class Crawler:
+        def __init__(self, *args, **kw):
+            seen["gap"] = kw.get("max_novelty_gap")
+
+        def crawl(self):
+            return CrawlResult()
+
+    monkeypatch.setattr("framework.crawler.classify.ensure_model", lambda: object())
+    monkeypatch.setattr("framework.cli.crawl_service.build_crawl_driver", lambda **k: (object(), None))
+    monkeypatch.setattr(
+        "framework.cli.crawl_service.ensure_foreground",
+        lambda *a, **k: ForegroundCheck(ok=True, current=APP, found=APP),
+    )
+    monkeypatch.setattr("framework.crawler.AppCrawler", Crawler)
+    monkeypatch.setattr("framework.cli.crawl_service.write_kit", lambda **k: KitReport())
+    monkeypatch.setattr("framework.crawler.flutter_detect.flutter_on_device", lambda serial, package: False)
+    outcome = CliRunner().invoke(crawl, ["--package", APP, "--output", str(tmp_path), "--max-novelty-gap", "60"])
+    assert outcome.exit_code == 0, outcome.output
     assert seen["gap"] == 60
 
 
@@ -205,6 +309,104 @@ def test_a_walk_cut_by_its_share_goes_on_from_where_it_was_when_steps_are_left()
     # replays the chain and goes on with what its screens still had to try.
     assert ("step4", "info4") in taps
     assert taps.index(("step4", "info4")) > taps.index(("more", "settings"))
+
+
+def _unledgered(app: App, phone: Phone, result: CrawlResult) -> List[Tuple[str, List[str]]]:
+    """The mapped screens of ``app`` with content controls the crawl never tapped and the "not
+    reached" ledger does not name."""
+    taps = set(phone.taps())
+    noted = {where for g in result.not_explored for where in g.where}
+    left = []
+    for screen, controls in app.content.items():
+        untapped = [rid for rid, _ in controls if (screen, rid) not in taps]
+        if untapped and app.fp(screen) in result.screens and app.fp(screen) not in noted:
+            left.append((screen, untapped))
+    return left
+
+
+def test_a_walk_cut_by_its_share_is_in_the_ledger_when_a_later_walk_spends_the_budget():
+    # max_steps 14: Home's walk is cut by its share inside its chain, then Subscriptions or More
+    # spends what is left. What Home's frames still had to try must be reported, not dropped.
+    for max_steps in range(4, 70, 2):
+        phone = Phone(PODCASTS)
+        result = _crawl_app(phone, max_steps=max_steps)
+        assert _unledgered(PODCASTS, phone, result) == [], (max_steps, result.stop_reason)
+
+
+def test_a_walk_cut_by_its_share_is_in_the_ledger_when_the_clock_runs_out(monkeypatch):
+    import framework.crawler.app_crawler as crawler_module
+
+    clock = [1000.0]
+
+    class Clock:
+        @staticmethod
+        def monotonic() -> float:
+            return clock[0]
+
+        @staticmethod
+        def sleep(seconds: float) -> None:
+            return None
+
+    class SlowPhone(Phone):
+        def tap(self, x: int, y: int) -> None:
+            clock[0] += 10.0  # a tap and its settle on a real device
+            super().tap(x, y)
+
+    monkeypatch.setattr(crawler_module, "time", Clock)
+    for max_seconds in (150, 200, 250):
+        clock[0] = 1000.0
+        phone = SlowPhone(PODCASTS)
+        result = _crawl_app(phone, max_steps=80, max_seconds=max_seconds)
+        assert result.stop_reason == "time_budget"
+        assert _unledgered(PODCASTS, phone, result) == [], max_seconds
+
+
+def test_the_tab_plateau_leaves_nothing_untapped_out_of_the_ledger():
+    for app in (TAB_CHURN, STALE_HOME):
+        for max_steps in range(10, 60, 5):
+            for gap in (3, 4, 6):
+                phone = Phone(app)
+                result = _crawl_app(phone, max_steps=max_steps, max_novelty_gap=gap)
+                assert _unledgered(app, phone, result) == [], (max_steps, gap, result.stop_reason)
+
+
+def test_a_walk_the_second_round_hands_on_leaves_its_root_toggles_in_the_ledger(monkeypatch):
+    # Home's walk is cut in both rounds: by its share, then by the plateau while Markets' root still
+    # owes a row. What Home's root still holds (a toggle, which leads nowhere) was never tapped.
+    home = parse_screen(
+        _page(
+            _node("Notifications", (0, 300, 1080, 400), rid="bell")
+            + _node("Hide balance", (0, 500, 1080, 600), rid="hide", cls="android.widget.CheckBox", checkable=True)
+        )
+    )
+    markets = parse_screen(_page(_node("BTC", (0, 300, 1080, 400), rid="btc")))
+    crawler = _crawler()
+    walked: List[str] = []
+
+    def walk(result, stack, exclude_nav=False, root_tab=None, allowance=0):
+        walked.append("home" if stack[0].fingerprint == home.fingerprint else "markets")
+        if stack[0].fingerprint == markets.fingerprint:
+            stack.clear()  # walked to its end
+            return False
+        # Cut short: by its share in the first round, then for Markets' root; the bell was tapped.
+        stack[0].todo = deque(e for e in stack[0].todo if e.checkable)
+        return True
+
+    monkeypatch.setattr(crawler, "_dfs", walk)
+    monkeypatch.setattr(crawler, "_back_to_root", lambda result, fingerprint, tab: True)
+    result = CrawlResult(screens={home.fingerprint: home, markets.fingerprint: markets})
+    crawler._walk_sections(result, [(None, home), (None, markets)])
+    assert walked == ["home", "markets", "home"]
+    assert [(g.reason, list(g.where)) for g in result.not_explored] == [("moved_on", [home.fingerprint])]
+
+
+def test_max_steps_stays_a_cap_when_walks_are_cut_and_resumed():
+    # Backing a cut walk down to its root, and replaying a long chain in the second round, take
+    # steps too; neither may run past the budget (one step of slack, as on every exit).
+    for app in (PODCASTS, TAB_CHURN):
+        for max_steps in range(4, 70):
+            result = _crawl_app(Phone(app), max_steps=max_steps, max_novelty_gap=4)
+            assert result.steps <= max_steps + 1, (max_steps, result.steps)
 
 
 def test_toggles_are_tapped_after_the_rows_that_may_lead_somewhere():
@@ -367,6 +569,46 @@ def test_a_real_onboarding_get_started_button_is_still_tapped():
     device = _Recorder()
     assert clear_obstacle(device, welcome) == "onboarding"
     assert device.taps == [(540, 1850)]
+
+
+def test_a_caption_inside_a_clickable_container_with_an_id_is_still_tapped():
+    # React Native (testID becomes the resource-id) and Android-View buttons: the container keeps
+    # the tap and its id, so the caption on its child TextView stays clickable="false".
+    skip = _node(
+        rid="skip_button",
+        cls="android.view.ViewGroup",
+        bounds=(800, 100, 1040, 200),
+        children=_node("Skip", (830, 120, 1010, 180), cls="android.widget.TextView", clickable=False),
+    )
+    welcome = parse_screen(
+        _page(_node("Welcome to Example", (0, 300, 1080, 400), cls="android.widget.TextView", clickable=False) + skip)
+    )
+    device = _Recorder()
+    assert clear_obstacle(device, welcome) == "onboarding"
+    assert device.taps == [(920, 150)]
+
+
+def test_a_retry_caption_inside_a_clickable_row_is_still_tapped():
+    retry = _node(
+        rid="retry_row",
+        cls="android.widget.LinearLayout",
+        bounds=(300, 1000, 780, 1100),
+        children=_node("Retry", (320, 1020, 760, 1080), cls="android.widget.TextView", clickable=False),
+    )
+    error = parse_screen(
+        _page(
+            _node(
+                "Something went wrong. Check your connection",
+                (0, 300, 1080, 400),
+                cls="android.widget.TextView",
+                clickable=False,
+            )
+            + retry
+        )
+    )
+    device = _Recorder()
+    assert error_retry(device, error) == "retry"
+    assert device.taps == [(540, 1050)]
 
 
 # --- WND-10 / WND-11 -----------------------------------------------------------------------------
