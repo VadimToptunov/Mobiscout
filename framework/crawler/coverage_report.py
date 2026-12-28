@@ -669,6 +669,12 @@ _LEDGER_TEXT = {
         "The rest of the app: the crawl lost the device or the app, so it ended early.",
         "Check the device is connected and the app opens, then crawl again.",
     ),
+    "system_alert": (
+        "The rest of the app: the system alert **{what}** came up over it with no button the crawl may "
+        "tap (it grants a permission to go on, and never declines one or leaves the app), so the crawl "
+        "stopped there rather than tap under the alert.",
+        "Answer the alert on the device (or set the permission in Settings), then crawl again.",
+    ),
     "swipe_only": (
         "{screens} has a pager the crawl does not swipe (**{what}**), so what its other pages hold or lead "
         "to was not explored.",

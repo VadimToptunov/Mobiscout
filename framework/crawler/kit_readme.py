@@ -394,6 +394,10 @@ def kit_readme(
         found.append(f"Ended early: {result.ended_early}.")
     for note in getattr(result, "restarts", []):
         found.append(f"The crawl {note}.")
+    for note in getattr(result, "system_alerts", []):
+        found.append(
+            f"A system alert came up over the app and the crawl answered it: {note}. A fresh install shows it too."
+        )
     mapped = len(result.transitions) if transitions is None else transitions
     found.append(f"**{len(result.screens)}** screen(s) and **{mapped}** transition(s) mapped.")
     if not tests_elsewhere:  # this platform's cases are merged with the other's: the top README counts them
@@ -433,6 +437,7 @@ def kit_readme(
             udid,
             credentials,
             {platform: list(launch_args)},
+            {platform: package},
         )
     lines += _not_covered_section(coverage, not_generated)
     lines += ["## Interaction graph", "", mermaid, ""]
@@ -485,7 +490,15 @@ def cross_platform_readme(
     )
     lines += ["## Run the tests", ""]
     lines += _run_section(
-        list(platforms), targets, targets, defect_tests, errors, None, credentials=credentials, launch_args=launch_args
+        list(platforms),
+        targets,
+        targets,
+        defect_tests,
+        errors,
+        None,
+        credentials=credentials,
+        launch_args=launch_args,
+        packages={p: s["package"] for p, s in platforms.items()},
     )
     if not_generated:
         lines += [
@@ -561,10 +574,12 @@ def _run_section(
     udid: Optional[str] = None,
     credentials: Optional[Dict[str, List[str]]] = None,
     launch_args: Optional[Dict[str, List[str]]] = None,
+    packages: Optional[Dict[str, str]] = None,
 ) -> List[str]:
     """Prerequisites, then the exact commands for each written target. ``udid``: the device the
     crawl ran on, if known; ``credentials``: the sign-in variables each target reads;
-    ``launch_args``: per platform, the launch arguments the crawl started the app with."""
+    ``launch_args``: per platform, the launch arguments the crawl started the app with;
+    ``packages``: per platform, the app's package / bundle id."""
     credentials = credentials or {}
     if not targets and not errors:
         return ["No tests were generated: the crawl found no screen with a locatable element (see `inventory.md`).", ""]
@@ -581,6 +596,7 @@ def _run_section(
     if len(platforms) > 1:
         lines.append("- `MOBISCOUT_PLATFORM=android` or `MOBISCOUT_PLATFORM=ios` picks the platform the suite runs on.")
     lines += _launch_lines(launch_args or {}, targets)
+    lines += _app_state_lines(platforms, [t for t in targets if t in framework_targets], packages or {})
     lines += _credential_lines(credentials)
     lines.append("")
     for target in targets:
@@ -674,6 +690,42 @@ def _launch_lines(launch_args: Dict[str, List[str]], targets: Sequence[str]) -> 
     others = [t for t in targets if t not in appium]
     if lines and others:
         lines.append(f"- The tests in {_folders(others)} start the app without them.")
+    return lines
+
+
+def _app_state_lines(platforms: Sequence[str], framework_targets: Sequence[str], packages: Dict[str, str]) -> List[str]:
+    """What the Appium framework projects expect of the app before a run: the permission prompts a
+    fresh install shows, which they get past themselves, and the app's data, which they keep."""
+    appium = [t for t in framework_targets if t in _READS_APPIUM_SERVER or t in _WDIO_STARTS_APPIUM]
+    if not appium:
+        return []
+    lines = []
+    if "android" in platforms:
+        lines.append(
+            "- Android permissions: when the session opens, the tests grant the app every runtime "
+            "permission it asks for (`mobile: changePermissions`), so a permission dialog does not cover "
+            "the app — Android 13+ asks to post notifications on a fresh install. "
+            "(`appium:autoGrantPermissions` would not do it: it grants only when Appium installs or "
+            "resets the app, and these tests keep it as it is.)"
+        )
+    if "ios" in platforms:
+        lines.append(
+            "- iOS alerts: the tests tap an alert's **Allow…** button whenever one comes up (the "
+            "`autoClickAlertSelector` setting), so a permission prompt does not cover the app — a fresh "
+            "install asks to send notifications. That includes the app's own alerts with an Allow… "
+            "button; an alert without one is left for the test."
+        )
+    reset = {
+        "android": f"`adb shell pm clear {packages.get('android') or '<package>'}`",
+        "ios": f"`xcrun simctl uninstall booted {packages.get('ios') or '<bundle id>'}`, then install the app again",
+    }
+    how = "; ".join(f"{_platform_label(p)}: {reset[p]}" for p in platforms if p in reset)
+    lines.append(
+        "- The app's state: the tests keep the app's data between tests and between runs "
+        "(`appium:noReset`) and never reset it, so they expect the app as it was when it was crawled. "
+        "If the crawl began on a first-run screen (onboarding, a welcome, a sign-in), reset the app before "
+        f"each run ({how}): once a test gets past that screen, the app no longer shows it."
+    )
     return lines
 
 

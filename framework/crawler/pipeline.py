@@ -524,8 +524,8 @@ def _make_driver(config: Dict[str, Any]) -> Any:
 def _merge_results(into: CrawlResult, extra: CrawlResult) -> CrawlResult:
     """Fold a seed crawl's screens/transitions into the main result — union screens
     by fingerprint, append not-yet-seen transitions (keyed by src/label/dst since a
-    CrawlElement isn't hashable), sum steps, and carry over the gates it passed, its restarts
-    and the ways back it saw."""
+    CrawlElement isn't hashable), sum steps, and carry over the gates it passed, its restarts,
+    the system alerts it answered and the ways back it saw."""
     # A seed cancelled or cut off by a device error truncates the whole map, and outranks a
     # main crawl's budget stop (see ``outranks``). A seed's own budget stop does not count: it
     # is the seed budget (seed_max_steps / seed_max_seconds), not the max_steps / max_seconds
@@ -556,6 +556,7 @@ def _merge_results(into: CrawlResult, extra: CrawlResult) -> CrawlResult:
     # A restart inside a seed crawl is one the kit must mention too; and the ways back (or the
     # Back that failed) it saw are evidence the structural invariants read.
     into.restarts.extend(extra.restarts)
+    into.system_alerts.extend(a for a in extra.system_alerts if a not in into.system_alerts)
     into.back_returns.extend(p for p in dict.fromkeys(extra.back_returns) if p not in into.back_returns)
     into.returns_by_dismiss.extend(
         p for p in dict.fromkeys(extra.returns_by_dismiss) if p not in into.returns_by_dismiss

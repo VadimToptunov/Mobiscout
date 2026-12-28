@@ -140,6 +140,8 @@ class FakeAppiumServer:
         self.unknown: List[str] = []
         self.session_requests: List[Dict[str, Any]] = []  # each new-session request's capabilities
         self.launches: List[Dict[str, Any]] = []  # each relaunch of an app that needs launch arguments
+        self.permission_grants: List[Dict[str, Any]] = []  # each `mobile: changePermissions` request
+        self.settings: List[Dict[str, Any]] = []  # each settings update (`/appium/settings`)
         self.elements: Dict[str, Tuple[str, str]] = {}
         self._ids = itertools.count(1)
         self._lock = threading.Lock()
@@ -205,6 +207,8 @@ class FakeAppiumServer:
             self._activate(app, "activateApp", {})
             return None
         if rest == "/appium/settings":
+            if method == "POST":
+                self.settings.append(body.get("settings", {}))
             return {}
         if rest == "/back":
             app.back()
@@ -281,6 +285,9 @@ class FakeAppiumServer:
             return True
         if script in ("mobile: activateApp", "mobile: launchApp", "mobile: startActivity"):
             self._activate(app, script, params)
+            return None
+        if script == "mobile: changePermissions":
+            self.permission_grants.append(params)
             return None
         return self._unknown("EXECUTE", script)
 

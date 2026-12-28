@@ -111,6 +111,14 @@ def test_kit_runs_green_on_a_healthy_app_and_red_when_a_tap_goes_nowhere(target,
         assert _requested(caps).get(cap) == value, caps
     # Every relaunch between tests carried them too.
     assert server.launches and all(r["ok"] for r in server.launches), server.launches
+    # A fresh install's permission prompt must not cover the app: an Android session grants the
+    # app's permissions, an iOS one has WebDriverAgent tap an alert's Allow... button.
+    if ios:
+        assert any("autoClickAlertSelector" in s for s in server.settings), server.settings
+        assert not server.permission_grants
+    else:
+        assert server.permission_grants
+        assert all(g == {"permissions": "all", "action": "grant"} for g in server.permission_grants)
 
     broken = needs_launch_args(_fake_app(result, package), platform)
     broken["transitions"] = []

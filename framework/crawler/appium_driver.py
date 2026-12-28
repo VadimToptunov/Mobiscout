@@ -13,13 +13,21 @@ tree, tap a point, go back, and name the foreground app. On iOS those map to:
 
 parse_screen() already understands the XCUITest XML this returns, so the rest of
 the pipeline (inventory, IR, codegen) is unchanged.
+
+A system (SpringBoard) alert — a permission prompt — is NOT in that XML: the source
+holds only the app under it, so a crawl reading the source alone taps under the alert
+and every tap does nothing. The alert API does see it, so every read checks it first
+and answers it with the crawl's dialog policy (see _answer_system_alerts).
 """
 
 from __future__ import annotations
 
 import time
+import xml.etree.ElementTree as ET
 from typing import List, Optional, Tuple, cast
 
+from framework.crawler.errors import SystemAlertError
+from framework.crawler.obstacles import safe_dialog_button
 from framework.crawler.settle import settle_until_stable
 
 
@@ -48,6 +56,8 @@ class IOSCrawlerDriver:
         self._cache: Optional[Tuple[float, str]] = None  # (monotonic ts, source)
         self._web: Optional[dict] = None  # active WebView snapshot (Mode 2), or None
         self._web_served = False  # have we ever served web content (gates the launch-race readiness poll)
+        # Each system alert answered so far, as "<title> (tapped <button>)" (CrawlResult.system_alerts).
+        self.system_alerts: List[str] = []
 
         options = XCUITestOptions()
         options.platform_name = "iOS"
@@ -110,12 +120,7 @@ class IOSCrawlerDriver:
             pass
 
     def page_source(self) -> str:
-        # Native WDA source (cheap on iOS) — from the settle cache when fresh.
-        if self._cache and (time.monotonic() - self._cache[0]) < 1.0:
-            native = self._cache[1]
-            self._cache = None
-        else:
-            native = self._driver.page_source
+        native = self._answer_system_alerts(self._native_source())
 
         # WebView Mode 2: only when the native tree actually hosts a WebView do we
         # pay the context-switch probe and serve its DOM as uiautomator XML (so the
@@ -131,6 +136,83 @@ class IOSCrawlerDriver:
                 return cast(str, snap["xml"])
         self._web = None
         return native
+
+    def _native_source(self) -> str:
+        """Native WDA source (cheap on iOS) — from the settle cache when fresh."""
+        if self._cache and (time.monotonic() - self._cache[0]) < 1.0:
+            native = self._cache[1]
+            self._cache = None
+            return native
+        source: str = self._driver.page_source
+        return source
+
+    # Alerts answered in a row before a read gives up waiting for the app (a location prompt
+    # followed by a notifications one is two).
+    _MAX_ALERTS = 3
+
+    def _answer_system_alerts(self, native: str) -> str:
+        """``native``, or — when a system alert was over the app — the source read after answering
+        it. The alert is answered with the button the crawl's dialog policy picks (a grant —
+        "Allow", never "Don't Allow": the crawl needs the app usable) and recorded in
+        ``system_alerts``. Raises SystemAlertError when the policy allows none of its buttons:
+        a tap from here would land on the alert, not the app.
+
+        The app's own alert is left alone: it is in the source, so the crawl maps it like any
+        screen and its tap guard keeps it off a "Delete" button."""
+        for _ in range(self._MAX_ALERTS):
+            alert = self._system_alert()
+            if alert is None or self._app_shows_alert(native):
+                return native
+            title, buttons = alert
+            button = safe_dialog_button(buttons)
+            if button is None:
+                raise SystemAlertError(title, buttons)
+            try:
+                self._driver.execute_script("mobile: alert", {"action": "accept", "buttonLabel": button})
+            except Exception:
+                continue  # gone by itself, or the tap did not take: the next look says which
+            note = f"{title} (tapped {button})"
+            if note not in self.system_alerts:
+                self.system_alerts.append(note)
+            self._cache = None  # read before the alert went away
+            self._settle_wait()
+            native = self._native_source()
+        # Still one up after as many answers as the crawl gives: never hand back a screen to tap
+        # under it.
+        alert = self._system_alert()
+        if alert is not None and not self._app_shows_alert(native):
+            raise SystemAlertError(*alert)
+        return native
+
+    def _system_alert(self) -> Optional[Tuple[str, List[str]]]:
+        """The alert over the screen — its title (first line) and button labels — or None when
+        there is none. One alert-API call when there is none; the buttons are asked for only when
+        there is."""
+        try:
+            text = str(self._driver.switch_to.alert.text or "")
+        except Exception:
+            return None  # NoAlertPresentException: nothing over the app
+        try:
+            buttons = self._driver.execute_script("mobile: alert", {"action": "getButtons"})
+        except Exception:
+            return None  # gone between the two calls
+        title = text.strip().splitlines()[0] if text.strip() else "(untitled)"
+        return title, [str(b) for b in buttons or []]
+
+    def _app_shows_alert(self, native: str) -> bool:
+        """Whether the app under test's own tree holds an alert (its UIAlertController), which the
+        alert API reports too. A system alert lives in SpringBoard, not in the app's tree."""
+        try:
+            root = ET.fromstring(native)
+        except ET.ParseError:
+            return False
+        for app in root.iter():
+            kind = app.get("type") or app.tag
+            if not kind.endswith("Application") or app.get("bundleId", self.bundle_id) != self.bundle_id:
+                continue
+            if any((node.get("type") or node.tag).endswith("Alert") for node in app.iter()):
+                return True
+        return False
 
     def _remember(self, source: str) -> None:
         self._cache = (time.monotonic(), source)
@@ -286,8 +368,7 @@ class IOSCrawlerDriver:
         # on the first read; waiting a beat and re-reading catches the real content.
         time.sleep(wait)
         self._cache = None
-        page_source: str = self._driver.page_source
-        return page_source
+        return self._answer_system_alerts(self._driver.page_source)
 
     def current_package(self) -> str:
         try:

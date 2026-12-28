@@ -118,7 +118,40 @@ driver.execute_script(
 {% macro idle_settings(platform) %}{% if platform == "multi" %}{"android": {"waitForIdleTimeout": 100}, "ios": {"waitForIdleTimeout": 0, "animationCoolOffTimeout": 0}}[PLATFORM]{% elif platform == "ios" %}{"waitForIdleTimeout": 0, "animationCoolOffTimeout": 0}{% else %}{"waitForIdleTimeout": 100}{% endif %}{% endmacro %}
 
 {# ``relaunch``: start the app with ``_launch`` (its launch arguments), not activate_app. #}
+{# The iOS alert button the tests tap whenever an alert comes up (a class chain, searched from the
+   alert): "Allow", "Allow Once", "Allow While Using App" — never "Don't Allow". #}
+{% set allow_button_chain = "**/XCUIElementTypeButton[`label BEGINSWITH 'Allow'`]" %}
 {% macro session_class(platform, relaunch=False) %}
+def _past_permission_prompts(driver):
+    """Keep the system's permission prompts off the app: a fresh install shows one over its first
+    screen, and every test would fail under it.
+{% if platform != "ios" %}
+
+    Android: grant the app every runtime permission it asks for (Android 13+ asks to post
+    notifications). appium:autoGrantPermissions would not: it grants only when Appium installs or
+    resets the app, and noReset keeps the app as it is.
+{% endif %}
+{% if platform != "android" %}
+
+    iOS: tap an alert's "Allow..." button whenever one comes up (WebDriverAgent's
+    autoClickAlertSelector) — a grant, never "Don't Allow". An alert without one is left alone.
+{% endif %}
+    """
+    try:
+{% if platform == "multi" %}
+        if PLATFORM == "ios":
+            driver.update_settings({"autoClickAlertSelector": "{{ allow_button_chain }}"})
+        else:
+            driver.execute_script("mobile: changePermissions", {"permissions": "all", "action": "grant"})
+{% elif platform == "ios" %}
+        driver.update_settings({"autoClickAlertSelector": "{{ allow_button_chain }}"})
+{% else %}
+        driver.execute_script("mobile: changePermissions", {"permissions": "all", "action": "grant"})
+{% endif %}
+    except Exception:
+        pass  # a driver without it: the tests run as before
+
+
 class Session:
     """The Appium session the whole run shares, reopened if it died.
 
@@ -164,6 +197,7 @@ class Session:
                 self._driver.update_settings({{ idle_settings(platform) }})
             except Exception:
                 pass
+            _past_permission_prompts(self._driver)
         return self._driver
 
     def _alive(self):
