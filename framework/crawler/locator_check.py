@@ -8,7 +8,8 @@ XPath-by-label), CLASS_NAME and the ``//*[@a=.. and|or @b=..]`` XPath family, wh
 may also be ``starts-with(@a, ..)`` (a list's rows: ``markets.asset.AAPL``, ``markets.asset.BTC``),
 also scoped to a type inside a match (``//*[@name=..]//XCUIElementTypeSwitch``, on Android
 ``//*[@resource-id=..]//android.widget.TextView``) or to another such XPath inside one
-(``//*[@resource-id="toolbar"]//*[@text="Home"]``). Any other form (positional XPath,
+(``//*[@resource-id="toolbar"]//*[@text="Home"]``). On Android a condition may also read
+``@clickable`` (a list's toggles beside layout of their own class). Any other form (positional XPath,
 ``contains()``, Flutter finders) is *unchecked*: :func:`resolve` returns ``None`` rather than
 guessing.
 
@@ -33,7 +34,7 @@ _LIT = r"""(?:"[^"]*"|'[^']*')"""
 _VALUE = rf"(?:{_LIT}|concat\(\s*{_LIT}(?:\s*,\s*{_LIT})*\s*\))"
 _COND = re.compile(rf"\s*(?:@([\w-]+)\s*=\s*({_VALUE})|starts-with\(\s*@([\w-]+)\s*,\s*({_VALUE})\s*\))\s*")
 _JOIN = re.compile(r"(and|or)\b")
-_ANDROID_ATTRS = frozenset({"resource-id", "text", "content-desc", "class", "package"})
+_ANDROID_ATTRS = frozenset({"resource-id", "text", "content-desc", "class", "package", "clickable"})
 _IOS_ATTRS = frozenset({"name", "label", "value", "type"})
 
 
@@ -57,6 +58,7 @@ def _attributes(element: CrawlElement, platform: str) -> Dict[str, str]:
         "content-desc": element.content_desc,
         "class": element.class_name,
         "package": element.package,
+        "clickable": "true" if element.clickable else "false",
     }
 
 

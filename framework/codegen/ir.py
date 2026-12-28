@@ -171,6 +171,10 @@ class Step:
     direction: Optional[str] = None  # for SWIPE: up/down/left/right
     timeout: Optional[float] = None  # for WAIT
     description: str = ""
+    # For a TAP built from a crawl: the crawled element (a ``CrawlElement``) it taps. Its locator
+    # can find several (a list's rows sharing one), and a page object must tap the row the crawl
+    # tapped. Bookkeeping only: never serialized, never compared.
+    element: Optional[Any] = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize to a compact dict, omitting the fields this action doesn't use."""

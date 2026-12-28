@@ -89,10 +89,13 @@ def test_ios_pages_are_named_by_their_headings_not_the_build_badge():
     assert not any("sandbox" in n.lower() for n in names), names
     assert names[0] == "Home"
     # Watchlist, Stocks and Crypto are segments of one Markets screen (screen_union): one page.
-    # The asset a row opens is titled by its ticker — data: it is named after the list instead.
-    assert [n for n in names if n.startswith("Markets") and "Item" not in n] == ["Markets"]
+    assert [n for n in names if n.startswith("Markets")] == ["Markets"]
+    # The detail each ticker row opens is headed by its ticker (the record): one Asset page, named
+    # by its root id (asset.root), whichever row opened it — and recognised by that root.
     assert not {"AAPL", "NVDA", "BTC"} & set(names), names
-    assert {p.title for p in fm.pages} >= {"Home", "Markets", "Notifications", "Exchange"}
+    assert [n for n in names if n.startswith("Asset")] == ["Asset"]
+    assert fm.page("Asset").identity == "asset_root"
+    assert {p.title for p in fm.pages} >= {"Home", "Markets", "Asset", "Notifications", "Exchange"}
 
 
 def test_ios_kit_neither_checks_nor_taps_the_badge_or_the_app_node():

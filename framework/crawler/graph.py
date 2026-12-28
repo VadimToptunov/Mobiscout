@@ -354,15 +354,17 @@ def navigation_steps(
             elems = by_pair.get((src_fp, dst_fp), [])
             screen = result.screens.get(src_fp)
             selector = None
+            tapped = None
             for elem in elems:
                 owned = _owned(screen, app_package) if screen else None
                 selector = selector_for(elem, owned, screen.platform if screen else "android")
                 if selector:
+                    tapped = elem
                     break
             if selector is None:
                 return None  # can't build a locator for a hop — drop this screen
             label = (elems[0].label or elems[0].class_name) if elems else "element"
-            steps.append(Step(ActionType.TAP, selector=selector, description=f"Navigate: tap {label}"))
+            steps.append(Step(ActionType.TAP, selector=selector, description=f"Navigate: tap {label}", element=tapped))
         return steps
 
     for node_id, path in graph.shortest_paths_from_entry().items():
@@ -572,7 +574,7 @@ def multi_step_cases(
             fs = _form_steps(from_screen, app_package)
             form_steps += len(fs)
             steps.extend(fs)
-            steps.append(Step(ActionType.TAP, selector=tap, description=f"Tap {edge.label}"))
+            steps.append(Step(ActionType.TAP, selector=tap, description=f"Tap {edge.label}", element=element))
             taps.append(edge.label)
             dest_title = _screen_title(_owned(result.screens[to_fp], app_package), chrome)
             reached = f"On the {dest_title} screen" if dest_title else f"Reached screen {edge.dst}"
@@ -1183,7 +1185,7 @@ def _defect_cases_by_finding(
         seen[key] = None
         where = _screen_title(owned, chrome) or "the screen"
         label = f.element.label or "the control"
-        steps.append(Step(ActionType.TAP, selector=tap, description=f"Tap {label}"))
+        steps.append(Step(ActionType.TAP, selector=tap, description=f"Tap {label}", element=f.element))
         if f.kind == "crash":
             outcome = "crashes the app"
             steps.append(Step(ActionType.ASSERT, assertion=AssertionType.APP_RUNNING, description="The app survived"))

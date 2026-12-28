@@ -23,7 +23,7 @@ import keyword
 import re
 from collections import Counter
 from dataclasses import dataclass, field, replace
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 from framework.codegen.emitters._naming import pascal, snake
 from framework.codegen.ir import (
@@ -56,11 +56,13 @@ from framework.crawler.to_codegen import (
     _screen_root,
     _screen_title,
     _shares_resource_id,
+    _slug,
     _xpath_literal,
     ios_scope,
     persistent_chrome,
     proven,
     selector_for,
+    shows_adjusted_value,
 )
 
 # Page stems a renderer already uses for its own classes (BasePage / base_page).
@@ -95,8 +97,13 @@ class ElementDef:
     # True for a list's data items (see :func:`_collections`): ``selector`` finds every item, and
     # a tap names the item by its index (``Call.value``). Never a page's identity.
     collection: bool = False
-    # A collection: the page a tap on each item index the crawl recorded opened.
+    # A collection: the page a tap on each item index the crawl recorded opened, and the state
+    # (fingerprint) it tapped that item on — the same index lists another record in another state.
     targets: Dict[int, str] = field(default_factory=dict)
+    target_states: Dict[int, str] = field(default_factory=dict, repr=False, compare=False)
+    # A collection: the ``id()`` of each crawled element it stands for -> the index of the item it
+    # is, or is in — what a call on item N (or a check that the list shows its first) exercises.
+    indexes: Dict[int, int] = field(default_factory=dict, repr=False, compare=False)
 
 
 @dataclass
@@ -117,9 +124,14 @@ class PageDef:
     # hook, so a page Mobiscout still cannot identify is its limitation, not the app's.
     root_id: str = ""
     # The locator (strategy, value) of each crawled element inside a list -> (the collection's
-    # key, the index of its item), and of one whose crawl locator was not unique -> (the key of
-    # the element now located apart, None): how a crawl step on it is resolved. Never rendered.
+    # key, the index of its item — None when the locator is on several items: rows sharing it, or
+    # one row at another place in another state), and of one whose crawl locator was not unique ->
+    # (the key of the element now located apart, None): how a crawl step on it is resolved, when
+    # the step does not say which element it was. Never rendered.
     aliases: Dict[Tuple[str, str], Tuple[str, Optional[int]]] = field(default_factory=dict, repr=False, compare=False)
+    # Each crawled element in a list (:func:`_node`) -> (the collection's key, its item's index):
+    # which item a crawled tap was on. Never rendered.
+    items: Dict[tuple, Tuple[str, Optional[int]]] = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def class_name(self) -> str:
@@ -138,6 +150,12 @@ class PageDef:
             return self.element(alias[0]), alias[1]
         el = next((e for e in self.elements if _sel_key(e.selector) == sel_key), None)
         return (el, None) if el is not None else None
+
+    def item_at(self, node: Optional[CrawlElement]) -> Optional[Tuple[ElementDef, Optional[int]]]:
+        """The collection a crawled element (``node``) is an item of, or in, and that item's index
+        (None when the crawl saw that element at several indexes) — None when it is in no list."""
+        hit = self.items.get(_node(node)) if node is not None else None
+        return (self.element(hit[0]), hit[1]) if hit is not None else None
 
 
 @dataclass
@@ -230,6 +248,12 @@ def _sentence(text: str) -> str:
         return text
     text = text[0].upper() + text[1:]
     return text if text[-1] in ".!?" else f"{text}."
+
+
+def _node(e: CrawlElement) -> tuple:
+    """A crawled element as what it is on its screen — its kind, place, id and labels — so the
+    element a transition or a step recorded is found again, the same object or a copy of it."""
+    return (e.class_name, tuple(e.bounds), e.resource_id, e.text, e.content_desc)
 
 
 def _sel_key(selector: Selector) -> Tuple[str, str]:
@@ -336,25 +360,69 @@ def _page_stem(index: int, title: str) -> Tuple[str, str]:
     return f"Screen{index}", f"Screen {index}"
 
 
-def _page_title(result: CrawlResult, app_package: str, fp: str, chrome: Chrome) -> str:
-    """The title a screen's page is named after (:func:`_screen_title`), never read from its own
-    lists' data. A heading that is a list item's data (a feed's name on the feed it opens:
-    "Manton Reece") names the screen after the list instead: "Feeds item"."""
-    screen = result.screens[fp]
-    owned = _owned(screen, app_package)
-    _lists, listed = _collections(screen, owned, screen.platform)
-    # Never its own list's data: the first result's author is no name for a search screen.
-    title = _screen_title([e for e in owned if id(e) not in listed], chrome)
-    for src, _element, dst in result.transitions:
-        if dst != fp or src == fp or not title:
+def _row_data(result: CrawlResult, app_package: str, fp: str) -> Set[str]:
+    """What the list rows whose tap opened screen ``fp`` show — their texts and labels (a ticker
+    row's "AAPL", "$187.88"): on the screen it opened, such a text is the record shown, not a name."""
+    out: Set[str] = set()
+    for src, element, dst in result.transitions:
+        if dst != fp or src == fp or src not in result.screens:
             continue
         screen = result.screens[src]
         owned = _owned(screen, app_package)
-        _lists, listed = _collections(screen, owned, screen.platform)
-        if any(id(e) in listed and title in (e.text.strip(), e.content_desc.strip()) for e in owned):
-            source = _screen_title(owned, chrome)
-            return f"{source} item" if source else ""
-    return title
+        node = next((e for e in owned if e is element), None) or next(
+            (e for e in owned if _node(e) == _node(element)), None
+        )
+        if node is None:
+            continue
+        for c in _collections(screen, owned, screen.platform)[0]:
+            index = c.index_of.get(id(node))
+            if index is not None:
+                shown = (t.strip() for e in owned if c.index_of.get(id(e)) == index for t in (e.text, e.content_desc))
+                out |= {t for t in shown if t}
+    return out
+
+
+def _item_root(result: CrawlResult, app_package: str, fp: str, chrome: Chrome) -> str:
+    """The root id of a screen a list's item opened, titled by that item's data (an asset's detail,
+    headed "AAPL" like the row tapped), when the root names the screen (``asset.root``): what names
+    its page, and what every item's detail shares — one page, whichever item opened it. '' else."""
+    owned = _owned(result.screens[fp], app_package)
+    root = _screen_root(owned, chrome)
+    if root is None or not _root_title(owned, chrome):
+        return ""
+    title = _screen_title(owned, chrome)
+    return root.resource_id if title and title in _row_data(result, app_package, fp) else ""
+
+
+def _page_title(result: CrawlResult, app_package: str, fp: str, chrome: Chrome) -> str:
+    """The title a screen's page is named after (:func:`_screen_title`), never read from its own
+    lists' data (the first result's author is no name for a search screen). A screen headed by the
+    data of the list item that opened it ("AAPL", tapped on the AAPL row) is named by its root id
+    when it has one ("Asset"); a heading that only repeats a row's name (a settings row's
+    "Privacy", a feed's "Today") still names its screen."""
+    screen = result.screens[fp]
+    owned = _owned(screen, app_package)
+    if _item_root(result, app_package, fp, chrome):
+        return _root_title(owned, chrome)
+    _lists, listed = _collections(screen, owned, screen.platform)
+    return _screen_title([e for e in owned if id(e) not in listed], chrome)
+
+
+def _page_groups(result: CrawlResult, app_package: str, analysis: ScreenAnalysis, chrome: Chrome) -> List[List[str]]:
+    """The screen states each page holds, in crawl order: a group of :func:`screen_union.analyze`
+    each, but the details a list's items open (:func:`_item_root`: AAPL's, NVDA's, BTC's, each
+    ``asset.root``) are one page — one logical screen showing another record."""
+    pages: List[List[str]] = []
+    by_root: Dict[str, List[str]] = {}
+    for group in analysis.groups:
+        root = _item_root(result, app_package, group.members[0], chrome)
+        if root and root in by_root:
+            by_root[root].extend(group.members)
+            continue
+        pages.append(list(group.members))
+        if root:
+            by_root[root] = pages[-1]
+    return pages
 
 
 def _page_names(
@@ -372,8 +440,8 @@ def _page_names(
     order = list(result.screens)
     names: Dict[str, Tuple[str, str, str]] = {}
     stems: List[str] = []
-    for group in analysis.groups:
-        head = group.members[0]
+    for members in _page_groups(result, app_package, analysis, chrome):
+        head = members[0]
         i = order.index(head) + 1
         stem, title = _page_stem(i, _page_title(result, app_package, head, chrome))
         if stem in _RESERVED_STEMS:  # a screen titled "Base" must not shadow BasePage
@@ -383,8 +451,8 @@ def _page_names(
             candidate, n = f"{stem}{n}", n + 1
         stems.append(candidate)
         name = title if candidate == stem else f"{title} {candidate[len(stem):]}"
-        names.update({fp: (candidate, title, name) for fp in group.members[:1]})
-        names.update({fp: (candidate, title, f"{name} (state {k})") for k, fp in enumerate(group.members[1:], 2)})
+        names.update({fp: (candidate, title, name) for fp in members[:1]})
+        names.update({fp: (candidate, title, f"{name} (state {k})") for k, fp in enumerate(members[1:], 2)})
     return {fp: names[fp] for fp in order}
 
 
@@ -453,6 +521,9 @@ class _Collection:
     label: str  # how docs and steps name it
     selector: Selector  # finds every item, and nothing else, in the recorded state
     items: List[CrawlElement]  # what ``selector`` finds there, in document order
+    # The ``id()`` of each crawled element that is an item, inside one, or part of its row -> the
+    # item's index: which item a crawled tap or check on that element was on.
+    index_of: Dict[int, int] = field(default_factory=dict)
 
 
 def _inside(outer: CrawlElement, inner: CrawlElement, elements: Sequence[CrawlElement]) -> bool:
@@ -559,26 +630,38 @@ def _is_data_list(
 ) -> bool:
     """Whether candidate rows (:func:`_row_groups`) are a list of data items: most rows show a value
     (an amount, a date, a count — :func:`_shows_value`; a heading above a balance is no list), a
-    row is keyed by a record (``t01``), or repeats
-    a control every other row has ("Follow interest" on each topic), or is one of three or more
-    stacked in a scrolling container of their own (``scope``: topics to pick — when unsure, a
-    collection: a locator per row breaks the day the data changes). A menu's rows (names only,
-    each its own control) are not, nor are a segmented control's segments or a row of buttons."""
+    row is keyed by a record (``t01``), or repeats a control every other row has ("Follow
+    interest" on each topic), or is one of three or more stacked in a scrolling container of their
+    own (``scope``) where every row holds a control of its own beside the row (topics to pick, each
+    with its follow toggle).
+
+    A form is no list: rows that are, or hold, input fields (a sign-up form's fields in a
+    ScrollView) keep their ``enter_*`` methods. Nor is a menu, whose rows show names and are each
+    one control (a settings screen's "Notifications", "Privacy": ``tap_privacy()``, not item 2),
+    nor a segmented control's segments or a row of buttons."""
+    inputs = {_row_of(rows, e, elements) for e in content if _role(e) == "input"}
+    if 2 * len(inputs) > len(rows):
+        return False
     valued = {_row_of(rows, e, elements) for e in content if _shows_value(e, platform)}
     if 2 * len(valued) > len(rows):
         return True
     keys = [_KEYED_ID.match(row[0].resource_id.strip()) for row in rows]
     if any(k is not None and re.search(r"\d{2,}", k.group(2)) for k in keys):
         return True
+    heads = {id(p) for row in rows for p in row}
+    actions = {_row_of(rows, e, elements) for e in content if e.clickable and id(e) not in heads}
     if (
         scope is not None
         and scope.scrollable
         and len(rows) >= 3
         and len({row[0].bounds[1] for row in rows}) == len(rows)
+        and len(actions) == len(rows)
     ):
         return True
     inside = {id(e) for e in content}
-    return any(_shared(e, rows, inside, owned, platform, elements) for e in content if e.clickable)
+    return any(
+        _shared(e, rows, inside, owned, platform, elements) for e in content if e.clickable and id(e) not in heads
+    )
 
 
 def _xpath_condition(sel: Selector, platform: str) -> str:
@@ -643,7 +726,9 @@ def _collections(screen: CrawlScreen, owned: Owned, platform: str) -> Tuple[List
     interest"), the others by their type inside the list's container
     (``//*[@resource-id="interests:topics"]//android.widget.TextView``). A row cut off at the
     list's edge belongs to it too. A list no locator can find keeps its elements' own locators:
-    losing every step on it would be worse."""
+    losing every step on it would be worse; so does a control in a whole row that no collection
+    finds (a tap the crawl made on it must stay drivable). A list's texts no collection finds are
+    its data, and a row cut off at the list's edge is no place to tap: they get none."""
     elements = screen.elements
     found: List[_Collection] = []
     listed: Set[int] = set()
@@ -655,40 +740,82 @@ def _collections(screen: CrawlScreen, owned: Owned, platform: str) -> Tuple[List
         scope = _scope(rows, owned, platform, elements)
         if not _is_data_list(rows, content, scope[0] if scope else None, owned, platform, elements):
             continue
-        # In the list's container but no whole row's: a row partly in view, a row's part beside it.
+        # In the list's container but no whole row's, and of a kind its rows are made of: a row
+        # partly in view, a row's part beside it — not a form's button inside the same ScrollView.
+        kinds = {e.class_name for e in content}
         partial = [
-            e for e in owned if scope is not None and _inside(scope[0], e, elements) and _row_of(rows, e, elements) < 0
+            e
+            for e in owned
+            if scope is not None
+            and _inside(scope[0], e, elements)
+            and _row_of(rows, e, elements) < 0
+            and e.class_name in kinds
         ]
         lists = _list_collections(rows, content, partial, scope, owned, platform, elements)
         if lists:
             found += lists
-            listed |= {id(e) for e in content + partial}
+            covered = {i for c in lists for i in c.index_of}
+            listed |= {id(e) for e in content if id(e) in covered or not e.clickable} | {id(e) for e in partial}
     return found, listed
+
+
+def _shown_in(sel: Selector, e: CrawlElement) -> bool:
+    """Whether ``sel`` is built from what ``e`` shows (its text or label): a row located by its
+    data ("Unread, Manton Reece, ..., For a minor update ...") finds nothing once the data changes."""
+    return any(t and t in sel.value for t in (e.text.strip(), e.content_desc.strip()))
 
 
 def _row_locators(
     rows: Rows, scope: Optional[Tuple[CrawlElement, str]], owned: Owned, platform: str
-) -> Iterator[Tuple[Selector, str, str]]:
-    """Candidate locators for a list's rows themselves: (selector, key, label), best first."""
+) -> Iterator[Tuple[Selector, str, str, List[CrawlElement]]]:
+    """Candidate locators for a list's rows themselves, best first: (selector, key, label, the one
+    element of each row it must find). A locator finds one element per row, never a row's parts:
+    the n-th match is then the n-th item (``item(1)`` is the second transaction, not a part of the
+    first)."""
     flat = [p for row in rows for p in row]
-    type_attr, kind = _type_of(flat[0], platform)
-    one_type = all(_type_of(p, platform)[1] == kind for p in flat)
+    type_attr = _type_of(flat[0], platform)[0]
     keyed = _KEYED_ID.match(flat[0].resource_id.strip())
     if keyed is not None and all(p.resource_id.strip().startswith(keyed.group(1)) for p in flat):
         prefix = keyed.group(1)
         cond = f"starts-with(@{'name' if platform == 'ios' else 'resource-id'}, {_xpath_literal(prefix)})"
         name = prefix.rstrip(".")
-        for c in ([f"{cond} and @{type_attr}={_xpath_literal(kind)}"] if one_type else []) + [cond]:
-            yield Selector(SelectorStrategy.XPATH, f"//*[{c}]", score=0.85), name, name
+        # The rows' parts all carry the key (a SwiftUI row's Image and its three texts): locate the
+        # kind of part each row has at most one of, the one most rows have (a row cut off at the
+        # list's edge may lack it).
+        per_kind: Dict[str, List[List[CrawlElement]]] = {}
+        for row in rows:
+            for kind in {_type_of(p, platform)[1] for p in row}:
+                per_kind.setdefault(kind, []).append([p for p in row if _type_of(p, platform)[1] == kind])
+        for kind, parts in sorted(per_kind.items(), key=lambda kv: -len(kv[1])):
+            if len(parts) > 1 and all(len(p) == 1 for p in parts):
+                cond_typed = f"{cond} and @{type_attr}={_xpath_literal(kind)}"
+                yield Selector(SelectorStrategy.XPATH, f"//*[{cond_typed}]", score=0.85), name, name, [
+                    p[0] for p in parts
+                ]
         return
-    if not one_type or any(len(row) > 1 for row in rows):
+    kind = _type_of(flat[0], platform)[1]
+    if any(_type_of(p, platform)[1] != kind for p in flat) or any(len(row) > 1 for row in rows):
         return
     own = selector_for(flat[0], owned, platform)
-    if own is not None:
-        yield replace(own, fallbacks=[]), _element_key(flat[0], platform, owned), _label(flat[0], platform, owned)
+    if own is not None and not _shown_in(own, flat[0]):  # rows sharing an id, never the first row's text
+        yield replace(own, fallbacks=[]), _element_key(flat[0], platform, owned), _label(flat[0], platform, owned), flat
     typed = f"//*[{scope[1]}]//{kind}" if scope else f"//*[@{type_attr}={_xpath_literal(kind)}]"
     name = _element_key(scope[0], platform, owned) if scope else snake(flat[0].class_name.split(".")[-1])
-    yield Selector(SelectorStrategy.XPATH, typed, score=0.85), name, f"{name.replace('_', ' ')} list"
+    yield Selector(SelectorStrategy.XPATH, typed, score=0.85), name, f"{name.replace('_', ' ')} list", flat
+
+
+def _indexed(
+    items: List[CrawlElement], rows: Optional[Rows], owned: Sequence[CrawlElement], elements: Sequence[CrawlElement]
+) -> Dict[int, int]:
+    """:attr:`_Collection.index_of` of ``items``: each item and what lies inside it, and with
+    ``rows`` (a locator finding one element per row) every part of the item's row too."""
+    index_of: Dict[int, int] = {}
+    for i, item in enumerate(items):
+        row = _row_of(rows, item, elements) if rows is not None else -1
+        for e in owned:
+            if e is item or _inside(item, e, elements) or (row >= 0 and _row_of(rows or [], e, elements) == row):
+                index_of.setdefault(id(e), i)
+    return index_of
 
 
 def _list_collections(
@@ -701,39 +828,94 @@ def _list_collections(
     elements: Sequence[CrawlElement],
 ) -> List[_Collection]:
     """The collections of one list (see :func:`_collections`)."""
-    flat = [p for row in rows for p in row]
     extra = {id(e) for e in partial}
-    for sel, key, label in _row_locators(rows, scope, owned, platform):
-        hits = _exactly(sel, flat, owned, platform, extra)
+    for sel, key, label, want in _row_locators(rows, scope, owned, platform):
+        hits = _exactly(sel, want, owned, platform, extra)
         if hits is not None:
-            return [_Collection(_ident(key), label, replace(sel, description=label), hits)]
+            return [
+                _Collection(
+                    _ident(key), label, replace(sel, description=label), hits, _indexed(hits, rows, owned, elements)
+                )
+            ]
     # No locator finds the rows: a column of the controls in them, one per row.
     out: List[_Collection] = []
     taken: Set[int] = set()
     inside = {id(e) for e in content} | extra
     scope_key = _element_key(scope[0], platform, owned) if scope else ""
+    flat = {id(p) for row in rows for p in row}
     for e in content:
-        if not e.clickable or id(e) in taken or any(e is p for p in flat):
+        if not e.clickable or id(e) in taken or id(e) in flat:
             continue
         shared = _shared(e, rows, inside, owned, platform, elements)
         if shared is not None:
             hits = resolve(shared, [*owned, *owned.hidden], platform) or []
-            out.append(_Collection(_element_key(e, platform, owned), _label(e, platform, owned), shared, hits))
+            out.append(
+                _Collection(
+                    _element_key(e, platform, owned),
+                    _label(e, platform, owned),
+                    shared,
+                    hits,
+                    _indexed(hits, None, owned, elements),
+                )
+            )
             taken |= {id(h) for h in hits}
             continue
-        if scope is None:
-            continue
-        cls = _type_of(e, platform)[1]
-        column = [o for o in content if o.clickable and _type_of(o, platform)[1] == cls and id(o) not in taken]
-        sel = Selector(SelectorStrategy.XPATH, f"//*[{scope[1]}]//{cls}", score=0.85)
-        hits = _exactly(sel, column, owned, platform, extra) if len(column) > 1 else None
-        if hits is not None:
-            key = scope_key if all(c.key != scope_key for c in out) else f"{scope_key}_{snake(cls.split('.')[-1])}"
+        column = _typed_column(e, content, partial, taken, scope, owned, platform)
+        if column is not None:
+            sel, hits = column
+            key = (
+                scope_key
+                if all(c.key != scope_key for c in out)
+                else f"{scope_key}_{snake(e.class_name.split('.')[-1])}"
+            )
             out.append(
-                _Collection(key, f"{_label(scope[0], platform, owned)} list", replace(sel, description=key), hits)
+                _Collection(
+                    key,
+                    f"{_label(scope[0], platform, owned)} list" if scope else key,
+                    replace(sel, description=key),
+                    hits,
+                    _indexed(hits, None, owned, elements),
+                )
             )
             taken |= {id(h) for h in hits}
     return out
+
+
+def _typed_column(
+    e: CrawlElement,
+    content: List[CrawlElement],
+    partial: List[CrawlElement],
+    taken: Set[int],
+    scope: Optional[Tuple[CrawlElement, str]],
+    owned: Owned,
+    platform: str,
+) -> Optional[Tuple[Selector, list]]:
+    """The controls of ``e``'s type in a list's rows, as one locator inside the list's container
+    (``//*[@resource-id="interests:topics"]//android.widget.TextView``) — on Android, where layout of
+    that type sits beside them (a Compose toggle is a ``View`` like its row), the clickable ones
+    (``//*[@resource-id="forYou:topicSelection"]//*[@class="android.view.View" and @clickable="true"]``).
+    None when no such locator finds exactly them."""
+    if scope is None:
+        return None
+    cls = _type_of(e, platform)[1]
+    column = [o for o in content if o.clickable and _type_of(o, platform)[1] == cls and id(o) not in taken]
+    if len(column) < 2:
+        return None
+    extra = {id(o) for o in partial if o.clickable}
+    candidates = [Selector(SelectorStrategy.XPATH, f"//*[{scope[1]}]//{cls}", score=0.85)]
+    if platform != "ios":
+        candidates.append(
+            Selector(
+                SelectorStrategy.XPATH,
+                f'//*[{scope[1]}]//*[@class={_xpath_literal(cls)} and @clickable="true"]',
+                score=0.85,
+            )
+        )
+    for sel in candidates:
+        hits = _exactly(sel, column, owned, platform, extra)
+        if hits is not None:
+            return sel, hits
+    return None
 
 
 def _ident(text: str) -> str:
@@ -765,20 +947,34 @@ def _in_tab_bar(e: CrawlElement, owned: Sequence[CrawlElement]) -> bool:
     )
 
 
+# A count inside a label: "On My iPhone 404 unread Expanded", "Today 14 unread" — not a position ("Tab 1 of 4").
+_COUNT_IN = re.compile(r"\b\d[\d.,]*\s+(?!of\b)[a-z]+")
+
+
 def _data_text(text: str) -> bool:
     """Whether a shown text is a value (an amount, a count, a date, a relative time, a symbol —
-    :func:`_looks_like_data`) or a paragraph carrying one ("... 700 BCE to 1644 CE")."""
-    return _looks_like_data(text) or is_relative_time(text) or (_has_data_digits(text) and _looks_verbose(text))
+    :func:`_looks_like_data`), a label carrying a count ("On My iPhone 404 unread Expanded": the
+    next run counts others) or a paragraph carrying a value ("... 700 BCE to 1644 CE")."""
+    return (
+        _looks_like_data(text)
+        or is_relative_time(text)
+        or bool(_COUNT_IN.search(text))
+        or (_has_data_digits(text) and _looks_verbose(text))
+    )
 
 
-def _located_by_data(e: CrawlElement, sel: Selector) -> bool:
+def _located_by_data(e: CrawlElement, sel: Selector, shown: AbstractSet[str] = frozenset()) -> bool:
     """Whether a text (no control) is found by the value it shows — an iOS ``€4,820.55`` whose
-    accessibility id is its value, "Updated 11 minutes ago": the next run shows another, so the
-    locator finds nothing, and a name built from it (``e_4_820_55``) names nothing. A value with an
-    id of its own (``home.totalBalance``) is located, and named, by the id."""
+    accessibility id is its value, "Updated 11 minutes ago", or the record a list's item opened its
+    screen on (``shown``: "AAPL" heading the asset tapped): the next run shows another, so the
+    locator finds nothing, and a name built from it (``e_4_820_55``, ``aapl``) names nothing. A
+    value with an id of its own (``home.totalBalance``) is located, and named, by the id."""
     if e.clickable:
         return False
-    return any(t and _data_text(t) and t in sel.value for t in (e.text.strip(), e.content_desc.strip()))
+    if any(t and _data_text(t) and t in sel.value for t in (e.text.strip(), e.content_desc.strip())):
+        return True
+    # On iOS a heading's name is its text too (the navigation bar "AAPL").
+    return any(t and t in shown and t in sel.value for t in (e.text.strip(), e.content_desc.strip(), e.resource_id))
 
 
 def _redundant(e: CrawlElement, owned: Owned, elements: Sequence[CrawlElement], chrome: Chrome) -> bool:
@@ -810,12 +1006,15 @@ def _unique(
     """A locator that finds ``e`` and nothing else on its screen (the recorded page source, hidden
     nodes too): ``sel`` when it does, else ``sel`` inside the nearest container with a locator of
     its own that tells them apart (``//*[@resource-id="toolbar"]//*[@text="Home"]`` — the title,
-    not the "Home" tab), else None. A locator finding several returns the first: a test on it
-    checks or taps whichever that is. One the matcher cannot evaluate (positional) stands."""
+    not the "Home" tab), else None — also when it finds nothing there. A locator finding several
+    returns the first: a test on it checks or taps whichever that is. One the matcher cannot
+    evaluate (positional) stands."""
     searched = [*owned, *owned.hidden]
     hits = resolve(sel, searched, platform)
-    if hits is None or len(hits) <= 1:
+    if hits is None or len(hits) == 1:
         return sel
+    if not hits:
+        return None  # it finds nothing in the very source it was built from (a label's trailing space)
     for outer in sorted((o for o in owned if o.resource_id.strip() and _inside(o, e, elements)), key=_area_of):
         own = selector_for(outer, owned, platform)
         if own is None or not resolves_to(own, outer, searched, platform):
@@ -829,6 +1028,46 @@ def _unique(
         if resolves_to(scoped, e, searched, platform):
             return scoped
     return None
+
+
+def _index_items(
+    coll: ElementDef,
+    found: _Collection,
+    owned: Owned,
+    platform: str,
+    items: Dict[tuple, Tuple[str, Optional[int]]],
+    row_items: Dict[Tuple[str, str], Set[Tuple[str, int]]],
+) -> None:
+    """Record, for one state's list (``found``) of a page's collection (``coll``), which item each
+    of its crawled elements is or is in: on ``coll`` (:attr:`ElementDef.indexes`), by the element
+    itself (``items``: :attr:`PageDef.items`) and by its crawl locator (``row_items``)."""
+    for e in owned:
+        index = found.index_of.get(id(e))
+        if index is None:
+            continue
+        coll.indexes[id(e)] = index
+        # The same element recorded at another index in another state names no item.
+        known = items.setdefault(_node(e), (coll.key, index))
+        if known != (coll.key, index):
+            items[_node(e)] = (known[0], None)
+        row_sel = selector_for(e, owned, platform)
+        if row_sel is not None:
+            row_items.setdefault(_sel_key(row_sel), set()).add((coll.key, index))
+
+
+def _varying_labels(result: CrawlResult, app_package: str, states: List[str]) -> Set[Tuple[str, str]]:
+    """The crawl locators (:func:`_sel_key`) of a page's elements whose label differs between its
+    states — the symbol field of an asset's detail reads "Apple Inc." on one, "NVIDIA Corp." on
+    another: it shows the record, so its label names nothing."""
+    labels: Dict[Tuple[str, str], Set[str]] = {}
+    for fp in states:
+        screen = result.screens[fp]
+        owned = _owned(screen, app_package)
+        for e in owned:
+            sel = selector_for(e, owned, screen.platform)
+            if sel is not None:
+                labels.setdefault(_sel_key(sel), set()).add(_label(e, screen.platform, owned))
+    return {key for key, seen in labels.items() if len(seen) > 1}
 
 
 def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], Dict[str, PageDef]]:
@@ -847,15 +1086,22 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
     found_on: Dict[int, Set[str]] = {}
     members: Dict[str, List[str]] = {}
     data: Set[int] = set()  # the crawled elements that are a list's data items (:func:`_data_items`)
-    for group in analysis.groups:
+    for group in _page_groups(result, app_package, analysis, chrome):
         elements: List[ElementDef] = []
         by_locator: Dict[Tuple[str, str], ElementDef] = {}
         taken: Set[str] = set()
         aliases: Dict[Tuple[str, str], Tuple[str, Optional[int]]] = {}
-        for fp in group.members:
+        items: Dict[tuple, Tuple[str, Optional[int]]] = {}
+        # Per crawl locator of an element in a list: every (collection, item index) it was on.
+        row_items: Dict[Tuple[str, str], Set[Tuple[str, int]]] = {}
+        varying = _varying_labels(result, app_package, group)
+        for fp in group:
             screen = result.screens[fp]
             owned = _owned(screen, app_package)
             assertable = _assertable(owned, chrome)
+            # The record a list's item opened this screen on, when its root id names the screen
+            # (an asset's detail headed "AAPL"); a heading repeating a row's name ("Today") still names it.
+            shown = _row_data(result, app_package, fp) if _item_root(result, app_package, fp, chrome) else set()
             data |= _data_items(owned)
             # A list's data items are one collection each (:func:`_collections`), never a locator per row.
             lists, listed = _collections(screen, owned, screen.platform)
@@ -872,13 +1118,7 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
                     found_on[id(coll)] = set()
                 coll.sources += c.items
                 found_on[id(coll)].add(fp)
-                for e in owned:
-                    index = next(
-                        (i for i, it in enumerate(c.items) if it is e or _inside(it, e, screen.elements)), None
-                    )
-                    row_sel = selector_for(e, owned, screen.platform) if index is not None else None
-                    if row_sel is not None and index is not None:
-                        aliases.setdefault(_sel_key(row_sel), (coll.key, index))
+                _index_items(coll, c, owned, screen.platform, items, row_items)
             for e in owned:
                 # A build badge is build metadata, not part of any page: never a locator, never tapped.
                 if id(e) in listed or _is_build_badge(e) or _redundant(e, owned, screen.elements, chrome):
@@ -886,19 +1126,21 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
                 crawled = selector_for(e, owned, screen.platform)
                 if (
                     crawled is None
-                    or _located_by_data(e, crawled)
+                    or _located_by_data(e, crawled, shown)
                     or _ambiguous_layout(e, crawled, owned, screen.platform)
                 ):
                     continue
                 role = _role(e)
                 # A check proves only what its locator finds alone and finds on no chrome.
                 proved = proven(crawled, e, owned, screen.platform, persistent) if assertable(e) else None
-                checks = proved is not None
+                checks = proved is not None and not shows_adjusted_value(e, owned)
                 sel = _unique(e, proved or crawled, owned, screen.platform, screen.elements)
                 if sel is None:
                     if not e.clickable:
                         continue  # a text no locator singles out ("Markets" the title and the tab)
-                    sel = proved or crawled  # a control the crawl may have tapped stays drivable
+                    # A control the crawl may have tapped stays drivable, but a check on a locator
+                    # that is not its alone proves nothing.
+                    sel, checks = proved or crawled, False
                 same = by_locator.get(_sel_key(sel))
                 if same is not None:
                     # One locator is one element of the page, whatever else it found (a wrapper and
@@ -915,6 +1157,10 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
                 # drivable — dropping one silently deletes every step that targets it. Unique in
                 # the PascalCase the JVM/JS/C# methods use too: "tier_2" and "tier2" are both Tier2.
                 base, label = _element_key(e, screen.platform, owned), _label(e, screen.platform, owned)
+                if _sel_key(crawled) in varying and e.resource_id.strip():
+                    # It shows each record's own ("Apple Inc.", "NVIDIA Corp."): named, and found, by its id.
+                    base = label = _ident(e.resource_id.strip().split("/")[-1])
+                    sel = replace(sel, fallbacks=[f for f in sel.fallbacks if not _shown_in(f, e)])
                 scope = ios_scope(e, owned) if sel.value.endswith(f"]//XCUIElementType{e.class_name}") else None
                 if scope is not None:  # located through its Toggle (an inner switch): named after it too
                     base = f"{_element_key(scope, 'ios', owned)}_{snake(e.class_name)}"
@@ -931,15 +1177,20 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
                     aliases.setdefault(_sel_key(crawled), (key, None))
         if not elements:
             continue
-        head = group.members[0]
+        head = group[0]
         owned = _owned(result.screens[head], app_package)
         stem, title, _name = names[head]
         root = _screen_root(owned, chrome)
         root_id = root.resource_id if root is not None and _root_title(owned, chrome) else ""
-        page = PageDef(name=stem, title=title, elements=elements, fingerprint=head, root_id=root_id, aliases=aliases)
+        for sel_key, on in row_items.items():
+            first = min(on)
+            aliases[sel_key] = first if len(on) == 1 else (first[0], None)  # a row's locator: the list's
+        page = PageDef(
+            name=stem, title=title, elements=elements, fingerprint=head, root_id=root_id, aliases=aliases, items=items
+        )
         pages.append(page)
-        members[page.name] = group.members
-        by_fp.update({fp: page for fp in group.members})
+        members[page.name] = group
+        by_fp.update({fp: page for fp in group})
 
     # Identity: an element whose locator resolves on this page and on no other the crawl saw
     # (never shared chrome such as a logo or app bar, which is on screen before a tap too —
@@ -1015,8 +1266,9 @@ def _wire_navigation(result: CrawlResult, app_package: str, by_fp: Dict[str, Pag
         if tapped is None:
             continue
         _src, el, index, dst = tapped
-        if index is not None:
-            el.targets.setdefault(index, dst.name)
+        if index is not None and index not in el.targets:
+            el.targets[index] = dst.name
+            el.target_states[index] = transition[0]
         elif el.navigates_to is None:
             el.navigates_to = dst.name
     for page in by_fp.values():
@@ -1029,16 +1281,22 @@ def _tapped(
     result: CrawlResult, app_package: str, by_fp: Dict[str, PageDef], transition: Any
 ) -> Optional[Tuple[PageDef, ElementDef, Optional[int], PageDef]]:
     """The page a tap happened on, its element the tap's locator finds (and the item's index, in a
-    collection) and the page it opened — None for a tap that stays on its page or touches no
-    element of it."""
+    collection) and the page it opened — None for a tap that stays on its page, touches no element
+    of it, or is on a list's item the crawl's record does not single out. In a list the tapped
+    element itself says which item it was (:meth:`PageDef.item_at`): its locator may find every
+    row ("Follow interest") or another row in another state."""
     from_fp, element, to_fp = transition
     src, dst = by_fp.get(from_fp), by_fp.get(to_fp)
     if src is None or dst is None or src is dst:
         return None
     screen = result.screens[from_fp]
-    sel = selector_for(element, _owned(screen, app_package), screen.platform)
-    found = src.locate(_sel_key(sel)) if sel is not None else None
-    return (src, found[0], found[1], dst) if found is not None else None
+    found = src.item_at(element)
+    if found is None:
+        sel = selector_for(element, _owned(screen, app_package), screen.platform)
+        found = src.locate(_sel_key(sel)) if sel is not None else None
+    if found is None or (found[0].collection and found[1] is None):
+        return None
+    return src, found[0], found[1], dst
 
 
 def _defect_taps(result: CrawlResult, app_package: str, by_fp: Dict[str, PageDef]) -> Dict[Tuple[str, str], str]:
@@ -1068,7 +1326,7 @@ def _navigation_scenarios(pages: List[PageDef], skipped: List[Scenario], launch:
     for el in entry.elements:
         if not any(id(s) in shown for s in el.sources):
             continue
-        for index, target in _taps_to_pages(el):
+        for index, target in _taps_to_pages(el, entry.fingerprint):
             dst = next(p for p in pages if p.name == target)
             what = el.label or el.key if index is None else f"item {index + 1} of {el.label or el.key}"
             sc = Scenario(
@@ -1089,14 +1347,16 @@ def _navigation_scenarios(pages: List[PageDef], skipped: List[Scenario], launch:
     return out
 
 
-def _taps_to_pages(el: ElementDef) -> List[Tuple[Optional[int], str]]:
+def _taps_to_pages(el: ElementDef, state: str) -> List[Tuple[Optional[int], str]]:
     """The taps on ``el`` that open another page, as (item index — None for no collection —, page):
-    a list's first item that opened each page."""
+    a list's first item that opened each page, tapped on the page's ``state`` the test starts on
+    (item 2 of Stocks' list is another record on Watchlist)."""
     if not el.collection:
         return [(None, el.navigates_to)] if el.navigates_to else []
     first: Dict[str, int] = {}
     for index, target in sorted(el.targets.items()):
-        first.setdefault(target, index)
+        if el.target_states.get(index) == state:
+            first.setdefault(target, index)
     return [(index, target) for target, index in first.items()]
 
 
@@ -1118,11 +1378,17 @@ def _unprovable(page: PageDef, entry: PageDef) -> str:
     )
 
 
-def _unbuilt(missing: str, unproven: Optional[PageDef], entry: PageDef) -> str:
+def _unbuilt(missing: str, unproven: Optional[PageDef], entry: PageDef, unsure: str = "") -> str:
     """Why a flow case was not built: a page it must check has no identity (``unproven``), a
-    control it acts on has no locator (``missing``), or nothing it reaches can be checked."""
+    control it acts on has no locator (``missing``), it taps an item of a list (``unsure``) and the
+    crawl's record does not say which, or nothing it reaches can be checked."""
     if unproven is not None:
         return _unprovable(unproven, entry)
+    if unsure:
+        return (
+            f"It taps an item of the '{unsure}' list, but the crawl's record of that tap does not say which "
+            "item it was, so the test cannot tap the same one."
+        )
     if missing:
         return (
             f"'{missing}' has no stable locator on any screen the crawl mapped, so the steps after it "
@@ -1191,7 +1457,7 @@ def _flow_scenarios(
         proven: Optional[PageDef] = entry  # the page a check proved on screen since the last move
         calls: List[Call] = []
         ok, asserted = True, False
-        missing, unproven = "", None
+        missing, unproven, unsure = "", None, ""
         for step in case.steps:
             if step.action is ActionType.LAUNCH:
                 current, history, proven = entry, [], entry
@@ -1218,9 +1484,11 @@ def _flow_scenarios(
             found = page.locate(_sel_key(step.selector))
             assert found is not None  # every candidate page locates it
             el, index = found
-            if el.collection and step.action is ActionType.TYPE:
-                ok, missing = False, step.selector.description or step.selector.value
-                break  # a field inside a list's row: no page method types into one item
+            index = _item_index(page, el, index, step)
+            missing, unsure = _no_item_call(el, index, step)
+            if missing or unsure:
+                ok = False
+                break
             if step.action in (ActionType.TAP, ActionType.TYPE):
                 acted = page
             if step.action is ActionType.TAP:
@@ -1247,7 +1515,7 @@ def _flow_scenarios(
             unproven = current  # its one check was data (no locator): what could prove the page
         if not ok or not asserted:
             if skipped is not None:
-                reason = _unbuilt(missing, unproven, entry)
+                reason = _unbuilt(missing, unproven, entry, unsure)
                 group = (unproven or current).name
                 skipped.append(
                     Scenario(snake(case.name) or "scenario", _sentence(case.description or case.name), [], group)
@@ -1255,16 +1523,54 @@ def _flow_scenarios(
                 skipped[-1].skip = reason
             continue
         calls = _still_here(_checks_once(_through_last_check(calls)), by_name)
+        name, description = _named_for_page(
+            snake(case.name) or "scenario", _sentence(case.description or case.name), last_asserted or current
+        )
         out.append(
             Scenario(
-                name=snake(case.name) or "scenario",
-                description=_sentence(case.description or case.name),
+                name=name,
+                description=description,
                 calls=calls,
                 group=(last_asserted or current).name,
                 arrival=case.name.startswith(_ARRIVAL_CASES),
             )
         )
     return out
+
+
+_STATE_CASE = "_screen_shows_expected_controls"  # to_codegen's per-screen case: "<title>_screen_shows_..."
+
+
+def _named_for_page(name: str, description: str, page: PageDef) -> Tuple[str, str]:
+    """A screen's state case named after the page it checks — ``asset_screen_shows_expected_controls``
+    on the Asset page, not after the record the crawl saw it show (``aapl_...``, the IR's name from
+    the screen's heading). A page with no title of its own ("Screen 3") keeps the IR's name."""
+    slug = _slug(page.title)
+    if not name.endswith(_STATE_CASE) or re.fullmatch(r"Screen \d+", page.title) or not slug:
+        return name, description
+    if name == f"{slug}{_STATE_CASE}":
+        return name, description
+    return f"{slug}{_STATE_CASE}", _sentence(f"The {slug.replace('_', ' ')} screen shows its expected controls")
+
+
+def _item_index(page: PageDef, el: ElementDef, index: Optional[int], step: Step) -> Optional[int]:
+    """The item of collection ``el`` a step acts on: the row of the element the crawl tapped
+    (``Step.element``), whatever else its locator finds — else ``index``, what its locator says."""
+    item = page.item_at(step.element) if el.collection else None
+    return item[1] if item is not None and item[0] is el else index
+
+
+def _no_item_call(el: ElementDef, index: Optional[int], step: Step) -> Tuple[str, str]:
+    """Why a step on a list's item makes no page call, as (``missing``, ``unsure``) for
+    :func:`_unbuilt`: a field inside a row (no page method types into one item), or a tap the
+    crawl's record does not say the item of. ("", "") when it does make one."""
+    if not el.collection:
+        return "", ""
+    if step.action is ActionType.TYPE:
+        return (step.selector.description or step.selector.value) if step.selector else el.key, ""
+    if step.action is ActionType.TAP and index is None:
+        return "", el.label or el.key
+    return "", ""
 
 
 def _on_proven_page(page: PageDef, proven: Optional[PageDef], call: Call) -> Optional[List[Call]]:

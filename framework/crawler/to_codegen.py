@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence
 
 from framework.codegen.ir import (
     ActionType,
@@ -518,6 +518,26 @@ _BACK_WORDS = {"nav", "navigation", "toolbar", "header", "appbar", "go", "btn", 
 _BACK_LABELS = {"back", "navigate up", "collapse"}
 # A control that leaves the screen or opens a menu over it: it says nothing about the screen.
 _LEAVES_SCREEN = re.compile(r"(back|close|cancel|dismiss|navigate up|(open|show|toggle)\b.*\bmenu|menu)\b", re.I)
+# Controls a user sets a value on — a slider, a carousel's pager (Flutter draws a PageView's position as
+# a SeekBar), a picker wheel: their label is the value they are set to.
+_ADJUSTABLE_CLASSES = {"SeekBar", "Slider", "PageIndicator", "PickerWheel", "RatingBar"}
+_POSITION = re.compile(r"\b\d+ of \d+\b")
+
+
+def shows_adjusted_value(e: CrawlElement, owned: Sequence[CrawlElement]) -> bool:
+    """Whether ``e``'s label is the value an adjustable control on its screen is set to: the control
+    itself (a carousel's "the Great Wall"), a label quoting that value ("Explore details about The
+    Great Wall.") or stating the position it is at ("wonder 1 of 8."). Swiped once, each reads
+    otherwise: it names no screen, and a check on it proves nothing."""
+    values = [
+        " ".join((o.content_desc or o.text).split()).lower()
+        for o in owned
+        if o.class_name.split(".")[-1].removeprefix("XCUIElementType") in _ADJUSTABLE_CLASSES
+    ]
+    label = " ".join((e.content_desc or e.text).split()).lower()
+    return bool(label) and any(values) and (any(v and v in label for v in values) or bool(_POSITION.search(label)))
+
+
 _BADGE_ID = re.compile(r"(?:^|[._:/-])(?:build|version|env|environment)[._-]?(?:badge|stamp)$", re.I)
 # A build stamp is made of nothing but build facts: an environment, a version, a build number,
 # a commit, its state — ``sandbox · 1.0 · clean``, ``v2.3.1 (45) debug``. A label with any other
@@ -959,11 +979,11 @@ def _screen_title(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> st
     Prefer a title-like static text (a header, not a blurb), then the screen's root
     container id; failing both — a login or other control-only screen has no static
     text — name it after its most salient control (a button/input label), which still
-    describes the screen — on Android one with an id, the app's own name for it (a Flutter
-    carousel's "Explore details about The Great Wall." changes with the page shown; an iOS label
-    is the accessibility label the app set) — but never a way off it ("Open main menu", "back
-    to wonder selection"). ``chrome`` most screens share (:func:`_chrome`) only names a screen
-    with no heading of its own — a shared heading (a wizard's steps) still beats a control."""
+    describes the screen — but never a way off it ("Open main menu", "back to wonder selection"),
+    nor one labelled by the value a carousel shows (:func:`shows_adjusted_value`: "Explore details
+    about The Great Wall." reads otherwise once the carousel moves). ``chrome`` most screens share
+    (:func:`_chrome`) only names a screen with no heading of its own — a shared heading (a wizard's
+    steps) still beats a control."""
     from framework.crawler.classify import classify
 
     title = _title_element(owned, chrome)
@@ -988,7 +1008,7 @@ def _screen_title(owned: List[CrawlElement], chrome: Chrome = frozenset()) -> st
             and own(e)
             and not _is_universal_chrome(e)
             and not _LEAVES_SCREEN.match(label)
-            and (e.resource_id.strip() or not e.package)
+            and not shows_adjusted_value(e, owned)
         ):
             return label
     return ""
@@ -1231,7 +1251,7 @@ def _navigation_cases(result: CrawlResult, app_package: str) -> List[TestCase]:
         )
         steps = [
             Step(ActionType.LAUNCH, description="Open app"),
-            Step(ActionType.TAP, selector=tap, description=f"Tap {tapped}"),
+            Step(ActionType.TAP, selector=tap, description=f"Tap {tapped}", element=element),
             Step(
                 ActionType.ASSERT,
                 selector=landmark,
