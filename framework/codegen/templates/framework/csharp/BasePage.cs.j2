@@ -79,23 +79,39 @@ public abstract class BasePage({{ driver }} driver)
 
     /// <summary>
     /// The element, waiting for it to appear — and, once the screen has had <see cref="ScrollAfter"/> to show
-    /// it, scrolling to reach it below the fold — all within the one <see cref="Timeout"/>.
+    /// it, scrolling to reach it below the fold, then back where it began when it is not there either — all
+    /// within the one <see cref="Timeout"/>.
     /// </summary>
     protected IWebElement Find(string name)
     {
         var started = DateTime.UtcNow;
         var scrolls = 0;
+        var rewound = false;
         try
         {
             return Wait(Timeout).Until(_ =>
             {
                 var found = Locate(name);
-                if (found is null && DateTime.UtcNow - started >= ScrollAfter && scrolls < ScrollTries)
+                if (found is not null || DateTime.UtcNow - started < ScrollAfter)
                 {
-                    ScrollDown(); // not on screen yet — it may be below the fold
+                    return found;
+                }
+                if (scrolls < ScrollTries)
+                {
+                    Scroll("down"); // not on screen yet — it may be below the fold
                     scrolls++;
                 }
-                return found;
+                else if (!rewound)
+                {
+                    // Not below the fold either: scroll back to where the wait began, so an element at
+                    // the top that renders late (a cold start, a feed still loading) is on screen.
+                    for (var i = 0; i < scrolls; i++)
+                    {
+                        Scroll("up");
+                    }
+                    rewound = true;
+                }
+                return null;
             })!;
         }
         catch (WebDriverTimeoutException)
@@ -225,17 +241,17 @@ public abstract class BasePage({{ driver }} driver)
         }
     }
 
-    private void ScrollDown()
+    private void Scroll(string direction)
     {
 {% if multi %}
         if (TargetPlatform.IsIos)
         {
-            Driver.ExecuteScript("mobile: scroll", new Dictionary<string, object> { ["direction"] = "down" });
+            Driver.ExecuteScript("mobile: scroll", new Dictionary<string, object> { ["direction"] = direction });
             return;
         }
 {% endif %}
 {% if ios and not multi %}
-        Driver.ExecuteScript("mobile: scroll", new Dictionary<string, object> { ["direction"] = "down" });
+        Driver.ExecuteScript("mobile: scroll", new Dictionary<string, object> { ["direction"] = direction });
 {% else %}
         var size = Driver.Manage().Window.Size;
         Driver.ExecuteScript(
@@ -246,7 +262,7 @@ public abstract class BasePage({{ driver }} driver)
                 ["top"] = (int)(size.Height * 0.2),
                 ["width"] = (int)(size.Width * 0.8),
                 ["height"] = (int)(size.Height * 0.6),
-                ["direction"] = "down",
+                ["direction"] = direction,
                 ["percent"] = 0.8,
             });
 {% endif %}

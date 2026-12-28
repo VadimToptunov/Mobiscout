@@ -28,7 +28,7 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined
 from framework.codegen.emitters._js_common import js_str, selector_array
 from framework.codegen.emitters._naming import camel, pascal
 from framework.codegen.framework_java import platform_context
-from framework.codegen.framework_model import Call, FrameworkModel, PageDef, Scenario, repeated
+from framework.codegen.framework_model import Call, FrameworkModel, PageDef, Scenario, doc_label, repeated
 from framework.codegen.launch_args import intent_extras
 
 _TEMPLATES = os.path.join(os.path.dirname(__file__), "templates", "framework", "js")
@@ -110,7 +110,7 @@ def _methods(fm: FrameworkModel, page: PageDef) -> List[dict]:
     for e in page.elements:
         base = {
             "key": e.key,
-            "label": e.label or e.key.replace("_", " "),
+            "label": doc_label(e),
             "pascal": pascal(e.key),
             "camel": camel(e.key),
         }
@@ -137,7 +137,7 @@ def _methods(fm: FrameworkModel, page: PageDef) -> List[dict]:
             {
                 "kind": kind,
                 "key": key,
-                "label": e.label or key.replace("_", " "),
+                "label": doc_label(e),
                 "pascal": pascal(key),
                 "camel": camel(key),
             }

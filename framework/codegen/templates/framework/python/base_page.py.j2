@@ -93,16 +93,25 @@ class BasePage:
 
     def _find(self, name):
         """The element, waiting for it to appear — and, once the screen has had SCROLL_AFTER to
-        show it, scrolling to reach it below the fold — all within the one TIMEOUT."""
-        started, scrolls = time.monotonic(), 0
+        show it, scrolling to reach it below the fold, then back where it began when it is not there
+        either — all within the one TIMEOUT."""
+        started, scrolls, rewound = time.monotonic(), 0, False
 
         def located(_driver):
-            nonlocal scrolls
+            nonlocal scrolls, rewound
             found = self._locate(name)
-            if found is None and scrolls < self.SCROLL_TRIES and time.monotonic() - started >= self.SCROLL_AFTER:
-                self._scroll_down()  # not on screen yet — it may be below the fold
+            if found is not None or time.monotonic() - started < self.SCROLL_AFTER:
+                return found or False
+            if scrolls < self.SCROLL_TRIES:
+                self._scroll("down")  # not on screen yet — it may be below the fold
                 scrolls += 1
-            return found or False
+            elif not rewound:
+                # Not below the fold either: scroll back to where the wait began, so an element at
+                # the top that renders late (a cold start, a feed still loading) is on screen.
+                for _ in range(scrolls):
+                    self._scroll("up")
+                rewound = True
+            return False
 
         try:
             return WebDriverWait(self.driver, self.TIMEOUT, poll_frequency=self.POLL).until(located)
@@ -210,14 +219,14 @@ class BasePage:
         except Exception:
             pass
 
-    def _scroll_down(self):
+    def _scroll(self, direction):
 {% if multi %}
         if PLATFORM == "ios":
-            self.driver.execute_script("mobile: scroll", {"direction": "down"})
+            self.driver.execute_script("mobile: scroll", {"direction": direction})
             return
 {% endif %}
 {% if platform == "ios" and not multi %}
-        self.driver.execute_script("mobile: scroll", {"direction": "down"})
+        self.driver.execute_script("mobile: scroll", {"direction": direction})
 {% else %}
         size = self.driver.get_window_size()
         self.driver.execute_script(
@@ -227,7 +236,7 @@ class BasePage:
                 "top": int(size["height"] * 0.2),
                 "width": int(size["width"] * 0.8),
                 "height": int(size["height"] * 0.6),
-                "direction": "down",
+                "direction": direction,
                 "percent": 0.8,
             },
         )

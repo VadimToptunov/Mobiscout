@@ -56,18 +56,27 @@ abstract class BasePage(protected val driver: AppiumDriver) {
 
     /**
      * The element, waiting for it to appear — and, once the screen has had SCROLL_AFTER to show it,
-     * scrolling to reach it below the fold — all within the one TIMEOUT.
+     * scrolling to reach it below the fold, then back where it began when it is not there either — all
+     * within the one TIMEOUT.
      */
     protected fun find(name: String): WebElement {
         val started = System.nanoTime()
         var scrolls = 0
+        var rewound = false
         try {
             return WebDriverWait(driver, TIMEOUT, POLL).until {
                 val found = locate(name)
                 val waited = System.nanoTime() - started >= SCROLL_AFTER.toNanos()
-                if (found == null && waited && scrolls < SCROLL_TRIES) {
-                    scrollDown() // not on screen yet — it may be below the fold
-                    scrolls++
+                if (found == null && waited) {
+                    if (scrolls < SCROLL_TRIES) {
+                        scroll("down") // not on screen yet — it may be below the fold
+                        scrolls++
+                    } else if (!rewound) {
+                        // Not below the fold either: scroll back to where the wait began, so an element
+                        // at the top that renders late (a cold start, a feed still loading) is on screen.
+                        repeat(scrolls) { scroll("up") }
+                        rewound = true
+                    }
                 }
                 found
             }
@@ -166,15 +175,15 @@ abstract class BasePage(protected val driver: AppiumDriver) {
         }
     }
 
-    private fun scrollDown() {
+    private fun scroll(direction: String) {
 {% if multi %}
         if (Platform.IOS) {
-            driver.executeScript("mobile: scroll", mapOf("direction" to "down"))
+            driver.executeScript("mobile: scroll", mapOf("direction" to direction))
             return
         }
 {% endif %}
 {% if ios and not multi %}
-        driver.executeScript("mobile: scroll", mapOf("direction" to "down"))
+        driver.executeScript("mobile: scroll", mapOf("direction" to direction))
 {% else %}
         val size = driver.manage().window().size
         driver.executeScript(
@@ -184,7 +193,7 @@ abstract class BasePage(protected val driver: AppiumDriver) {
                 "top" to (size.height * 0.2).toInt(),
                 "width" to (size.width * 0.8).toInt(),
                 "height" to (size.height * 0.6).toInt(),
-                "direction" to "down",
+                "direction" to direction,
                 "percent" to 0.8,
             ),
         )

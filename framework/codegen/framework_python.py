@@ -25,7 +25,7 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from framework.codegen.emitters._naming import snake
 from framework.codegen.emitters._python_common import locator_chain, py_str
-from framework.codegen.framework_model import Call, FrameworkModel, PageDef, Scenario, repeated
+from framework.codegen.framework_model import Call, FrameworkModel, PageDef, Scenario, doc_label, repeated
 from framework.codegen.launch_args import intent_extras
 
 _TEMPLATES = os.path.join(os.path.dirname(__file__), "templates", "framework", "python")
@@ -93,7 +93,7 @@ def _methods(fm: FrameworkModel, page: PageDef) -> List[dict]:
     used_enters = {c.element for s in fm.scenarios for c in s.calls if c.page == page.name and c.op == "enter"}
     methods: List[dict] = []
     for e in page.elements:
-        label = e.label or e.key.replace("_", " ")
+        label = doc_label(e)
         entered = e.role == "input" or e.key in used_enters
         if entered:
             methods.append({"kind": "enter", "key": e.key, "label": label})
@@ -113,7 +113,7 @@ def _methods(fm: FrameworkModel, page: PageDef) -> List[dict]:
         if e.collection:  # a list: how many items, one by index, one by the text it shows
             methods.append({"kind": "items", "key": e.key, "label": label})
     for kind, key in sorted(page.queries):
-        label = page.element(key).label or key.replace("_", " ")
+        label = doc_label(page.element(key))
         methods.append({"kind": kind, "key": key, "label": label})
     return methods
 

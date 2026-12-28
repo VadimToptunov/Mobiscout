@@ -77,7 +77,10 @@ class PythonPytestEmitter(Emitter):
         template = self.env.get_template("test_file.py.j2")
         # Route B (integration-driver finders) vs Route A (native semantics) need
         # different guidance, and both carry toolkit == "flutter" — see the caveat block.
-        content = template.render(model=model, test_data=test_data, flutter_route_b=uses_flutter_finders(model))
+        scrolls_to = any(step.action.value == "scroll_to" for case in model.cases for step in case.steps)
+        content = template.render(
+            model=model, test_data=test_data, flutter_route_b=uses_flutter_finders(model), scrolls_to=scrolls_to
+        )
         return {f"test_{snake(model.name)}.py": content}
 
 

@@ -132,7 +132,7 @@ def test_plumbing_lives_only_in_the_base_page(platform):
     for path, source in files.items():
         if path.startswith("pages/") and path.endswith("_page.py") and path != "pages/base_page.py":
             assert "(BasePage)" in source, path
-            for plumbing in ("WebDriverWait", "find_element", "def _find", "def _scroll_down"):
+            for plumbing in ("WebDriverWait", "find_element", "def _find", "def _scroll("):
                 assert plumbing not in source, f"{plumbing!r} duplicated in {path}"
     assert "def _find" in files["pages/base_page.py"]
 

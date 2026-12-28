@@ -116,6 +116,10 @@ class ElementDef:
     # True for an empty state's content (:func:`_in_empty_state`: a "Welcome" panel, "No saved
     # updates"): gone once the account holds data, so no check rests on it. Never rendered.
     transient: bool = field(default=False, repr=False, compare=False)
+    # The screen states (fingerprints) the crawl recorded a tap on it landing on — another page's,
+    # or another state of its own page (a segment picked): which states a test that taps it reaches,
+    # for the coverage report. Never rendered.
+    enters: Set[str] = field(default_factory=set, repr=False, compare=False)
 
 
 @dataclass
@@ -960,11 +964,12 @@ def readable_label(el: ElementDef) -> str:
     """How prose — a Gherkin step, a scenario's title — names an element: by what it shows, and
     an element the crawl knew only by its id (``home.notificationsBell``, ``searchTextField``) or a
     list named by its id (``markets.asset``) by the words in that id (``id_words``) — the id itself
-    stays in the page object, where its locator is. A field is never named by the value it held
-    ("2000"), but by its id."""
+    stays in the page object, where its locator is. Nothing is named by a value it shows — a field
+    by what it held ("2000"), a text by the data it reads ("0 episodes • 0 minutes left", false as
+    soon as the data changes) — but by its id ("info bar")."""
     ids = [s.resource_id.strip() for s in el.sources if s.resource_id.strip()]
     label = el.label.strip()
-    if ids and el.role == "input" and _looks_like_data(label):
+    if ids and (_looks_like_data(label) if el.role == "input" else _data_text(label)):
         label = ids[0]
     # An iOS element's name echoes its label when the app gave it no identifier: "Home" is no id.
     shown = {t.strip() for s in el.sources for t in (s.text, s.content_desc)}
@@ -974,6 +979,16 @@ def readable_label(el: ElementDef) -> str:
     return words if not el.collection or words.endswith("list") else f"{words} list"
 
 
+def doc_label(el: ElementDef) -> str:
+    """How a page object's docs name an element ("Whether ... is shown"): by its crawl label, but
+    never by a value it shows ("0 episodes • 0 minutes left") — that one by the words of its id
+    (:func:`readable_label`: "info bar")."""
+    label = el.label.strip()
+    if label and _data_text(label) and any(s.resource_id.strip() for s in el.sources):
+        return readable_label(el)
+    return label or el.key.replace("_", " ")
+
+
 def _in_tab_bar(e: CrawlElement, owned: Sequence[CrawlElement]) -> bool:
     """Whether ``e`` is an item of the app's tab bar — a control inside an iOS ``TabBar``, or
     tagged by one — not the icon inside it."""
@@ -981,6 +996,48 @@ def _in_tab_bar(e: CrawlElement, owned: Sequence[CrawlElement]) -> bool:
         bool(_TAB_BAR_ID.search(e.resource_id))
         or any(o.class_name.removeprefix("XCUIElementType") == "TabBar" and _contains(o, e) for o in owned)
     )
+
+
+def _in_bottom_bar(e: CrawlElement, owned: Sequence[CrawlElement]) -> bool:
+    """Whether ``e`` is an item of a bottom navigation bar nothing names as one (a Compose
+    ``NavigationBar``, whose items carry no id): a labelled control along the bottom fifth of the
+    screen with labels in at least two other columns beside it — a row of three or more, as no lone
+    "Next" or "Save" button is, nor a keypad's keys, whose labels are digits. The control's label
+    may be its own or a text inside it; a neighbour need not be clickable: the selected tab often
+    is not."""
+
+    def labelled(o: CrawlElement) -> bool:
+        label = (o.content_desc or o.text).strip()
+        return bool(label) and not _data_text(label)
+
+    if not e.clickable or not (labelled(e) or any(labelled(o) and _contains(e, o) for o in owned)):
+        return False
+    x1, y1, x2, y2 = e.bounds
+    top = min((o.bounds[1] for o in owned), default=0)
+    bottom = max((o.bounds[3] for o in owned), default=0)
+    if x2 <= x1 or y2 <= y1 or e.center[1] < top + 0.8 * (bottom - top):
+        return False
+    beside = sorted(
+        o.center[0]
+        for o in owned
+        if labelled(o) and y1 <= o.center[1] <= y2 and (o.bounds[2] <= x1 or o.bounds[0] >= x2)
+    )
+    columns: List[int] = []  # an icon and its caption are one column: centres half a control apart are two
+    for x in beside:
+        if not columns or x - columns[-1] >= (x2 - x1) / 2:
+            columns.append(x)
+    return len(columns) >= 2
+
+
+def _tab_name(el: ElementDef) -> str:
+    """What a tab shows ("card"), however its locator finds it on each page (``Card`` by its
+    accessibility id on Markets, by name and type beside a "Card" quick action on Home): its
+    label, else the last part of its id (``tabBar.home`` -> "home"), else the text its locator
+    finds it by (a Compose item's caption)."""
+    shown = (t.strip() for s in el.sources for t in (s.content_desc, s.text) if t.strip() and not _data_text(t))
+    ids = (s.resource_id.strip() for s in el.sources if s.resource_id.strip())
+    name = next(shown, "") or re.split(r"[./:]", next(ids, ""))[-1] or el.label or el.selector.value
+    return name.strip().lower()
 
 
 # A count inside a label: "On My iPhone 404 unread Expanded", "Today 14 unread" — not a position ("Tab 1 of 4").
@@ -1252,7 +1309,7 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
                         label=label,
                         assertable=checks,
                         sources=[e],
-                        tab=_in_tab_bar(e, owned),
+                        tab=_in_tab_bar(e, owned) or _in_bottom_bar(e, owned),
                         transient=_in_empty_state(e, owned, screen.elements),
                     )
                 )
@@ -1262,6 +1319,9 @@ def _build_pages(result: CrawlResult, app_package: str) -> Tuple[List[PageDef], 
                     aliases.setdefault(_sel_key(crawled), (key, None))
         if not elements:
             continue
+        if all(el.transient for el in elements if el.assertable):
+            for el in elements:  # nothing to check outside it: that "empty state" is the screen itself
+                el.transient = False
         head = group[0]
         owned = _owned(result.screens[head], app_package)
         stem, title, _name, _page = names[head]
@@ -1373,16 +1433,22 @@ def _identity_selector(sel: Selector, elsewhere: Set[str]) -> Selector:
     return replace(sel, fallbacks=kept)
 
 
-# An id naming an empty state — what a screen shows while it holds no data (``welcomeContainer``,
-# ``bookmarks:empty``, ``emptyView``, ``no_results``).
-_EMPTY_STATE_ID = re.compile(
-    r"(?:^|[._:/-])(?:empty|welcome|placeholder|zero[._-]?state|no[._-]?(?:results?|items?|data|content))", re.I
-)
+# The name of an empty state — what a screen shows while it holds no data (``welcomeContainer``,
+# ``bookmarks:empty``, ``emptyView``, ``no_results``), read as words of the id's own last part
+# (:func:`_empty_state`): the ``welcome.`` of ``welcome.signIn`` names its screen, not a state of it.
+_EMPTY_STATE_NAME = re.compile(r"(?:^|_)(?:empty|welcome|zero_state|no_(?:results?|items?|data|content))(?:_|$)")
+
+
+def _empty_state(o: CrawlElement) -> bool:
+    """Whether ``o`` is an empty state's container by its id (``_EMPTY_STATE_NAME``) — never a
+    control, whose id names what it does (``emptyCart``, ``empty_trash``)."""
+    name = re.split(r"[./:]", o.resource_id.strip())[-1]
+    return bool(name) and not o.clickable and bool(_EMPTY_STATE_NAME.search(snake(name)))
 
 
 def _in_empty_state(e: CrawlElement, owned: Sequence[CrawlElement], elements: Sequence[CrawlElement]) -> bool:
-    """Whether ``e`` is an empty state's (see ``_EMPTY_STATE_ID``) or inside one."""
-    return any(_EMPTY_STATE_ID.search(o.resource_id.strip()) and (o is e or _inside(o, e, elements)) for o in owned)
+    """Whether ``e`` is an empty state's container (:func:`_empty_state`) or inside one."""
+    return any(_empty_state(o) and (o is e or _inside(o, e, elements)) for o in owned)
 
 
 def _defect_edges(result: CrawlResult) -> List[Tuple[str, CrawlElement, str]]:
@@ -1412,7 +1478,12 @@ def _wire_navigation(result: CrawlResult, app_package: str, by_fp: Dict[str, Pag
     collection whose items all opened one page navigates there whichever item is tapped."""
     defect_edges = _defect_edges(result)
     for transition in result.transitions:
-        if getattr(transition, "kind", "tap") != "tap" or tuple(transition) in defect_edges:
+        if getattr(transition, "kind", "tap") != "tap":
+            continue
+        located = _tap_located(result, app_package, by_fp, transition)
+        if located is not None:
+            located[1].enters.add(transition[2])  # a test tapping it reaches that state, defect or not
+        if tuple(transition) in defect_edges:
             continue
         tapped = _tapped(result, app_package, by_fp, transition)
         if tapped is None:
@@ -1428,17 +1499,30 @@ def _wire_navigation(result: CrawlResult, app_package: str, by_fp: Dict[str, Pag
         for el in page.elements:
             if el.collection and len(set(el.targets.values())) == 1:
                 el.navigates_to = next(iter(el.targets.values()))
-    # A tab bar is the app's own navigation: its tab opens one page whichever page shows the bar.
-    # Where the crawl tapped a tab on another page only, ``tap_x()`` still returns the page it opens
-    # — never the page it was tapped on, whose methods a chained call would then run on another screen.
-    opens: Dict[Tuple[str, str], Set[str]] = {}
+    _wire_tabs(pages)
+
+
+def _wire_tabs(pages: List[PageDef]) -> None:
+    """A tab bar is the app's own navigation: its tab opens one page whichever page shows the bar.
+    Where the crawl tapped a tab on other pages only, ``tap_x()`` still returns the page it opened
+    there — never the page it is tapped on, whose methods a chained call would then run on another
+    screen. A tab is the same tab by what it shows (:func:`_tab_name`), whatever locator tells it
+    apart on each page. A tab the crawl never tapped opens the one page titled as the tab
+    ("Home"). With no such page, or several, ``tap_x()`` still returns its own page."""
+    opens: Dict[str, Set[str]] = {}
     for page in pages:
         for el in page.elements:
             if el.tab and el.navigates_to:
-                opens.setdefault(_sel_key(el.selector), set()).add(el.navigates_to)
+                opens.setdefault(_tab_name(el), set()).add(el.navigates_to)
+    titled: Dict[str, Set[str]] = {}
     for page in pages:
+        titled.setdefault(page.title.strip().lower(), set()).add(page.name)
+    for page in pages:
+        names = Counter(_tab_name(el) for el in page.elements if el.tab)
         for el in page.elements:
-            known = opens.get(_sel_key(el.selector), set()) if el.tab and el.navigates_to is None else set()
+            if not el.tab or el.navigates_to is not None or names[_tab_name(el)] > 1:
+                continue  # two tabs of one page named alike are not told apart: no guess
+            known = opens.get(_tab_name(el)) or titled.get(_tab_name(el), set())
             if len(known) == 1 and page.name not in known:
                 el.navigates_to = next(iter(known))
 
@@ -1451,9 +1535,22 @@ def _tapped(
     of it, or is on a list's item the crawl's record does not single out. In a list the tapped
     element itself says which item it was (:meth:`PageDef.item_at`): its locator may find every
     row ("Follow interest") or another row in another state."""
-    from_fp, element, to_fp = transition
-    src, dst = by_fp.get(from_fp), by_fp.get(to_fp)
+    src, dst = by_fp.get(transition[0]), by_fp.get(transition[2])
     if src is None or dst is None or src is dst:
+        return None
+    located = _tap_located(result, app_package, by_fp, transition)
+    return (src, located[1], located[2], dst) if located is not None else None
+
+
+def _tap_located(
+    result: CrawlResult, app_package: str, by_fp: Dict[str, PageDef], transition: Any
+) -> Optional[Tuple[PageDef, ElementDef, Optional[int]]]:
+    """The page a recorded tap happened on and its element the tap's locator finds (and the item's
+    index, in a collection) — wherever the tap led, its own page included. None when it touches no
+    element of the page, or a list's item the crawl's record does not single out."""
+    from_fp, element, _to_fp = transition
+    src = by_fp.get(from_fp)
+    if src is None:
         return None
     screen = result.screens[from_fp]
     found = src.item_at(element)
@@ -1462,7 +1559,7 @@ def _tapped(
         found = src.locate(_sel_key(sel)) if sel is not None else None
     if found is None or (found[0].collection and found[1] is None):
         return None
-    return src, found[0], found[1], dst
+    return src, found[0], found[1]
 
 
 def _defect_taps(result: CrawlResult, app_package: str, by_fp: Dict[str, PageDef]) -> Dict[Tuple[str, str], str]:
