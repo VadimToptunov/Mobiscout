@@ -367,9 +367,16 @@ def _momentary(e: CrawlElement, ios: bool) -> bool:
     label = (e.content_desc or e.text).strip()
     if ios and (e.package == IOS_KEYBOARD or e.class_name in _IOS_HOSTS):
         return True
-    if e.class_name in _BUSY_CLASSES or (not e.clickable and _LOADING.match(label)):
+    if is_busy(e):
         return True
     return bool(_SCROLL_INDICATOR.match(label))
+
+
+def is_busy(e: CrawlElement) -> bool:
+    """Whether an element is a busy indicator (see :data:`_BUSY_CLASSES`): a spinner, or the
+    "Loading…" text a screen shows in its place — there only until the screen has loaded."""
+    label = (e.content_desc or e.text).strip()
+    return e.class_name in _BUSY_CLASSES or (not e.clickable and bool(_LOADING.match(label)))
 
 
 # A screen beneath clipped to the strip the screen over it leaves uncovered (``markets.root`` at

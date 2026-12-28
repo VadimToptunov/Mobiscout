@@ -837,7 +837,8 @@ def test_f4_f7_a_swipe_through_onboarding_kit(tmp_path):
     result = AppCrawler(_FlutterOnboarding(), APP, max_steps=80, max_depth=10).crawl()
     build_kit(result, {"package": APP, "output": str(tmp_path), "targets": ["python_pytest"]})
     pages = sorted(p.name for p in (tmp_path / "python_pytest" / "pages").glob("*_page.py") if p.name != "base_page.py")
-    assert len([p for p in pages if p.startswith("swipe_left_to_continue")]) == 1, pages
+    # One page for the onboarding's three, beside home and its menu — never named by its gesture hint.
+    assert len(pages) == 3 and not [p for p in pages if p.startswith("swipe_left")], pages
     tests = "".join(p.read_text(encoding="utf-8") for p in (tmp_path / "python_pytest" / "tests").glob("test_*.py"))
     assert "tap_enter_the_app" not in tests  # on page 3 only: not on screen when a test starts
     md = (tmp_path / "coverage.md").read_text(encoding="utf-8")

@@ -454,12 +454,14 @@ def test_a_popup_whose_rows_share_ids_with_the_screen_beneath_keeps_apart_from_i
 
     more = _el(desc="More options", clk=True, bounds=(969, 88, 1080, 220), cls="android.widget.ImageView")
     home = [_el("Home", bounds=(44, 113, 209, 195)), more, *row("Queue", 400, False), *row("Inbox", 600, False)]
-    menu = [*row("Refresh", 111, True), *row("Settings", 243, True)]
+    options = _el(bounds=(497, 111, 1069, 375), cls="android.widget.ListView")
+    menu = [options, *row("Refresh", 111, True), *row("Settings", 243, True)]
     result = _result(("home", home), ("menu", menu), edges=[("home", more, "menu")])
     result.screens["menu"].extra_states.append(ExtraState("scroll", list(home)))
     analysis = analyze(result, PKG)
     assert [g.members for g in analysis.groups] == [["home"], ["menu"]]
-    assert screen_names(result, PKG) == {"home": "Home", "menu": "Refresh"}
+    # The pop-up is Home's menu, never its first row (AP-16).
+    assert screen_names(result, PKG) == {"home": "Home", "menu": "Home menu"}
 
 
 def test_a_spinner_dropdown_over_its_spinner_keeps_apart_from_the_form():
@@ -484,6 +486,7 @@ def _ios(cls, name="", label="", value="", bounds=(0, 0, 402, 44), parent=-1):
 def _article_search(results):
     """A timeline search (no root tag): the scope bar's segments, the field, and the results."""
     elements = [
+        _ios("NavigationBar", "Search: test", bounds=(0, 62, 402, 106)),
         _ios("SegmentedControl", "scopeBar", bounds=(32, 64, 370, 96)),
         _ios("Button", "Here", "Here", bounds=(32, 64, 201, 96)),
         _ios("Button", "All Articles", "All Articles", bounds=(201, 64, 370, 96)),
@@ -496,7 +499,7 @@ def _article_search(results):
         ):
             top = 110 + 88 * i
             day = f"{27 - i} Dec 2026"
-            elements.append(_ios("Cell", "", f"{feed}, {title}, {day}", bounds=(0, top, 402, top + 88), parent=4))
+            elements.append(_ios("Cell", "", f"{feed}, {title}, {day}", bounds=(0, top, 402, top + 88), parent=5))
             cell = len(elements) - 1
             elements.append(_ios("StaticText", feed, feed, feed, (72, top + 8, 160, top + 26), parent=cell))
             elements.append(_ios("StaticText", day, day, day, (303, top + 8, 382, top + 26), parent=cell))
@@ -513,5 +516,6 @@ def test_a_search_scoped_both_ways_is_one_page_whatever_its_first_result_reads()
     result = CrawlResult(
         screens={"none": CrawlScreen("none", none, "ios"), "found": CrawlScreen("found", found, "ios")}
     )
-    result.transitions += [Transition("none", none[2], "found"), Transition("found", found[1], "none")]
-    assert screen_names(result, "") == {"none": "scopeBar", "found": "scopeBar (state 2)"}
+    result.transitions += [Transition("none", none[3], "found"), Transition("found", found[2], "none")]
+    # Named by its bar's title, the query its field holds left out (NNW-12), never "scopeBar".
+    assert screen_names(result, "") == {"none": "Search", "found": "Search (state 2)"}

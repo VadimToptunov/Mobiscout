@@ -676,7 +676,9 @@ def test_a_screen_without_a_heading_is_not_named_after_a_way_off_it():
     ]
     _, _, fm = _built([home, menu], taps=[(0, 1, 1)])
     names = {p.name for p in fm.pages}
-    assert names == {"Screen1", "Screen2"}, names  # nothing on either names it
+    # Nothing on either names it — the menu is named by what opened it ("Open main menu"), never
+    # the screen holding that way off it (WND-5).
+    assert names == {"Screen1", "MainMenu"}, names
     assert all(e.key != "generated" for p in fm.pages for e in p.elements)
 
 
