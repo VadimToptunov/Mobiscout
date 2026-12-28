@@ -77,13 +77,16 @@ class ColdStartPhone(Phone):
         return super().page_source()
 
 
+# Now in Android's cold-start loader.
+_LOADER = (
+    f'<node class="android.view.View" resource-id="loadingWheel" text="" content-desc="Loading for you…" '
+    f'package="{APP}" clickable="false" bounds="[480,286][601,407]"/>'
+)
+
+
 def _loader_page(app: App, screen: str) -> str:
     """``screen`` with Now in Android's cold-start loader over it."""
-    loader = (
-        f'<node class="android.view.View" resource-id="loadingWheel" text="" content-desc="Loading for you…" '
-        f'package="{APP}" clickable="false" bounds="[480,286][601,407]"/>'
-    )
-    return app.page(screen).replace("</node></hierarchy>", loader + "</node></hierarchy>")
+    return app.page(screen).replace("</node></hierarchy>", _LOADER + "</node></hierarchy>")
 
 
 # -- NIA-10 / AP-21 / Wonderous: the start screen is read once the app is ready -----------------
@@ -95,7 +98,9 @@ def test_the_start_screen_is_read_after_the_cold_start_loader_is_gone():
     result = _crawl_app(phone)
     entry = next(iter(result.screens))
     assert entry == PODS.fp("home")
-    assert parse_screen(_loader_page(PODS, "home")).fingerprint not in result.screens
+    # The loader keys as Home (a busy indicator is no part of a fingerprint), so what was recorded
+    # for Home is told apart by what it holds: the screen read once the loader was gone.
+    assert not any(e.resource_id.endswith("loadingWheel") for e in result.screens[entry].elements)
 
 
 def test_empty_reads_after_a_cold_launch_are_waited_out_by_time_not_by_a_count():
@@ -695,9 +700,11 @@ def test_a_cold_launch_that_was_still_loading_does_not_give_the_start_screen_up(
     """Home has no tab to get back by (LINKS: its tab is not clickable while selected, and its
     links open other tabs), so each return to it is a cold launch. One that still showed the
     loader when the wait ran out is no sign the app opens elsewhere: the next return launches
-    again, and Home's links are all walked. (The 3rd launch is the first return from a link.)"""
+    again, and Home's links are all walked. (The 3rd launch is the first return from a link.)
+    The slow launch shows the app's window with only the loader in it: Home with the loader over it
+    keys as Home (a busy indicator is no part of a fingerprint), so it is no miss to begin with."""
     monkeypatch.setattr(AppCrawler, "_READY_SECONDS", 0.0)
-    phone = OneSlowLaunchPhone(LINKS, boot=[_loader_page(LINKS, "home")] * 20, slow=3)
+    phone = OneSlowLaunchPhone(LINKS, boot=[_hierarchy(_LOADER)] * 20, slow=3)
     result = _crawl_app(phone)
     assert phone.relaunches >= 4, phone.log  # the slow one is followed by another
     assert {("home", "home.toMarkets"), ("home", "home.toCard")} <= set(phone.taps())
