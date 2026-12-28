@@ -116,6 +116,10 @@ def _build_client_config(server: str) -> Any:
 class AndroidAppiumDriver:
     """Owns an Appium UiAutomator2 session end to end (CrawlerDriver protocol)."""
 
+    # Seconds after a tap within which another app it opened (a browser for a link) is in front:
+    # the crawler looks at the foreground again then, so a hand-off is not taken for a transition.
+    handoff_wait = 1.5
+
     def __init__(
         self,
         app_package: str,

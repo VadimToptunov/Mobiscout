@@ -32,7 +32,8 @@ class _DeadDevice(CrashyDriver):
 @pytest.mark.parametrize(
     "driver, kwargs, reason",
     [
-        (CrashyDriver, {"max_steps": 40}, "explored"),
+        # Terms hands off to the browser: the ledger says so (NIA-12), so not plain "explored".
+        (CrashyDriver, {"max_steps": 40}, "explored_with_gaps"),
         (CrashyDriver, {"max_steps": 1}, "step_budget"),
         (CrashyDriver, {"max_steps": 40, "max_seconds": 1e-9}, "time_budget"),
         (CrashyDriver, {"max_steps": 40, "max_novelty_gap": 1}, "novelty_plateau"),
@@ -139,7 +140,7 @@ def _run(tmp_path, **config):
 def test_the_summary_points_at_the_readme_the_first_test_and_each_defects_test(tmp_path):
     summary = _run(tmp_path)
 
-    assert summary["stop_reason"] == "explored"
+    assert summary["stop_reason"] == "explored_with_gaps"  # Terms hands off to the browser
     readme = tmp_path / "README.md"
     assert summary["readme"] == str(readme.absolute()) and readme.exists()
     assert summary["primary_test"] == str((tmp_path / "python_pytest" / "tests" / "test_shop.py").absolute())
@@ -167,7 +168,9 @@ def test_the_readme_says_what_was_found_and_how_to_run_with_and_without_defects(
     _run(tmp_path, targets=["python_pytest", "java_testng"])
     readme = (tmp_path / "README.md").read_text(encoding="utf-8")
 
-    assert "The crawl explored everything it could reach (2 screens)." in readme
+    # Terms hands off to the browser, which the kit does not test: not "explored everything".
+    assert "The crawl explored what it could reach (2 screens), but not everything" in readme
+    assert "**Terms** on **Shop** opens another app" in readme
     assert "**2** defect(s)" in readme
     assert "Tapping **Refresh** on **Shop** crashes the app" in readme
     assert "[`python_pytest/tests/test_shop.py`](python_pytest/tests/test_shop.py)" in readme

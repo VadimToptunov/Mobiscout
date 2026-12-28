@@ -264,6 +264,8 @@ def test_the_e2e_android_replay_says_its_one_screen_was_unreadable(tmp_path):
 
 
 def test_a_live_crawl_of_an_unreadable_entry_screen_does_not_say_explored():
+    # A canvas the tree does not see into keeps its own diagnosis (not a device error), and the
+    # crawl that could go no further than it says it ended early (AP-21).
     class _Canvas(_CleanApp):
         def page_source(self):
             return _BankApp.SCREENS["statements"]
@@ -271,6 +273,7 @@ def test_a_live_crawl_of_an_unreadable_entry_screen_does_not_say_explored():
     result = AppCrawler(_Canvas(), APP, max_steps=40).crawl()
     assert [g.reason for g in result.not_explored] == ["empty_screen"]
     assert result.stop_reason == "explored_with_gaps"
+    assert "blank" in result.ended_early
 
 
 # ---- coverage: tapped vs only referenced -------------------------------------------------------

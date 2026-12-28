@@ -687,6 +687,11 @@ _LEDGER_TEXT = {
         "A web page inside the app (WebView) needs the Appium driver; Flutter and game screens are not "
         "readable yet. Otherwise it was still loading: crawl again.",
     ),
+    "still_loading": (
+        "{screens}: the app still showed its loading indicator when the crawl's wait for it to start ran "
+        "out, so the crawl started from there: what the app shows once it has loaded may be missing.",
+        "Crawl again when the device is less busy (a cold start on a loaded emulator can take a minute).",
+    ),
     "unreadable_screen": (
         "**{what}**{on} opens a screen the device returned nothing for, so nothing on it or behind it " "was explored.",
         "Crawl again: the device may have stalled (an emulator on a busy host stops answering for a "
@@ -697,6 +702,11 @@ _LEDGER_TEXT = {
         "**{what}**{on} stayed disabled: nothing the crawl tapped or typed there enabled it, so where it "
         "leads was not explored.",
         "Fill in or select what it waits for by hand, or give the crawl that data, then crawl again.",
+    ),
+    "external_app": (
+        "**{what}**{on} opens another app (a browser, a mail app, a share sheet): the crawl went back to the "
+        "app instead of following it, so the kit has no test of what it hands over.",
+        "Check what it opens by hand.",
     ),
     "depth_limit": (
         "**{what}**{on} opens a screen deeper than the crawl's depth limit, which was not explored.",
