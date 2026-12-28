@@ -100,18 +100,54 @@ def _kit_coverage(
     written: List[str],
     framework_targets: set,
     tests_elsewhere: bool,
+    partial: Optional[Dict[str, Any]] = None,
 ) -> Any:
     """The coverage artifact — what the crawl reached vs what the kit's own tests exercise: a
     Page-Object target's tests are the framework model's scenarios (read screen by screen), a
     flat one's the cases; with both kinds, what every target exercises. With the tests written
     elsewhere (a cross-platform kit renders them from the framework model), read off the model
-    they come from."""
+    they come from. ``partial``: per Page-Object target that skips some scenarios, those it runs."""
     from framework.crawler.coverage_report import build_coverage
 
     if tests_elsewhere:
         return build_coverage(result, graph, model, fm)
     flat_targets = [t for t in written if t not in framework_targets]
-    return build_coverage(result, graph, model, fm if framework_targets else None, bool(flat_targets))
+    return build_coverage(
+        result,
+        graph,
+        model,
+        fm if framework_targets else None,
+        bool(flat_targets),
+        partial if framework_targets else None,
+    )
+
+
+def _target_files(
+    out: Path,
+    target: str,
+    result: CrawlResult,
+    model: Any,
+    package: str,
+    pom: bool,
+    errors: Dict[str, str],
+    refused: Dict[str, str],
+) -> Optional[Tuple[Dict[str, str], bool]]:
+    """(the files kit target ``target`` consists of, whether they form a framework project) — or None
+    when it has none: a target that does not render this app by design is noted in ``refused`` (its
+    ``NOT_GENERATED.md`` says why), one whose generation failed in ``errors`` (its
+    ``GENERATION_ERROR.md``). One target's failure must not cost the kit the others."""
+    from framework.codegen.ir import TargetRefused
+    from framework.crawler.page_kit import generation_error_note, refused_note, target_files
+
+    try:
+        return target_files(target, result, model, package, pom)
+    except TargetRefused as exc:
+        refused[target] = str(exc)
+        _write(out / target / "NOT_GENERATED.md", refused_note(target, refused[target]))
+    except Exception as exc:
+        errors[target] = f"{type(exc).__name__}: {exc}"
+        _write(out / target / "GENERATION_ERROR.md", generation_error_note(target, errors[target]))
+    return None
 
 
 def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
@@ -235,10 +271,9 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
     from framework.crawler.kit_readme import tests_per_target
     from framework.crawler.page_kit import (
         FRAMEWORK_ONLY_TARGETS,
-        generation_error_note,
         generation_report,
-        run_by_every_target,
-        target_files,
+        run_by_some_target,
+        run_by_target,
         target_skips,
     )
 
@@ -254,15 +289,14 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
 
     framework_targets: set = set()
     errors: Dict[str, str] = {}
+    refused: Dict[str, str] = {}  # targets that do not render this app by design: not errors
     for target in targets:
         if target not in target_ids:
             continue
-        try:
-            files, is_framework = target_files(target, result, model, package, pom)
-        except Exception as exc:  # one target's failure must not cost the kit the others
-            errors[target] = f"{type(exc).__name__}: {exc}"
-            _write(out / target / "GENERATION_ERROR.md", generation_error_note(target, errors[target]))
+        made = _target_files(out, target, result, model, package, pom, errors, refused)
+        if made is None:
             continue
+        files, is_framework = made
         if not files:
             continue  # a page-object-only target with no testable screen to build from
         for rel, content in files.items():
@@ -274,10 +308,17 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
     # The kit's own model: its cases after the only-new / only-changed filters and the quota.
     fm = _framework_model(result, model, package, pom)
     skips = target_skips(fm, model.toolkit, framework_targets)  # what the Espresso kit alone skips
-    _write(out / "generation-report.md", generation_report(fm, errors, skips))
-    # Tested is what every target runs: a scenario the Espresso kit alone skips is not.
+    _write(out / "generation-report.md", generation_report(fm, errors, skips, refused))
+    # Tested is what some target runs; a screen only the tests the Espresso kit skips reach is untested there.
     coverage = _kit_coverage(
-        result, graph, model, run_by_every_target(fm, skips), written, framework_targets, config.get("tests") is False
+        result,
+        graph,
+        model,
+        run_by_some_target(fm, skips, framework_targets),
+        written,
+        framework_targets,
+        config.get("tests") is False,
+        run_by_target(fm, skips),
     )
     coverage.tests = tests_per_target(rendered, sorted(framework_targets), fm, len(model.cases), skips)
     coverage.skipped = len(fm.skipped) if fm is not None and framework_targets else 0
@@ -295,8 +336,8 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
             for target in targets:
                 if target in framework_targets:
                     continue  # a framework kit is already a runnable project (its own build file)
-                if target in errors:
-                    continue  # no tests to run: a shell would point at files that were never written
+                if target not in rendered:
+                    continue  # no tests to run (it failed, or was refused by design): a shell would wrap nothing
                 files = scaffold_files(model, target, server=server)
                 if files:
                     for rel, content in files.items():
@@ -349,6 +390,7 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
         rendered=rendered,
         framework_targets=sorted(framework_targets),
         errors=errors,
+        refused=refused,
         scaffold_readme=scaffold_readme,
         tests_elsewhere=config.get("tests") is False,
         udid=config.get("udid"),
@@ -360,7 +402,10 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "package": package,
         "platform": model.platform.value,
-        "screens": len(result.screens),
+        # As every report counts them: one per logical screen (page); the states the crawl recorded
+        # of them are ``screen_states``.
+        "screens": coverage.screens_total,
+        "screen_states": len(result.screens),
         # As the graph and every report count them: a tap recorded twice is one transition.
         "transitions": len(graph.edges),
         # The crawl's test cases (what the test quota counts); each target's own number of tests,
@@ -388,6 +433,8 @@ def build_kit(result: CrawlResult, config: Dict[str, Any]) -> Dict[str, Any]:
         # targets whose generation failed — see generation-report.md.
         "not_generated": len(fm.skipped) if fm is not None else 0,
         "errors": errors,
+        # Targets the kit does not render for this app by design (see generation-report.md): no error.
+        "refused": refused,
         "output": str(out.absolute()),
         # Present only when the crawl stopped on a device failure. Callers must report a
         # kit built from a truncated map as partial — its screen/case counts are how far

@@ -110,6 +110,15 @@ class InteractionGraph:
     nodes: List[GraphNode] = field(default_factory=list)
     edges: List[GraphEdge] = field(default_factory=list)
     entry: Optional[int] = None
+    # The dead ends the crawl verified (see invariants.check_invariants: no way forward, and Back
+    # seen to fail, with no other way out it did not try), set by build_graph from the crawl's
+    # evidence — what every picture and report of the graph calls a dead end. None for a graph
+    # built without a crawl's evidence, whose dead ends are the screens it has no way on from.
+    verified_dead_ends: Optional[List[int]] = None
+    # The screens the crawl's record leads to from the entry only through a swipe (a pager's page
+    # turn, a scroll that opened a screen), which the graph's taps do not: the crawl recorded the
+    # way there, though no tap path reaches them.
+    swipe_reached: Set[int] = field(default_factory=set)
     # Adjacency is derived from ``edges`` (immutable once the graph is built) and
     # read by nearly every analysis (dead_ends, cycles, shortest paths, edge
     # coverage, depth, metrics, invariants), so it is built once and cached rather
@@ -140,6 +149,21 @@ class InteractionGraph:
         """Reachable screens with no outgoing transition (a tester may be stuck)."""
         outs = {e.src for e in self.edges}
         return [n.id for n in self.nodes if n.id not in outs and n.depth >= 0]
+
+    def reported_dead_ends(self) -> List[int]:
+        """The dead ends every report names: those the crawl verified (``verified_dead_ends``), else
+        the screens with no way on (:meth:`dead_ends`)."""
+        return self.dead_ends() if self.verified_dead_ends is None else list(self.verified_dead_ends)
+
+    def page_count(self) -> int:
+        """How many logical screens (pages) the graph's nodes are states of — a node with no page is
+        its own."""
+        return len({n.page or f"#{n.id}" for n in self.nodes})
+
+    def no_recorded_path(self) -> List[int]:
+        """The screens with no path from the entry in the crawl's record: no tap path
+        (:meth:`unreachable`), and no swipe either (``swipe_reached``)."""
+        return [n for n in self.unreachable() if n not in self.swipe_reached]
 
     def hubs(self, k: int = 3) -> List[Tuple[int, int]]:
         """Screens with the highest total degree (in+out) — navigation hubs."""
@@ -265,9 +289,11 @@ class InteractionGraph:
             "screens": len(self.nodes),
             "transitions": len(self.edges),
             "max_depth": max(depths) if depths else 0,
-            "unreachable": len(self.unreachable()),
-            "dead_ends": len(self.dead_ends()),
+            "unreachable": len(self.no_recorded_path()),
+            "reached_by_swipe": len(self.swipe_reached),
+            "dead_ends": len(self.reported_dead_ends()),
             "cycles": len(self.cycles()),
+            "pages": self.page_count(),
         }
 
     def to_dict(self) -> Dict:
@@ -277,10 +303,19 @@ class InteractionGraph:
             "metrics": self.metrics(),
             "nodes": [n.to_dict() for n in self.nodes],
             "edges": [e.to_dict() for e in self.edges],
-            "dead_ends": self.dead_ends(),
-            "unreachable": self.unreachable(),
+            "dead_ends": self.reported_dead_ends(),
+            "unreachable": self.no_recorded_path(),
+            "reached_by_swipe": sorted(self.swipe_reached),
             "hubs": self.hubs(),
         }
+
+
+def screens_text(graph: InteractionGraph) -> str:
+    """How many screens the graph holds, as every report counts them: one per page (logical screen),
+    with the states the crawl recorded of them when there are more ("10 screen(s) (11 recorded
+    states)")."""
+    pages, states = graph.page_count(), len(graph.nodes)
+    return f"{pages} screen(s)" + (f" ({states} recorded states)" if states != pages else "")
 
 
 # Keyword → edge-case screen kind, harvested from the former flow.flow_discovery.
@@ -454,24 +489,37 @@ def build_graph(result: CrawlResult, app_package: str = "") -> InteractionGraph:
         sel = selector_for(element, _owned(from_screen, app_package), from_screen.platform)
         locator = f"{sel.strategy.value}={sel.value}" if sel else ""
         etype = classify(element)[0]
-        key = (src, dst, element.label, etype)
+        label = _edge_label(element, from_screen, app_package)
+        key = (src, dst, label, etype)
         if key in seen:
             continue
         seen.add(key)
-        edges.append(
-            GraphEdge(
-                src=src,
-                dst=dst,
-                action="tap",
-                label=element.label or element.class_name,
-                element_type=etype,
-                locator=locator,
-            )
-        )
+        edges.append(GraphEdge(src=src, dst=dst, action="tap", label=label, element_type=etype, locator=locator))
 
     graph = InteractionGraph(nodes=nodes, edges=edges, entry=id_of[fps[0]] if fps else None)
     _annotate_depth(graph)
+    from framework.crawler.coverage_report import _by_swipe  # lazy: coverage_report <- graph
+
+    graph.swipe_reached = {id_of[fp] for fp in _by_swipe(result) if fp in id_of}
+    # The crawl's evidence says which dead ends are real, as invariants.md reports them.
+    from framework.crawler.invariants import check_invariants, way_out_evidence  # lazy: invariants <- graph
+
+    found = check_invariants(graph, **way_out_evidence(result))
+    graph.verified_dead_ends = [n for v in found if v.name == "dead_ends" for n in v.screens]
     return graph
+
+
+def _edge_label(element: CrawlElement, screen: CrawlScreen, app_package: str) -> str:
+    """How the graph names a tapped control: as its page object does on iOS — its accessibility label
+    or identifier, never its XCUI value (the selected tab's "1", the bell's badge "3") —, else its
+    crawl label."""
+    if screen.platform == "ios":
+        from framework.codegen.framework_model import _label  # lazy: framework_model <- to_codegen
+
+        name = _label(element, "ios", _owned(screen, app_package))
+        if name:
+            return name
+    return element.label or element.class_name
 
 
 # The types of a control that changes something in place when tapped.
@@ -604,7 +652,7 @@ def multi_step_cases(
             from_fp, to_fp = fp_of[edge.src], fp_of[edge.dst]
             candidates = by_pair.get((from_fp, to_fp), [])
             element: Optional[CrawlElement] = next(
-                (e for e in candidates if (e.label or e.class_name) == edge.label),
+                (e for e in candidates if _edge_label(e, result.screens[from_fp], app_package) == edge.label),
                 candidates[0] if candidates else None,
             )
             if element is None:
@@ -1161,7 +1209,7 @@ def _picture(graph: InteractionGraph) -> _Picture:
         if key not in seen:
             seen.add(key)
             edges.append(drawn)
-    dead = set(graph.dead_ends())
+    dead = set(graph.reported_dead_ends())
     return _Picture(
         nodes=list(heads.values()),
         edges=edges,

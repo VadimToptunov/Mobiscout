@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from framework.crawler.app_crawler import CrawlElement, CrawlResult
 from framework.crawler.classify import classify, classify_many
-from framework.crawler.graph import build_graph, mermaid_block
+from framework.crawler.graph import _edge_label, build_graph, mermaid_block, screens_text
 from framework.crawler.models import GESTURE_KINDS
 from framework.crawler.to_codegen import Owned, audit_accessibility, selector_for
 
@@ -108,10 +108,19 @@ def inventory_json(result: CrawlResult, app_package: str = "") -> Dict[str, Any]
         # A gesture (a pager's page turn, a scroll that opened a screen) is no tap on the control it
         # was made on: its flow names it under "swipe".
         how = "swipe" if getattr(transition, "kind", "tap") in GESTURE_KINDS else "tap"
-        flow = {"from": fps.index(f) + 1, how: el.label or el.class_name, "to": fps.index(t) + 1}
+        # Named as the graph names it: on iOS never by its XCUI value (a selected tab's "1").
+        flow = {"from": fps.index(f) + 1, how: _edge_label(el, result.screens[f], app_package), "to": fps.index(t) + 1}
         if flow not in flows:  # a tap the crawl recorded twice is one flow
             flows.append(flow)
     return {"app_package": app_package, "screen_count": len(screens), "screens": screens, "flows": flows}
+
+
+def _row_name(row: Dict[str, Any], platform: str) -> str:
+    """How the inventory names an element row: what it shows on Android; on iOS its accessibility
+    label, else its identifier — never its XCUI value (a switch's "0", a field's "2000")."""
+    if platform == "ios":
+        return str(row["content_desc"] or row["resource_id"] or row["class"])
+    return str(row["text"] or row["content_desc"] or row["resource_id"] or row["class"])
 
 
 def inventory_markdown(result: CrawlResult, app_package: str = "", graph: Optional["InteractionGraph"] = None) -> str:
@@ -124,16 +133,18 @@ def inventory_markdown(result: CrawlResult, app_package: str = "", graph: Option
     # Screens by the names their page objects and the other reports use (node id == index).
     name = {n.id: n.name or f"Screen {n.id}" for n in graph.nodes}
     out: List[str] = [f"# Screen inventory — `{app_package or 'app'}`", ""]
-    out.append(f"{data['screen_count']} screen(s) discovered by autonomous crawl.\n")
+    out.append(f"{screens_text(graph)} discovered by autonomous crawl, each recorded state below on its own.\n")
+    # The column says what the app reports, not what a test does: coverage.md says that.
+    out.append("_Tappable ✓: the app reports the element as tappable — not that a test uses it (see `coverage.md`)._\n")
 
     for screen in data["screens"]:
         title = name.get(screen["index"]) or f"Screen {screen['index']}"
         out.append(f"## {title} · {screen['toolkit']} · {screen['platform']}")
         out.append(f"_{screen['element_count']} element(s) · fingerprint `{screen['fingerprint'][:12]}`_\n")
-        out.append("| Element | Type | Locator | Interactive |")
+        out.append("| Element | Type | Locator | Tappable |")
         out.append("|---|---|---|---|")
         for e in screen["elements"]:
-            label = e["text"] or e["content_desc"] or e["resource_id"] or e["class"]
+            label = _row_name(e, screen["platform"])
             loc = f"`{e['locator']['strategy']}={e['locator']['value']}`" if e["locator"]["value"] else "—"
             out.append(f"| {label[:40]} | {e['type']} | {loc} | {'✓' if e['clickable'] else ''} |")
         out.append("")
@@ -150,18 +161,26 @@ def inventory_markdown(result: CrawlResult, app_package: str = "", graph: Option
     if graph.nodes:
         m = graph.metrics()
         out.append("## Interaction graph")
+        by_swipe = f" · {m['reached_by_swipe']} reached only by a swipe" if m["reached_by_swipe"] else ""
         out.append(
-            f"_{m['screens']} screens · {m['transitions']} transitions · max depth {m['max_depth']} · "
-            f"{m['cycles']} cycle(s) · {m['dead_ends']} dead-end(s) · {m['unreachable']} with no recorded path_\n"
+            f"_{screens_text(graph)} · {m['transitions']} transitions · max depth {m['max_depth']} by taps · "
+            f"{m['cycles']} cycle(s) · {m['dead_ends']} dead-end(s) · {m['unreachable']} with no recorded path"
+            f"{by_swipe}_\n"
         )
-        if graph.dead_ends():
+        if graph.reported_dead_ends():
+            # The dead ends invariants.md reports: the crawl tried Back there and knows no other way out.
             out.append(
-                f"- **Dead-ends** (no way onward the crawl recorded, which is not proof there is none): "
-                f"{', '.join(name[i] for i in graph.dead_ends())}"
+                f"- **Dead-ends** (no way forward, and Back did not lead back: the crawl tried it): "
+                f"{', '.join(name[i] for i in graph.reported_dead_ends())}"
             )
-        if graph.unreachable():
+        if graph.no_recorded_path():
             # Mapped, so reached: what is missing is the path from the entry in the crawl's record.
-            out.append(f"- **No recorded path from the entry**: {', '.join(name[i] for i in graph.unreachable())}")
+            out.append(f"- **No recorded path from the entry**: {', '.join(name[i] for i in graph.no_recorded_path())}")
+        if graph.swipe_reached:
+            out.append(
+                "- **Reached only by a swipe** (see *Discovered flows*; the graph holds taps only): "
+                f"{', '.join(name[i] for i in sorted(graph.swipe_reached))}"
+            )
         out.append("")
         out.append(mermaid_block(graph))
         out.append("")

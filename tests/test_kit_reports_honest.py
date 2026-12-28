@@ -195,10 +195,11 @@ def test_a_keyboard_over_the_tab_bar_is_the_crawls_doing():
 
 def test_a_screen_lost_by_back_keeps_its_back_advice():
     result = AppCrawler(FakeTabDriver(), _BUNDLE, max_steps=80, max_depth=8).crawl()
-    home = next(iter(result.screens))
-    result.note_gap("lost_navigation", where=home, count=2)
+    # Not the entry: a restart of the app opens that one again (see the 2026-12-28 report gate).
+    lost = list(result.screens)[1]
+    result.note_gap("lost_navigation", where=lost, count=2)
     [line] = [line for line in _ledger(result) if line["reason"] == "lost_navigation"]
-    assert line["text"].startswith("**Overview**: the crawl could not get back to it")
+    assert line["text"].endswith(": the crawl could not get back to it, so 2 control(s) there were never tapped.")
     assert "check that Back returns to it" in line["fix"]
 
 
