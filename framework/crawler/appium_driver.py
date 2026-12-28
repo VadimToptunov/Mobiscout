@@ -35,6 +35,10 @@ from framework.crawler.settle import settle_until_stable
 class IOSCrawlerDriver:
     """iOS CrawlerDriver: owns an Appium XCUITest session end to end."""
 
+    # Seconds after a tap within which another app it opened (a browser for a link) is in front:
+    # the crawler looks at the foreground again then, so a hand-off is not taken for a transition.
+    handoff_wait = 1.0
+
     def __init__(
         self,
         bundle_id: str,

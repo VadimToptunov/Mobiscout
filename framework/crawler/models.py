@@ -201,9 +201,9 @@ BUDGET_STOPS = ("step_budget", "time_budget", "novelty_plateau")
 # tab a gate kept coming up in place of, a tab never tapped because the crawl could not get back
 # to a screen showing the tab bar, a screen it could read nothing on, a control opening
 # a screen the device returned nothing for, a control that stayed disabled however the crawl
-# filled or toggled its screen, a control leading past the depth limit, a control
-# opening a terminal obstacle the crawl never goes past (see obstacles.terminal_obstacle),
-# controls a budget left untried, the rest of the app after the device stopped answering, or the
+# filled or toggled its screen, a control that opens another app, a control leading past the
+# depth limit, a control opening a terminal obstacle the crawl never goes past (see
+# obstacles.terminal_obstacle), controls a budget left untried, the rest of the app after the device stopped answering, or the
 # rest of the app behind a system alert the crawl may not answer (errors.SystemAlertError).
 # The kit's reports add two the walk does not note (coverage_report.with_untried_interactions):
 # a pager the crawl does not swipe, and a first screen no tap of the crawl got off.
@@ -219,6 +219,7 @@ NOT_EXPLORED_REASONS = (
     "empty_screen",
     "unreadable_screen",
     "disabled",
+    "external_app",
     "depth_limit",
     "paywall",
     "captcha",

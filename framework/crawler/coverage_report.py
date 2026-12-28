@@ -698,6 +698,11 @@ _LEDGER_TEXT = {
         "leads was not explored.",
         "Fill in or select what it waits for by hand, or give the crawl that data, then crawl again.",
     ),
+    "external_app": (
+        "**{what}**{on} opens another app (a browser, a mail app, a share sheet): the crawl went back to the "
+        "app instead of following it, so the kit has no test of what it hands over.",
+        "Check what it opens by hand.",
+    ),
     "depth_limit": (
         "**{what}**{on} opens a screen deeper than the crawl's depth limit, which was not explored.",
         "Crawl again with a larger depth limit (max_depth).",

@@ -366,6 +366,13 @@ class AppCrawler:
         # (screen, control) of each control the crawl queued to tap, so found enabled there (see
         # note_disabled_controls).
         self._seen_enabled: set = set()
+        # Start screens a cold launch was made to stand on again and did not bring back (the app
+        # opens elsewhere now: a one-time onboarding passed, a language it saved): another cold
+        # launch would end the same, so none is made for them (see _back_to_root).
+        self._launch_misses: set = set()
+        # Whether a cold launch made to clear a lock screen brought the lock back: the crawl's
+        # launch args do not open this app unlocked, so it is not tried again (see _clear_lock).
+        self._lock_stays = False
 
     def _note_screen(self, result: CrawlResult, fingerprint: str) -> None:
         """Tag a just-recorded screen as behind-auth if a gate has been passed."""
@@ -436,6 +443,46 @@ class AppCrawler:
                 break
             current = nxt
         return fired_any
+
+    # Words a lock screen shows in a text, a description or an id ("Enter passcode", "Unlock",
+    # auth.passcodeField).
+    _LOCK_WORDS = ("passcode", "unlock", "locked", "pin code", "enter pin")
+
+    def _lock_screen(self, screen: CrawlScreen) -> bool:
+        """Whether ``screen`` reads as the app's lock: a field to type the code into and a lock word.
+        The start screen never is one here: an app that opens on its lock has it as its entry gate."""
+        if not screen.fingerprint or screen.fingerprint in self._start_fps:
+            return False
+        words = "\n".join(
+            f"{e.text}\n{e.content_desc}\n{_id_words(e.resource_id)}" for e in screen.elements if self._own(e)
+        ).lower()
+        return any(_label_has_token(w, words) for w in self._LOCK_WORDS) and self._has_input(screen)
+
+    def _clear_lock(self, result: CrawlResult, screen: CrawlScreen) -> bool:
+        """Get past a lock that came up on its own in the middle of the crawl (ChaosBank re-locks 90 s
+        after it was unlocked) when no waypoint passes it: by a cold launch with the crawl's launch
+        args, which opened the app unlocked at the start. True when the app came back past the lock;
+        the crawl then stands on the start screen, and the restart is in ``result.restarts``.
+
+        Nothing caused such a lock but a timer, so it is never where the last tap leads (see
+        :meth:`_record_tap`), and its field is never typed into with a guessed code. A lock the
+        restart brings back (the launch args do not unlock this app) is left to the crawl's usual
+        handling from then on."""
+        if self._lock_stays or not self.relaunch_on_start or not self._lock_screen(screen):
+            return False
+        from framework.crawler.waypoints import matches
+
+        if any(matches(wp, screen) for wp in self.waypoints):
+            return False  # _pass_gates passes it
+        launched = self._cold_launch()
+        if launched is None:
+            return False
+        result.steps += 1
+        result.restarts.append(
+            f"restarted the app at step {result.steps}: its lock screen came up in the middle of the crawl"
+        )
+        self._lock_stays = not launched or self._lock_screen(self._read_launched_screen())
+        return not self._lock_stays
 
     def _blocked(self, element: CrawlElement, money_context: bool = False) -> bool:
         """Whether this control must not be tapped. Matches blocklist tokens on WORD
@@ -554,6 +601,41 @@ class AppCrawler:
             return f"the app closed to the home screen ({package})"
         return None
 
+    # Foreground packages that are the system asking something over the app (a permission prompt),
+    # not another app a control handed the user to.
+    _SYSTEM_PROMPTS = ("permissioncontroller", "com.android.systemui")
+
+    def _note_left_app(self, result: CrawlResult, element: CrawlElement, where: str) -> None:
+        """Record why tapping ``element`` on screen ``where`` left the app: a crash is a defect (the
+        kit gets a test that reproduces it); another app it opened (a browser, a mail app) is a
+        hand-off, in the "not reached" ledger — the kit has no test of what it hands over. The
+        system asking something over the app is neither."""
+        crash = self._crash_evidence()
+        if crash:
+            result.findings.append(Finding("crash", where, _anchor(element), evidence=crash))
+            return
+        package = (self.driver.current_package() or "").lower()
+        if package and not any(p in package for p in self._SYSTEM_PROMPTS):
+            result.note_gap("external_app", _control_name(element), where)
+
+    def _handed_off(self, result: CrawlResult, element: CrawlElement, where: str, tapped_at: float) -> bool:
+        """Whether tapping ``element`` on screen ``where`` (at ``tapped_at``) opened another app a
+        beat after the tap. The read right after the tap still shows the app — the screen the tap
+        was made on, or the one under a dialog the tap closed (Now in Android's Feedback closes
+        Settings onto Saved, then Chrome comes up) — and recorded as such, a hand-off reads as an
+        in-app transition. So the foreground is looked at again once the driver's
+        ``handoff_wait`` has passed since the tap (how long another app may take to come to the
+        front; none for a driver that does not say). A hand-off is noted (see
+        :meth:`_note_left_app`) and the crawl returns to the app."""
+        wait = float(getattr(self.driver, "handoff_wait", 0.0)) - (time.monotonic() - tapped_at)
+        if wait > 0:
+            time.sleep(wait)
+        if self._on_app():
+            return False
+        self._note_left_app(result, element, where)
+        self._recover()
+        return True
+
     def _new_error(self, before: Optional[CrawlScreen], after: CrawlScreen) -> Optional[str]:
         """The generic error text ``after`` shows that ``before`` did not, or None."""
 
@@ -612,6 +694,11 @@ class AppCrawler:
                 screen = parse_screen(refresh())
             except Exception:
                 break
+        return self._clear_obstacles(screen)
+
+    def _clear_obstacles(self, screen: CrawlScreen) -> CrawlScreen:
+        """``screen`` with the built-in obstacles over the content cleared (see
+        :meth:`_read_content_screen`): the screen the crawl then stands on."""
         # Dismiss stacked no-input obstacles and retry transient errors (a flaky
         # backend), re-reading after each, so the screen the crawler fingerprints
         # and explores is the real content behind them — not an onboarding page or
@@ -627,6 +714,65 @@ class AppCrawler:
             except Exception:
                 break
         return screen
+
+    # How long a launched app may take to show its first screen before the crawl takes what it
+    # reads as the app's answer. Live gates: Wonderous served ~47 s of empty page sources after a
+    # cold launch; AntennaPod's MainActivity was displayed 53 s after its launch on a busy emulator;
+    # Now in Android showed its "Loading for you…" wheel for ~45 s.
+    _READY_SECONDS = 60.0
+    # What a loading indicator of the app says, in its text, description or id ("loadingWheel").
+    _LOADING_WORDS = ("loading", "please wait")
+    # How many system dialogs over a still-starting app (an ANR, a permission prompt) are answered.
+    _LAUNCH_DIALOGS = 3
+
+    def _shows_content(self, screen: CrawlScreen) -> bool:
+        """Whether ``screen`` shows the app: a control of the app to tap, or a text of it to read.
+        An app still starting reads as nothing (an empty tree) or as its bare window (one empty
+        FrameLayout) — which :meth:`_read_the_app` takes for the app, since it is the app's. A system
+        gate a waypoint passes counts too (see :meth:`_read_the_app`)."""
+        own = (e for e in screen.elements if self._own(e))
+        if any(e.clickable or e.text.strip() or e.content_desc.strip() for e in own):
+            return True
+        from framework.crawler.waypoints import matches
+
+        return bool(screen.elements) and any(matches(wp, screen) for wp in self.waypoints)
+
+    def _loading(self, screen: CrawlScreen) -> bool:
+        """Whether ``screen`` shows a loading indicator of the app's (Now in Android's cold start:
+        a ``loadingWheel`` described "Loading for you…")."""
+        for e in screen.elements:
+            words = f"{e.text}\n{e.content_desc}\n{_id_words(e.resource_id)}".lower()
+            if self._own(e) and any(_label_has_token(w, words) for w in self._LOADING_WORDS):
+                return True
+        return False
+
+    def _await_ready(self) -> CrawlScreen:
+        """Read the screen a launch opened once the app is ready: it shows content (see
+        :meth:`_shows_content`) and no loading indicator. Re-read with the driver's ``refresh`` for
+        up to ``_READY_SECONDS`` (never past the crawl's deadline): how long a cold start takes is a
+        matter of time, not of a number of reads. A system dialog with nothing of the app under it
+        (an ANR, a permission prompt) is answered on the way. When the time runs out, the last read
+        is returned: the caller decides what an app that never got ready means."""
+        screen = parse_screen(self.driver.page_source())
+        refresh = getattr(self.driver, "refresh", None)
+        deadline = min(time.monotonic() + self._READY_SECONDS, self._deadline)
+        dialogs = 0
+        while callable(refresh) and not (self._shows_content(screen) and not self._loading(screen)):
+            if time.monotonic() >= deadline:
+                break
+            foreign = screen.elements and not any(self._own(e) for e in screen.elements)
+            if foreign and dialogs < self._LAUNCH_DIALOGS and self._clear_blocking_dialog():
+                dialogs += 1
+            try:
+                screen = parse_screen(refresh())
+            except Exception:
+                break
+        return screen
+
+    def _read_launched_screen(self) -> CrawlScreen:
+        """:meth:`_read_content_screen` for the screen a (cold) launch opened: the app is waited
+        for (see :meth:`_await_ready`) before its obstacles are cleared."""
+        return self._clear_obstacles(self._await_ready())
 
     def _recover(self, tries: int = 3) -> bool:
         """Get back onto the app under test after drift — clear any blocking system
@@ -1011,13 +1157,20 @@ class AppCrawler:
                 return self._never_reached(result, "the app never came to the foreground")
         # Read through a blank/loading launch, then clear a blocking dialog (ANR /
         # permission) sitting over the app with none of its own content on screen.
-        screen = self._read_content_screen()
+        screen = self._read_launched_screen()
         for _ in range(3):
             if self._content_count(screen) > 0 or not self._clear_blocking_dialog():
                 break
-            screen = self._read_content_screen()
+            screen = self._read_launched_screen()
         if not screen.fingerprint:
             return self._never_reached(result, "the app showed no screen the crawl could read")
+        if not self._shows_content(screen):
+            # Its bare window, still empty when the wait ran out: not a screen of the app (AP-21).
+            return self._never_reached(
+                result,
+                "the app showed only a blank screen after it started: it was still starting when the crawl's "
+                "wait ran out, or it draws where the accessibility tree does not reach",
+            )
         result.screens[screen.fingerprint] = screen
         self._start_fps.add(screen.fingerprint)
         # Learn the persistent bottom bar here, from the app's own entry screen, before any
@@ -1154,6 +1307,8 @@ class AppCrawler:
                 self._bar_covered = True
                 return False  # a keyboard covers the bar: the tap would land on its keys, not on the tab
             src = parse_screen(self.driver.page_source())
+            if self._clear_lock(result, src):
+                continue  # the tab is not tapped blind on the lock that covers the bar
             self.driver.tap(*tab.center)
             result.steps += 1
             if not self._on_app():
@@ -1165,7 +1320,7 @@ class AppCrawler:
                     # A tap seen to work: the tab is a way out of the screen it was tapped on.
                     result.transitions.append(Transition(src.fingerprint, shown, target_fp))
                 return True
-            if self._pass_gates(landed):
+            if self._pass_gates(landed) or self._clear_lock(result, landed):
                 continue
             self.driver.back()  # dismiss whatever is covering the bar, then retry
             result.steps += 1
@@ -1192,13 +1347,18 @@ class AppCrawler:
         that is not clickable while selected) by a cold launch, which opens on it — only when
         this crawl itself began with one, so a seed crawl never throws its deeplinked screen
         away. A gate the launch brings up (a login) is passed on the way. Each such restart is
-        recorded in ``result.restarts``: the walk was no longer one unbroken session."""
+        recorded in ``result.restarts``: the walk was no longer one unbroken session.
+
+        The launched app is waited for before it is compared with the start screen (see
+        :meth:`_await_ready`). An app that restores its last screen on relaunch is climbed back up
+        from where it landed (see :meth:`_climb_to`). A launch that still does not open on the start
+        screen is not made again for it: the app opens elsewhere now, and that screen is a root."""
         self._bar_covered = False
         if self._current_fp() == root_fp:
             return True
         if root_tab is not None:
             return self._reanchor(root_tab, root_fp, result)
-        if not (self.relaunch_on_start and root_fp in self._start_fps):
+        if not (self.relaunch_on_start and root_fp in self._start_fps) or root_fp in self._launch_misses:
             return False
         launched = self._cold_launch()
         if launched is None:
@@ -1209,10 +1369,46 @@ class AppCrawler:
         )
         if not launched:
             return False
-        screen = self._read_content_screen()
+        screen = self._read_launched_screen()
         if screen.fingerprint != root_fp and self._pass_gates(screen):
             screen = self._read_content_screen()
-        return screen.fingerprint == root_fp
+        if screen.fingerprint != root_fp:
+            screen = self._climb_to(result, screen, root_fp)
+        if screen.fingerprint == root_fp:
+            return True
+        self._launch_misses.add(root_fp)
+        if self._read_the_app(screen):
+            self._roots.add(screen.fingerprint)  # a cold launch opens it: Back there closes the app
+        return False
+
+    # Moves made from where a cold launch landed toward the start screen (see _climb_to).
+    _CLIMB_HOPS = 3
+
+    def _climb_to(self, result: CrawlResult, screen: CrawlScreen, root_fp: str) -> CrawlScreen:
+        """From ``screen``, where a cold launch landed instead of on the start screen ``root_fp``,
+        go up to it: an app that restores its last screen on relaunch (NetNewsWire reopens the
+        timeline it was left on, one Back from its Feeds list). Each move is a control already seen
+        to lead to the start screen, else Back where Back is known not to close the app: on iOS,
+        which has no Back that closes an app, or on a screen Back was seen to return from. Never
+        Back on a root. Returns the screen the crawl ends on."""
+        for _ in range(self._CLIMB_HOPS):
+            here = screen.fingerprint
+            if not here or here == root_fp or here in self._roots:
+                break
+            way = self._recorded_way(result, screen, here, root_fp)
+            if way is not None:
+                self.driver.tap(*way.center)
+                if not self._on_app():
+                    self._recover()
+            elif screen.platform == "ios" or any(child == here for child, _parent in result.back_returns):
+                self._go_back(root_fp)  # Back, or the Close / Cancel of a sheet or search Back leaves up
+            else:
+                break
+            result.steps += 1
+            screen = self._read_content_screen()
+            if screen.fingerprint == here:
+                break  # that move went nowhere
+        return screen
 
     def _replay_to(self, result: CrawlResult, stack: List["_Frame"], root_tab: Optional[CrawlElement]) -> bool:
         """Stand on the top frame's screen again by replaying the taps that first opened it.
@@ -1267,15 +1463,7 @@ class AppCrawler:
         if child is None or not self._shows_bar(child):
             return None
         here = parse_screen(self.driver.page_source())
-        way = next(
-            (
-                control
-                for t in result.transitions
-                if t.kind == "tap" and t.src == child_fp and t.dst == parent_fp
-                if (control := self._on_screen(here, t.element)) is not None and not self._is_form_submit(here, control)
-            ),
-            None,
-        )
+        way = self._recorded_way(result, here, child_fp, parent_fp)
         if way is None:
             return None
         self.driver.tap(*way.center)
@@ -1284,6 +1472,19 @@ class AppCrawler:
             self._recover()
             return False
         return self._current_fp() == parent_fp
+
+    def _recorded_way(self, result: CrawlResult, here: CrawlScreen, src_fp: str, dst_fp: str) -> Optional[CrawlElement]:
+        """A control on ``here`` (screen ``src_fp`` as read now) already seen to lead to ``dst_fp``
+        by a tap, or None. Never a form's submit (see :meth:`_is_form_submit`)."""
+        return next(
+            (
+                control
+                for t in result.transitions
+                if t.kind == "tap" and t.src == src_fp and t.dst == dst_fp
+                if (control := self._on_screen(here, t.element)) is not None and not self._is_form_submit(here, control)
+            ),
+            None,
+        )
 
     def _back_leaves(self, result: CrawlResult, fingerprint: str, stack: List["_Frame"]) -> bool:
         """Whether Back from ``fingerprint`` is known not to return to the top frame: it is a
@@ -1312,7 +1513,7 @@ class AppCrawler:
         for _ in range(3):
             if here.fingerprint == home.fingerprint:
                 break
-            if self._pass_gates(here):
+            if self._pass_gates(here) or self._clear_lock(result, here):
                 here = self._settled_screen()
                 continue
             back_tab = self._on_screen(here, home_tab) if home_tab is not None else None
@@ -1365,7 +1566,7 @@ class AppCrawler:
                 self._alert_retried.add(retry)  # the alert took the tap: make it again
                 here = section
                 continue
-            if self._shows_bar(section) or not self._pass_gates(section):
+            if self._shows_bar(section) or not (self._pass_gates(section) or self._clear_lock(result, section)):
                 return here, target, section
             here = self._settled_screen()
             tries += 1
@@ -1708,12 +1909,15 @@ class AppCrawler:
 
         return any(self._own(e) and classify(e)[0] == "input" for e in screen.elements)
 
-    def _handle_form(self, result: CrawlResult, screen: CrawlScreen) -> None:
+    def _handle_form(self, result: CrawlResult, screen: CrawlScreen) -> bool:
         """Exercise a form both ways. First probe the *negative* branch (invalid
         input → submit → the app should reject it), so the validation-error state
         is discovered; then fill *valid* data so the depth-first walk drives the
         *positive* branch. Covering both is how the generated suite catches
-        validation defects instead of only happy paths."""
+        validation defects instead of only happy paths.
+
+        Returns whether the crawl still stands on ``screen`` with the controls it read there, so
+        the caller may tap them (see :meth:`_kept_after_typing`)."""
         # Only drive the positive branch once the negative probe confirms we are back
         # on the form. If its submit advanced the app and we couldn't return, filling
         # here would tap this form's field coordinates on whatever screen is now
@@ -1721,8 +1925,29 @@ class AppCrawler:
         # current screen happens to place there. Skipping is safe: the form is mapped,
         # so a later revisit (where the probe short-circuits and reports us on the
         # form) drives the positive branch.
-        if self._probe_negative_form(result, screen):
-            self._fill_inputs(screen, valid=True)
+        if not self._probe_negative_form(result, screen):
+            return False
+        if not self._fill_inputs(screen, valid=True):
+            return True
+        return self._kept_after_typing(screen)
+
+    def _kept_after_typing(self, screen: CrawlScreen) -> bool:
+        """Whether, after typing into ``screen``'s fields, the crawl still stands on ``screen`` with
+        the controls it read there. Typing can turn a screen into another one: NetNewsWire's
+        timeline becomes the search scope bar, and its BackButton is gone. The controls queued from
+        the first read would then be tapped on that other screen — a tap at the BackButton's place
+        hits the scope bar — and each recorded as what the control does. So the screen is brought
+        back (Back, or the search's Close / Cancel; see :meth:`_go_back`). A screen whose typing
+        only added or took away a hint, an error line or a field's text keeps its controls."""
+        from framework.crawler.classify import classify
+
+        here = parse_screen(self.driver.page_source())
+        if here.fingerprint == screen.fingerprint:
+            return True
+        gone = [
+            e for e in self._own_interactive(screen) if classify(e)[0] != "input" and self._on_screen(here, e) is None
+        ]
+        return not gone or self._go_back(screen.fingerprint)
 
     def _probe_negative_form(self, result: CrawlResult, screen: CrawlScreen) -> bool:
         """Fill a form with invalid data and submit once, recording the outcome as
@@ -1910,9 +2135,16 @@ class AppCrawler:
         # login). Firing here, before the seen/new split (bounded re-fire in
         # _pass_gates), is what makes re-auth work: a re-appearing login is
         # passed again, not written off as "already seen".
-        gated = new_screen.fingerprint != current_fp and self._pass_gates(new_screen)
-        behind = self._read_content_screen() if gated else new_screen
         retry = (current_fp, self._element_key(element))
+        moved = new_screen.fingerprint != current_fp
+        if moved and retry not in self._relock_retried and self._clear_lock(result, new_screen):
+            # A lock no waypoint passes came up in the tap's place and a restart cleared it: the
+            # caller replays its way back here and taps the control again, and only a lock that
+            # comes up again then is where the control leads.
+            self._relock_retried.add(retry)
+            return None
+        gated = moved and self._pass_gates(new_screen)
+        behind = self._read_content_screen() if gated else new_screen
         if gated and retry not in self._relock_retried:
             if behind.fingerprint == current_fp:
                 self._relock_retried.add(retry)
@@ -2036,9 +2268,26 @@ class AppCrawler:
         if tapped is not None:
             stack[-1].synced = tapped
             return
+        if self._closed_onto(child):
+            stack[-1].synced = False  # the parent's path is replayed instead
+            return
         result.steps += 1
         stack[-1].synced = self._go_back(parent_fp)
         self._note_back(result, child.fingerprint, parent_fp, stack[-1].synced)
+
+    # Labels of in-app controls that go back a screen, besides the _DISMISS_LABELS that close one.
+    _BACK_LABELS = ("back", "navigate up")
+
+    def _closed_onto(self, frame: "_Frame") -> bool:
+        """Whether a control that closes or goes back (Close, Done, Back, Navigate up) opened
+        ``frame``'s screen. That screen lay under the one closed; it was not pushed over the frame
+        below, so Back from it does not return there — on a root it closes the app (Wonderous: the
+        menu's "back" closed onto a home its language switch had re-keyed as a new screen)."""
+        via = frame.via
+        if via is None or isinstance(via, _Gesture):
+            return False
+        label = via.label.strip().lower()
+        return label in self._DISMISS_LABELS or label in self._BACK_LABELS
 
     def _dfs(
         self,
@@ -2084,6 +2333,7 @@ class AppCrawler:
                 continue
 
             alerts = self._alerts_answered()
+            tapped_at = time.monotonic()
             if not self._act(element):
                 continue  # a swipe the driver cannot make
             result.steps += 1
@@ -2092,9 +2342,7 @@ class AppCrawler:
             # and abandon this branch. Never crawl a foreign screen. Leaving by crashing is
             # a defect, not a hand-off: record it so the kit gets a test that reproduces it.
             if not self._on_app():
-                crash = self._crash_evidence()
-                if crash:
-                    result.findings.append(Finding("crash", current_fp, _anchor(element), evidence=crash))
+                self._note_left_app(result, element, current_fp)
                 self._recover()
                 continue
 
@@ -2115,6 +2363,10 @@ class AppCrawler:
                 # Not a self-loop: the alert took the tap. Make it again, now that it is answered.
                 self._alert_retried.add(retry)
                 todo.appendleft(element)
+                continue
+
+            if new_screen.fingerprint in result.screens and self._handed_off(result, element, current_fp, tapped_at):
+                frame.synced = self._current_fp() == current_fp  # the hand-off is no transition
                 continue
 
             if new_screen.fingerprint != current_fp:
@@ -2148,7 +2400,9 @@ class AppCrawler:
                     result.steps += 1
                     frame.synced = self._go_back(current_fp)
                     continue
-                self._handle_form(result, new_screen)  # exercise its form both ways (invalid→error, valid)
+                # Exercise its form both ways (invalid→error, valid). When that left the crawl off
+                # the screen, its controls are tapped only once it stands there again.
+                on_it = self._handle_form(result, new_screen)
                 child = self._own_interactive(new_screen, exclude_nav=exclude_nav)
                 parked = pending.pop(new_screen.fingerprint, None)
                 if parked:  # a previous visit was cut short here — finish what it started
@@ -2159,6 +2413,7 @@ class AppCrawler:
                         child,
                         {self._element_key(e) for e in child},
                         money=self._money_screen(new_screen),
+                        synced=on_it,
                         via=element,
                     )
                 )
